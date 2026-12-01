@@ -4422,6 +4422,8 @@ Owner: open · Status: in progress
 
 - [x] Directory nodes in Electron ASAR archives now carry the header's optional `unpacked` flag instead of always `false`, so an `asar pack --unpack-dir nat` header with `{"files":{"nat":{"unpacked":true,"files":{...}}}}` yields `AsarEntry { path: "nat", kind: Directory, unpacked: true }`.
       — claimed: Chr0mium24, branch bugfix/r3.12-directory-nodes-marked-unpacked-true-every-as
+- [x] A SquashFS image whose files carry extended attributes (mksquashfs keeps SELinux labels by default) is read as complete, with one note that xattrs aren't read, instead of being marked incomplete with one warning per file although every file's bytes were recovered.
+      — claimed: Agapenordev, branch bugfix/r3.12-squashfs-xattrs-complete
 ### R3.13 Web inspection correctness
 Owner: open · Status: in progress
 - [x] Decode character references in HTML page titles before returning their displayed text.
