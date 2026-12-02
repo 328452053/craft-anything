@@ -300,8 +300,9 @@ fn file_bytes(data: &[u8], sb: &Sb, idata: &[u8], pos: usize, limits: &Limits, i
             // Extended attributes (mksquashfs keeps SELinux labels by default) are metadata beside
             // the file: its bytes and the tree are still read in full, so say it once and stay complete.
             let xattr = r.u32_le(pos + 52)?;
+            // Pushed past the warnings cap: it's the only sign the xattrs were skipped, and it's added once.
             if xattr != 0xffff_ffff && !img.warnings.iter().any(|w| w == XATTRS_NOT_READ) {
-                img.warn(XATTRS_NOT_READ);
+                img.warnings.push(XATTRS_NOT_READ.into());
             }
             (r.u64_le(pos + 16)?, r.u32_le(pos + 44)?, r.u32_le(pos + 48)?, r.u64_le(pos + 24)?, pos + 56)
         }
@@ -512,6 +513,11 @@ mod tests {
         }
         assert!(img.complete, "{:?}", img.warnings);
         assert_eq!(img.warnings.len(), 1, "{:?}", img.warnings);
+        // A full warnings list still gets the note.
+        let mut full = FsImage::new("squashfs");
+        (0..300).for_each(|i| full.warn(format!("other {i}")));
+        file_bytes(&data, &sb, &labelled, 0, &Limits::default(), &mut full);
+        assert!(full.warnings.iter().any(|w| w == XATTRS_NOT_READ), "the xattr note survives the cap");
     }
 
     #[test]
