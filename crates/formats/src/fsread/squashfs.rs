@@ -4,8 +4,9 @@
 //! and fast symlinks. Bounded against cycles, huge sizes and corrupt references.
 //!
 //! NOT handled (reported in warnings): lzo compression and SquashFS versions other than 4.0, which
-//! make affected files appear unrecovered rather than producing wrong bytes; and xattrs, which are
-//! left unread without affecting the files.
+//! make affected files appear unrecovered rather than producing wrong bytes; and extended attributes
+//! (xattrs). Those are noted once when the superblock says the image has any, on any kind of entry:
+//! the result is then the complete tree and file contents, not a restore that keeps the xattrs.
 
 use super::{FsEntry, FsImage, FsKind, Limits, join};
 use crate::bytes::Reader;
@@ -120,6 +121,8 @@ impl Meta {
     }
 }
 
+const XATTRS_NOT_READ: &str = "squashfs: the image has extended attributes (xattrs), which are not read; the file tree and contents are unaffected";
+
 pub fn read(data: &[u8], limits: &Limits) -> FsImage {
     let Some(sb) = superblock(data) else {
         let mut img = FsImage::new("squashfs");
@@ -146,6 +149,11 @@ pub fn read(data: &[u8], limits: &Limits) -> FsImage {
     if sb.compression == 3 {
         img.warn("squashfs uses lzo compression, which is not supported");
         img.complete = false;
+    }
+    // Any xattrs (mksquashfs keeps SELinux labels by default) sit beside the entries: the tree and
+    // file contents are still read in full, so the image stays complete with one note.
+    if sb.xattr_table != u64::MAX {
+        img.warn(XATTRS_NOT_READ);
     }
     // Each metadata table ends at the nearest following table header (or `used` when last).
     let tables = [sb.inode_table, sb.dir_table, sb.frag_table, sb.export_table, sb.id_table, sb.xattr_table];
@@ -287,8 +295,6 @@ fn inode_file_size(idata: &[u8], pos: usize) -> Option<u64> {
     }
 }
 
-const XATTRS_NOT_READ: &str = "squashfs: extended attributes (xattrs) are not read; file contents are unaffected";
-
 /// Read a regular file's bytes: its data blocks (from the archive body) plus any tail fragment.
 fn file_bytes(data: &[u8], sb: &Sb, idata: &[u8], pos: usize, limits: &Limits, img: &mut FsImage) -> Option<Vec<u8>> {
     let r = Reader::new(idata);
@@ -297,13 +303,7 @@ fn file_bytes(data: &[u8], sb: &Sb, idata: &[u8], pos: usize, limits: &Limits, i
     let (blocks_start, fragment, frag_offset, file_size, list_off) = match itype {
         2 => (u64::from(r.u32_le(pos + 16)?), r.u32_le(pos + 20)?, r.u32_le(pos + 24)?, u64::from(r.u32_le(pos + 28)?), pos + 32),
         9 => {
-            // Extended attributes (mksquashfs keeps SELinux labels by default) are metadata beside
-            // the file: its bytes and the tree are still read in full, so say it once and stay complete.
-            let xattr = r.u32_le(pos + 52)?;
-            // Pushed past the warnings cap: it's the only sign the xattrs were skipped, and it's added once.
-            if xattr != 0xffff_ffff && !img.warnings.iter().any(|w| w == XATTRS_NOT_READ) {
-                img.warnings.push(XATTRS_NOT_READ.into());
-            }
+            // The xattr index (pos + 52) is skipped: `read` notes the image's xattrs once.
             (r.u64_le(pos + 16)?, r.u32_le(pos + 44)?, r.u32_le(pos + 48)?, r.u64_le(pos + 24)?, pos + 56)
         }
         _ => return None,
@@ -463,6 +463,22 @@ mod tests {
         assert_eq!(img.entries.iter().find(|e| e.path == "etc/motd").unwrap().data.as_deref(), Some(b"welcome\n".as_slice()));
     }
 
+    /// An image with xattrs (on files, directories or anything else: the superblock's xattr table
+    /// says so) is still read whole and complete, with one note that they aren't read.
+    #[test]
+    fn an_image_with_xattrs_is_complete_with_one_note() {
+        let mut data = craft_anything_testkit::firmware::squashfs_image();
+        let plain = read(&data, &Limits::default());
+        assert!(!plain.warnings.iter().any(|w| w == XATTRS_NOT_READ), "{:?}", plain.warnings);
+        // Point the xattr table at the end of the filesystem, past every other table.
+        let used = data[40..48].to_vec();
+        data[56..64].copy_from_slice(&used);
+        let img = read(&data, &Limits::default());
+        assert!(img.complete, "{:?}", img.warnings);
+        assert_eq!(img.warnings, vec![XATTRS_NOT_READ.to_string()]);
+        assert_eq!(img.entries.len(), plain.entries.len(), "the same tree");
+    }
+
     #[test]
     fn reads_extended_regular_file_inodes() {
         let sb = Sb {
@@ -503,21 +519,12 @@ mod tests {
         assert!(file_bytes(&data, &sb, &bad_frag, 0, &Limits::default(), &mut fail_img).is_none());
         assert!(!fail_img.complete);
 
-        // An xattr index (here 0) on the same inode leaves its bytes and completeness alone, and
-        // many such files give one note, not one each.
+        // An xattr index (here 0) on the same inode leaves its bytes and completeness alone.
         let mut labelled = idata.clone();
         labelled[52..56].copy_from_slice(&0u32.to_le_bytes());
         let mut img = FsImage::new("squashfs");
-        for _ in 0..3 {
-            assert_eq!(file_bytes(&data, &sb, &labelled, 0, &Limits::default(), &mut img).as_deref(), Some(body.as_slice()));
-        }
-        assert!(img.complete, "{:?}", img.warnings);
-        assert_eq!(img.warnings.len(), 1, "{:?}", img.warnings);
-        // A full warnings list still gets the note.
-        let mut full = FsImage::new("squashfs");
-        (0..300).for_each(|i| full.warn(format!("other {i}")));
-        file_bytes(&data, &sb, &labelled, 0, &Limits::default(), &mut full);
-        assert!(full.warnings.iter().any(|w| w == XATTRS_NOT_READ), "the xattr note survives the cap");
+        assert_eq!(file_bytes(&data, &sb, &labelled, 0, &Limits::default(), &mut img).as_deref(), Some(body.as_slice()));
+        assert!(img.complete && img.warnings.is_empty(), "{:?}", img.warnings);
     }
 
     #[test]
