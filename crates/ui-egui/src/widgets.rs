@@ -107,13 +107,13 @@ pub fn toggle(ui: &mut Ui, on: &mut bool, label: &str) -> Response {
     }
     focus_ring(ui, &resp, sw);
     let state = *on;
-    resp.widget_info(|| egui::WidgetInfo::selected(egui::WidgetType::Checkbox, true, state, tr(label)));
+    resp.widget_info(|| egui::WidgetInfo::selected(egui::Role::CheckBox, true, state, tr(label)));
     resp.on_hover_cursor(egui::CursorIcon::PointingHand)
 }
 
 /// Every dropdown field: egui's combo box with our arrow, and a list whose rows are
 /// [`menu_item`]s sitting close together.
-pub fn dropdown(id_salt: impl egui::AsIdSalt) -> egui::ComboBox {
+pub fn dropdown(id_salt: impl egui::AsIdSalt) -> egui::ComboBox<'static> {
     egui::ComboBox::from_id_salt(id_salt).icon(combo_icon).popup_style(egui::style::StyleModifier::from(|s: &mut egui::Style| {
         s.spacing.item_spacing.y = theme::space::XXS;
     }))
@@ -122,7 +122,7 @@ pub fn dropdown(id_salt: impl egui::AsIdSalt) -> egui::ComboBox {
 /// A drop-down with the shared control size, bounded by its caller's slot.
 pub fn combo<R>(
     ui: &mut Ui,
-    combo: egui::ComboBox,
+    combo: egui::ComboBox<'_>,
     width: f32,
     selected: impl Into<egui::WidgetText>,
     add: impl FnOnce(&mut Ui) -> R,
@@ -226,7 +226,7 @@ fn menu_item_layout(ui: &mut Ui, selected: bool, text: String, truncate: bool) -
         icons::paint(ui, at, "check", size.icon(), t.accent_ink);
     }
     focus_ring(ui, &resp, rect);
-    resp.widget_info(|| egui::WidgetInfo::selected(egui::WidgetType::SelectableLabel, true, selected, &text));
+    resp.widget_info(|| egui::WidgetInfo::selected(egui::Role::Button, true, selected, &text));
     resp.on_hover_cursor(egui::CursorIcon::PointingHand)
 }
 
@@ -456,7 +456,7 @@ pub fn text_box_menu(ctx: &egui::Context) {
         && let Some(id) = ctx.memory(|m| m.focused())
         && let Some(range) = TextEditState::load(ctx, id).and_then(|s| s.cursor.char_range())
     {
-        let password = ctx.output(|o| o.ime.is_some_and(|ime| ime.purpose == egui::IMEPurpose::Password));
+        let password = ctx.output(|o| o.ime.as_ref().is_some_and(|ime| ime.purpose == egui::IMEPurpose::Password));
         ctx.data_mut(|d| d.insert_temp(kept, (id, range, password)));
     }
     if ctx.input(|i| i.pointer.secondary_clicked())
@@ -712,7 +712,7 @@ pub fn segmented_scaled(ui: &mut Ui, options: &[&str], selected: usize, height: 
         let name = options.get(i).copied().unwrap_or_default();
         let resp = ui.interact(seg, ui.id().with(("seg", name)), Sense::click());
         let on = i == selected;
-        resp.widget_info(|| egui::WidgetInfo::selected(egui::WidgetType::SelectableLabel, true, on, tr(name)));
+        resp.widget_info(|| egui::WidgetInfo::selected(egui::Role::Button, true, on, tr(name)));
         segments.push((seg, resp));
         x += w;
     }
@@ -1175,8 +1175,8 @@ mod tests {
         use egui_kittest::kittest::Queryable;
         let mut h = egui_kittest::Harness::builder().with_size(egui::vec2(400.0, 300.0)).build_ui_state(
             |ui, (text, secret): &mut (String, String)| {
-                ui.add(egui::TextEdit::singleline(text).id(egui::Id::new("text")));
-                ui.add(egui::TextEdit::singleline(secret).id(egui::Id::new("secret")).password(true));
+                ui.add(egui::TextEdit::singleline(text).id(egui::Id::new("text")).hint_text("Text"));
+                ui.add(egui::TextEdit::singleline(secret).id(egui::Id::new("secret")).hint_text("Secret").password(true));
                 text_box_menu(ui.ctx());
             },
             ("hello world".to_string(), "sk-secret".to_string()),

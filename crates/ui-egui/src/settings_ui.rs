@@ -101,7 +101,7 @@ fn tabs(app: &mut CraftApp, ui: &mut Ui, horizontal: bool, height: f32) {
         let on = app.state.settings_tab == tab;
         let (_, rect) = ui.allocate_space(Vec2::new(w, TAB_H));
         let r = ui.interact(rect, id, egui::Sense::click());
-        r.widget_info(|| egui::WidgetInfo::selected(egui::WidgetType::SelectableLabel, true, on, &title));
+        r.widget_info(|| egui::WidgetInfo::selected(egui::Role::Button, true, on, &title));
         if on {
             ui.painter().rect_filled(rect, t.radius, t.accent_soft);
         } else if r.hovered() {
@@ -541,8 +541,8 @@ fn billing_words(billing: Billing, tr: impl Fn(&str) -> String) -> (String, Stri
 fn model_options_loading(ui: &mut Ui, backend: &str) {
     ui.add_enabled_ui(false, |ui| {
         controls(ui, |ui| {
-            ui.label(tr("Context window"));
-            widgets::dropdown(("model-context", backend)).selected_text(tr("Default")).show_ui(ui, |_| {});
+            let label = ui.label(tr("Context window"));
+            widgets::dropdown(("model-context", backend)).selected_text(tr("Default")).show_ui(ui, |_| {}).response.labelled_by(label.id);
         });
     });
 }
@@ -776,18 +776,23 @@ fn ai(app: &mut CraftApp, ui: &mut Ui) {
                                 }
                             }
                             if !effort_levels.is_empty() {
-                                ui.label(RichText::new(tr("Effort:")).color(t.text_faint).size(theme::CAPTION));
+                                let label = ui.label(RichText::new(tr("Effort:")).color(t.text_faint).size(theme::CAPTION));
                                 let shown = effort.map_or("default", craft_anything_ai::Effort::as_str);
-                                widgets::dropdown(("effort", &b.name)).selected_text(shown).show_ui(ui, |ui| {
-                                    // Claude always has a level; an OpenAI-style API is sent none until one is chosen.
-                                    let unset = (effort_levels != craft_anything_ai::Effort::ALL).then_some(None);
-                                    for e in unset.into_iter().chain(effort_levels.iter().map(|&e| Some(e))) {
-                                        if widgets::menu_item(ui, e == effort, e.map_or("default", craft_anything_ai::Effort::as_str)).clicked() && e != effort
-                                        {
-                                            chosen_effort = Some((b.name.clone(), e));
+                                widgets::dropdown(("effort", &b.name))
+                                    .selected_text(shown)
+                                    .show_ui(ui, |ui| {
+                                        // Claude always has a level; an OpenAI-style API is sent none until one is chosen.
+                                        let unset = (effort_levels != craft_anything_ai::Effort::ALL).then_some(None);
+                                        for e in unset.into_iter().chain(effort_levels.iter().map(|&e| Some(e))) {
+                                            if widgets::menu_item(ui, e == effort, e.map_or("default", craft_anything_ai::Effort::as_str)).clicked()
+                                                && e != effort
+                                            {
+                                                chosen_effort = Some((b.name.clone(), e));
+                                            }
                                         }
-                                    }
-                                });
+                                    })
+                                    .response
+                                    .labelled_by(label.id);
                             }
                         });
                     }
@@ -797,18 +802,22 @@ fn ai(app: &mut CraftApp, ui: &mut Ui) {
                                 let mut changed = false;
                                 ui.add_enabled_ui(!draft.saving, |ui| {
                                     controls(ui, |ui| {
-                                        ui.label(tr("Context window"));
+                                        let ctx_label = ui.label(tr("Context window"));
                                         let label = draft
                                             .context
                                             .and_then(|value| choices.context.iter().find(|choice| choice.value == value))
                                             .map(|choice| tr(&choice.label))
                                             .unwrap_or_else(|| tr("Default"));
-                                        widgets::dropdown(("model-context", &b.name)).selected_text(label).show_ui(ui, |ui| {
-                                            changed |= widgets::menu_choice(ui, &mut draft.context, None, tr("Default"));
-                                            for choice in &choices.context {
-                                                changed |= widgets::menu_choice(ui, &mut draft.context, Some(choice.value), tr(&choice.label));
-                                            }
-                                        });
+                                        widgets::dropdown(("model-context", &b.name))
+                                            .selected_text(label)
+                                            .show_ui(ui, |ui| {
+                                                changed |= widgets::menu_choice(ui, &mut draft.context, None, tr("Default"));
+                                                for choice in &choices.context {
+                                                    changed |= widgets::menu_choice(ui, &mut draft.context, Some(choice.value), tr(&choice.label));
+                                                }
+                                            })
+                                            .response
+                                            .labelled_by(ctx_label.id);
                                     });
                                 });
                                 if changed {

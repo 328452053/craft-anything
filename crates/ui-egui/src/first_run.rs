@@ -344,7 +344,7 @@ fn option_row(ui: &mut Ui, icon: &str, title: &str, sub: &str, on: bool) -> egui
         icons::paint(ui, egui::Rect::from_center_size(egui::pos2(rect.right() - 26.0, rect.center().y), Vec2::splat(20.0)), "check", theme::icon::LG, t.accent);
     }
     widgets::focus_ring(ui, &resp, rect);
-    resp.widget_info(|| egui::WidgetInfo::selected(egui::WidgetType::SelectableLabel, true, on, tr(title)));
+    resp.widget_info(|| egui::WidgetInfo::selected(egui::Role::Button, true, on, tr(title)));
     resp.on_hover_cursor(egui::CursorIcon::PointingHand)
 }
 

@@ -7,8 +7,9 @@
 //! Confidence has its own fixed palette so "how sure are we" reads the same in both themes.
 
 use craft_anything_engine::evidence::Confidence;
+use craft_ui::fonts::{CraftFace, Family, I18nScripts, UiFonts};
 use egui::epaint::text::VariationCoords;
-use egui::{Color32, CornerRadius, FontData, FontDefinitions, FontFamily, FontId, FontTweak, Stroke, TextStyle, Visuals};
+use egui::{Color32, CornerRadius, FontData, FontFamily, FontId, FontTweak, Stroke, TextStyle, Visuals};
 use serde::{Deserialize, Serialize};
 use std::sync::Arc;
 
@@ -231,8 +232,6 @@ fn tokens_id() -> egui::Id {
 
 /// Figtree, a variable font: one file set to each weight used here.
 pub static FIGTREE: &[u8] = include_bytes!("../../../assets/fonts/Figtree-Variable.ttf");
-/// The faces cut from it: text, labels, and headings and emphasis.
-const FIGTREE_FACES: [(&str, f32); 3] = [("Figtree", 400.0), ("Figtree-Medium", 500.0), ("Figtree-SemiBold", 600.0)];
 pub static JETBRAINS_MONO: &[u8] = include_bytes!("../../../assets/fonts/JetBrainsMono-Regular.ttf");
 
 /// A font from the optional craft-fonts build input (empty unless built with `CRAFT_FONTS_DIR`).
@@ -246,39 +245,34 @@ pub struct CraftFont {
 
 include!(concat!(env!("OUT_DIR"), "/craft_fonts.rs"));
 
+/// Build the UI font configuration: Figtree (three weights: text, labels, and semibold for
+/// headings), JetBrains Mono (code), any embedded `CRAFT_FONTS`, and OS system font fallback on
+/// native targets.
+pub fn ui_fonts() -> UiFonts<'static> {
+    let tweak = |weight: f32| FontTweak { coords: VariationCoords::new([(*b"wght", weight)]), ..Default::default() };
+    let craft_faces: Vec<CraftFace> =
+        CRAFT_FONTS.iter().map(|f| CraftFace { family: f.family, style: f.style, scripts: f.scripts, bytes: f.bytes, index: 0 }).collect();
+    let mut fonts = UiFonts::new(&I18nScripts)
+        .app_face("Figtree", FontData::from_static(FIGTREE).tweak(tweak(400.0)), &[FontFamily::Proportional])
+        .app_face("Figtree-Medium", FontData::from_static(FIGTREE).tweak(tweak(500.0)), &[FontFamily::Name("medium".into())])
+        .app_face("Figtree-SemiBold", FontData::from_static(FIGTREE).tweak(tweak(600.0)), &[FontFamily::Name("semibold".into())])
+        .app_face("JetBrainsMono", FontData::from_static(JETBRAINS_MONO), &[FontFamily::Monospace])
+        .family(Family::proportional())
+        .family(Family::monospace())
+        .family(Family::named("medium").weight(500))
+        .family(Family::named("semibold").weight(600))
+        .craft_faces(&craft_faces)
+        .ui_language(&crate::i18n::language());
+    // `UiFonts::install` attaches `installed_system_font_provider` automatically when built with
+    // `craft-ui/system_fonts` on native targets.
+    let _ = &mut fonts;
+    fonts
+}
+
 /// Install Figtree (three weights: text, labels, and semibold for headings), JetBrains Mono
-/// (code), plus any craft-fonts as fallbacks.
+/// (code), any craft-fonts, and OS system font fallback.
 pub fn install_fonts(ctx: &egui::Context) {
-    let mut fonts = FontDefinitions::default();
-    for (name, weight) in FIGTREE_FACES {
-        let tweak = FontTweak { coords: VariationCoords::new([(*b"wght", weight)]), ..Default::default() };
-        fonts.font_data.insert(name.to_owned(), Arc::new(FontData::from_static(FIGTREE).tweak(tweak)));
-    }
-    fonts.font_data.insert("JetBrainsMono".to_owned(), Arc::new(FontData::from_static(JETBRAINS_MONO)));
-    let mut fallbacks = Vec::new();
-    let mut bold_fallbacks = Vec::new();
-    for f in CRAFT_FONTS {
-        let name = format!("craft:{}:{}", f.family, f.style);
-        fonts.font_data.insert(name.clone(), Arc::new(FontData::from_static(f.bytes)));
-        if f.style.eq_ignore_ascii_case("regular") {
-            fallbacks.push(name);
-        } else if f.style.eq_ignore_ascii_case("bold") {
-            bold_fallbacks.push(name);
-        }
-    }
-    // Sans first: a mincho/serif fallback makes Japanese and Chinese UI text look like prose.
-    let fallbacks = sans_first(fallbacks);
-    let bold_fallbacks = sans_first(bold_fallbacks);
-    fonts.families.entry(FontFamily::Proportional).or_default().insert(0, "Figtree".to_owned());
-    fonts.families.entry(FontFamily::Monospace).or_default().insert(0, "JetBrainsMono".to_owned());
-    for fam in [FontFamily::Proportional, FontFamily::Monospace] {
-        fonts.families.entry(fam).or_default().extend(fallbacks.iter().cloned());
-    }
-    let base: Vec<String> = fonts.families.get(&FontFamily::Proportional).cloned().unwrap_or_default();
-    for (fam, stack) in weighted_families(&base, &bold_fallbacks) {
-        fonts.families.insert(fam, stack);
-    }
-    ctx.set_fonts(fonts);
+    ui_fonts().install(ctx);
 }
 
 /// The medium and semibold families: Figtree's own weight first, then the app's own faces, then a
@@ -287,6 +281,7 @@ pub fn install_fonts(ctx: &egui::Context) {
 /// face, so it looked lighter than the Latin beside it (#1808). The app's own faces go before the
 /// bold ones because the Japanese and Chinese faces also carry Cyrillic and Greek, at full width:
 /// ahead of egui's own face, a Russian label came out half as wide again.
+#[cfg(test)]
 fn weighted_families(base: &[String], bold: &[String]) -> Vec<(FontFamily, Vec<String>)> {
     let (craft, own): (Vec<&String>, Vec<&String>) = base.iter().partition(|n| n.starts_with("craft:"));
     [("medium", "Figtree-Medium"), ("semibold", "Figtree-SemiBold")]
@@ -302,12 +297,14 @@ fn weighted_families(base: &[String], bold: &[String]) -> Vec<(FontFamily, Vec<S
 }
 
 /// Fallback faces, most wanted first. A stable sort keeps the manifest's order inside a rank.
+#[cfg(test)]
 fn sans_first(fallbacks: Vec<String>) -> Vec<String> {
     let mut ranked: Vec<(FallbackRank, String)> = fallbacks.into_iter().map(|n| (fallback_rank(&n), n)).collect();
     ranked.sort_by_key(|(rank, _)| *rank);
     ranked.into_iter().map(|(_, name)| name).collect()
 }
 
+#[cfg(test)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 enum FallbackRank {
     /// A face made for the interface's language (BIZ UDPGothic for Japanese).
@@ -324,6 +321,7 @@ enum FallbackRank {
 
 /// Which face a craft-fonts name looks like, from the family name: a face made for the interface's
 /// language first, a book face last.
+#[cfg(test)]
 fn fallback_rank(name: &str) -> FallbackRank {
     let n = name.to_ascii_lowercase();
     if n.contains("udpgothic") {
@@ -896,6 +894,39 @@ mod tests {
         assert_eq!(fallback_rank("craft:Unknown Face:Regular"), FallbackRank::Other);
         assert_eq!(fallback_rank("craft:BIZ UDMincho:Regular"), FallbackRank::Serif);
         assert_eq!(fallback_rank("craft:BIZ UDPGothic:Regular"), FallbackRank::Local);
+    }
+
+    /// Releases are built with craft-fonts (#19), and so is CI; a build without them still falls
+    /// back to installed OS system fonts on native targets so scripts like Hindi render and shape.
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn hindi_shapes_with_system_font_fallback() {
+        let Some(provider) = craft_ui::fonts::system_font_provider("hi") else {
+            return;
+        };
+        let ctx = egui::Context::default();
+        ui_fonts().system_provider(provider).install(&ctx);
+        ctx.run_ui(egui::RawInput::default(), |_| {}).textures_delta.clear();
+        let sample = "नमस्ते दुनिया";
+        let font = FontId::proportional(BODY);
+        // Only assert when the host OS has a Devanagari font installed (Windows and macOS always
+        // do; minimal Linux containers may not).
+        if !ctx.fonts_mut(|f| f.has_glyphs(&font, sample)) {
+            return;
+        }
+        let galley = ctx.fonts_mut(|f| f.layout_no_wrap(sample.to_owned(), font.clone(), Color32::WHITE));
+        assert!(galley.rect.width() > 0.0, "Hindi text should have positive width");
+        assert!(
+            galley.rows.first().is_some_and(|r| !r.glyphs.is_empty() && r.glyphs.len() <= sample.chars().count()),
+            "expected Hindi text to shape into glyphs for {sample:?}"
+        );
+        // HarfRust reorders the Devanagari short-i matra (`ि`, U+093F) visually before its base
+        // consonant (`क`, U+0915), so the leftmost glyph of `"कि"` is not standalone `"क"`.
+        let k_only = ctx.fonts_mut(|f| f.layout_no_wrap("क".to_owned(), font.clone(), Color32::WHITE));
+        let ki = ctx.fonts_mut(|f| f.layout_no_wrap("कि".to_owned(), font, Color32::WHITE));
+        let ki_glyphs = &ki.rows[0].glyphs;
+        assert_eq!(ki_glyphs.len(), 2, "expected 2 glyphs for कि, got {}", ki_glyphs.len());
+        assert_ne!(ki_glyphs[0].uv_rect, k_only.rows[0].glyphs[0].uv_rect, "expected HarfRust to place ि before क");
     }
 
     /// Releases are built with craft-fonts (#19), and so is CI; a build without them has only

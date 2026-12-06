@@ -179,7 +179,7 @@ fn toolbar(ui: &mut Ui, rect: egui::Rect, id: Id, look: &mut Look, run: &Rebuild
         focused |= r.has_focus();
         let wrap = look.wrap;
         let r = icons::button(ui, "wrap-text", BUTTON, wrap, "Wrap long lines");
-        r.widget_info(|| egui::WidgetInfo::selected(egui::WidgetType::Checkbox, true, wrap, tr("Wrap long lines")));
+        r.widget_info(|| egui::WidgetInfo::selected(egui::Role::CheckBox, true, wrap, tr("Wrap long lines")));
         if r.clicked() {
             look.wrap = !look.wrap;
         }

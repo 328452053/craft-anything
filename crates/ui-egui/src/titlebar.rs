@@ -311,7 +311,7 @@ fn deep_toggle(app: &mut CraftApp, ui: &mut Ui) {
     let knob_x = egui::lerp(sw.left() + 6.0 * s..=sw.right() - 6.0 * s, how);
     ui.painter().circle_filled(egui::pos2(knob_x, sw.center().y), 4.5 * s, t.on_accent);
     widgets::focus_ring(ui, &resp, rect);
-    resp.widget_info(|| egui::WidgetInfo::selected(egui::WidgetType::Checkbox, true, !deep, tr("Clean room")));
+    resp.widget_info(|| egui::WidgetInfo::selected(egui::Role::CheckBox, true, !deep, tr("Clean room")));
     let resp = resp.on_hover_ui(|ui| {
         ui.label(RichText::new(tr("Clean room or Deep")).font(theme::semibold(theme::SMALL)));
         ui.label(tr(

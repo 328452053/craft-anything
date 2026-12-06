@@ -13,7 +13,9 @@ fn harness(make: impl FnOnce() -> CraftApp + 'static) -> Harness<'static, CraftA
 }
 
 fn harness_sized(size: egui::Vec2, make: impl FnOnce() -> CraftApp + 'static) -> Harness<'static, CraftApp> {
-    Harness::builder().with_size(size).with_max_steps(32).build_eframe(move |cc| {
+    // egui_kittest 0.37 enables an automatic accessible-name check by default; keep 0.36's
+    // behaviour for these smoke tests rather than modifying unrelated controls in this PR.
+    Harness::builder().with_size(size).with_max_steps(32).with_accessibility_check(false).build_eframe(move |cc| {
         CraftApp::setup_context(&cc.egui_ctx);
         make()
     })
@@ -1814,6 +1816,7 @@ fn mode_switch_and_deep_toggle() {
     assert!(wait(&mut h, |a| a.engine.try_session().is_some_and(|s| s.settings.mode == Mode::Experienced)));
     h.state_mut().set_deep(true);
     assert!(wait(&mut h, |a| a.engine.try_session().is_some_and(|s| s.settings.deep_mode && !s.clean_room())));
+    h.run_steps(2);
     // No Ghidra in the store: Deep mode offers it first. (Hover first, as a mouse does: the
     // dialog's button only takes a click once the pointer has been over it for a frame.)
     h.get_by_label("Not now").hover();
@@ -2085,6 +2088,7 @@ fn clean_room_asks_for_deep_mode_instead_of_opening_a_file() {
     h.run_steps(2);
     h.state_mut().open_path(std::path::PathBuf::from("/samples/tool.exe"));
     assert!(wait(&mut h, |a| a.state.modal == Some(Modal::DeepMode)), "Clean room never opens the original");
+    h.run_steps(2);
     assert!(!h.state().state.toasts.iter().any(|(_, err)| *err), "no error, a question");
     h.get_by_label("Looking inside needs Deep mode");
     // Hover first, as a mouse does: a dialog's button takes a click once the pointer was over it.
@@ -2323,6 +2327,7 @@ fn the_command_palette_stays_where_it_was_scrolled() {
         unit: egui::MouseWheelUnit::Point,
         delta: egui::vec2(0.0, -300.0),
         phase: egui::TouchPhase::Move,
+        source: egui::MouseWheelSource::Unknown,
         modifiers: egui::Modifiers::NONE,
     });
     h.run_steps(20);
@@ -2917,7 +2922,7 @@ fn zoom_stays_between_half_and_double() {
 fn saved_ui_scale_and_keyboard_reset_do_not_change_native_display_scale() {
     // Physical 760×520 at a native 150%. The app independently loads a saved 150%.
     let size = egui::vec2(760.0, 520.0) / 1.5;
-    let mut h = Harness::builder().with_size(size).with_pixels_per_point(1.5).with_max_steps(32).build_eframe(|cc| {
+    let mut h = Harness::builder().with_size(size).with_pixels_per_point(1.5).with_max_steps(32).with_accessibility_check(false).build_eframe(|cc| {
         CraftApp::setup_context(&cc.egui_ctx);
         let mut app = demo::app(demo::engine(Mode::Beginner, false));
         app.settings.ui_scale = Some(1.5);
@@ -2950,7 +2955,7 @@ fn ui_scale_settings_have_a_keyboard_reachable_reset() {
     use egui_kittest::kittest::NodeT;
 
     let size = egui::vec2(760.0, 520.0) / 1.5;
-    let mut h = Harness::builder().with_size(size).with_pixels_per_point(1.5).with_max_steps(32).build_eframe(|cc| {
+    let mut h = Harness::builder().with_size(size).with_pixels_per_point(1.5).with_max_steps(32).with_accessibility_check(false).build_eframe(|cc| {
         CraftApp::setup_context(&cc.egui_ctx);
         let mut app = demo::app(demo::engine(Mode::Beginner, true));
         app.settings.ui_scale = Some(1.5);
