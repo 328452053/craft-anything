@@ -409,12 +409,14 @@ fn language(app: &mut CraftApp, ui: &mut Ui) {
             if widgets::menu_item(ui, app.settings.language.trim().is_empty(), tr("System")).clicked() {
                 app.settings.language.clear();
                 crate::i18n::set_language("");
+                crate::theme::install_fonts(ui.ctx());
                 app.settings_changed();
             }
             for l in LANGUAGES {
                 if widgets::menu_item(ui, selected == Some(l.code), l.name).clicked() {
                     app.settings.language = l.code.into();
                     crate::i18n::set_language(l.code);
+                    crate::theme::install_fonts(ui.ctx());
                     app.settings_changed();
                 }
             }

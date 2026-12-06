@@ -245,8 +245,10 @@ fn main() -> eframe::Result {
             options,
             Box::new(move |cc| {
                 log::info!("window open");
-                CraftApp::setup_context(&cc.egui_ctx);
+                // Construct `CraftApp` first so it applies the saved interface language before
+                // `setup_context` installs the font stack.
                 let mut app = CraftApp::new(engine, hub);
+                CraftApp::setup_context(&cc.egui_ctx);
                 if !is_nightly {
                     app.show_update_outcome_on_start();
                 }

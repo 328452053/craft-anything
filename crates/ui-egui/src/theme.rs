@@ -257,6 +257,8 @@ pub fn ui_fonts() -> UiFonts<'static> {
         .app_face("Figtree-Medium", FontData::from_static(FIGTREE).tweak(tweak(500.0)), &[FontFamily::Name("medium".into())])
         .app_face("Figtree-SemiBold", FontData::from_static(FIGTREE).tweak(tweak(600.0)), &[FontFamily::Name("semibold".into())])
         .app_face("JetBrainsMono", FontData::from_static(JETBRAINS_MONO), &[FontFamily::Monospace])
+        // Keep egui's Latin/Cyrillic/Greek face ahead of CJK craft-fonts (see #1808).
+        .egui_face("Ubuntu-Light", &[FontFamily::Proportional, FontFamily::Name("medium".into()), FontFamily::Name("semibold".into())])
         .family(Family::proportional())
         .family(Family::monospace())
         .family(Family::named("medium").weight(500))
@@ -927,6 +929,21 @@ mod tests {
         let ki_glyphs = &ki.rows[0].glyphs;
         assert_eq!(ki_glyphs.len(), 2, "expected 2 glyphs for कि, got {}", ki_glyphs.len());
         assert_ne!(ki_glyphs[0].uv_rect, k_only.rows[0].glyphs[0].uv_rect, "expected HarfRust to place ि before क");
+    }
+
+    /// `Ubuntu-Light` stays ahead of CJK craft-fonts in Proportional, medium, and semibold so
+    /// Cyrillic and Greek glyphs use Latin-proportioned faces rather than full-width CJK faces.
+    #[test]
+    fn ubuntu_light_precedes_craft_faces_in_proportional_and_weighted_families() {
+        let defs = ui_fonts().stack().definitions;
+        for family in [FontFamily::Proportional, FontFamily::Name("medium".into()), FontFamily::Name("semibold".into())] {
+            let chain = defs.families.get(&family).unwrap_or_else(|| panic!("{family:?} missing"));
+            let ubuntu = chain.iter().position(|n| n == "Ubuntu-Light").unwrap_or_else(|| panic!("Ubuntu-Light missing from {family:?}: {chain:?}"));
+            assert!(ubuntu > 0, "Figtree should precede Ubuntu-Light in {family:?}: {chain:?}");
+            if let Some(first_craft) = chain.iter().position(|n| n.starts_with("Noto ") || n.starts_with("BIZ ")) {
+                assert!(ubuntu < first_craft, "Ubuntu-Light should precede craft faces in {family:?}: {chain:?}");
+            }
+        }
     }
 
     /// Releases are built with craft-fonts (#19), and so is CI; a build without them has only
