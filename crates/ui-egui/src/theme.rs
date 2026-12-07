@@ -274,7 +274,30 @@ pub fn ui_fonts() -> UiFonts<'static> {
 /// Install Figtree (three weights: text, labels, and semibold for headings), JetBrains Mono
 /// (code), any craft-fonts, and OS system font fallback.
 pub fn install_fonts(ctx: &egui::Context) {
-    ui_fonts().install(ctx);
+    font_stack().install(ctx);
+}
+
+/// Build the resolved font stack, preserving bold `craft-fonts` fallbacks in `medium` (#1808)
+/// since `UiFonts` only attaches bold craft faces at weight `>= 600`.
+fn font_stack() -> craft_ui::fonts::Stack {
+    let mut stack = ui_fonts().stack();
+    let semibold = stack.definitions.families.get(&FontFamily::Name("semibold".into())).cloned().unwrap_or_default();
+    let bold_craft: Vec<String> = semibold
+        .into_iter()
+        .filter(|name| CRAFT_FONTS.iter().any(|f| f.style.eq_ignore_ascii_case("bold") && format!("{} {}", f.family, f.style) == *name))
+        .collect();
+    if !bold_craft.is_empty()
+        && let Some(medium_chain) = stack.definitions.families.get_mut(&FontFamily::Name("medium".into()))
+    {
+        let regular_pos =
+            medium_chain.iter().position(|name| CRAFT_FONTS.iter().any(|f| format!("{} {}", f.family, f.style) == *name)).unwrap_or(medium_chain.len());
+        for (offset, face) in bold_craft.into_iter().enumerate() {
+            if !medium_chain.contains(&face) {
+                medium_chain.insert(regular_pos + offset, face);
+            }
+        }
+    }
+    stack
 }
 
 /// The medium and semibold families: Figtree's own weight first, then the app's own faces, then a
@@ -903,19 +926,13 @@ mod tests {
     #[cfg(not(target_arch = "wasm32"))]
     #[test]
     fn hindi_shapes_with_system_font_fallback() {
-        let Some(provider) = craft_ui::fonts::system_font_provider("hi") else {
-            return;
-        };
+        let provider = craft_ui::fonts::system_font_provider("hi").expect("system_font_provider(\"hi\") should be available on native targets");
         let ctx = egui::Context::default();
         ui_fonts().system_provider(provider).install(&ctx);
         ctx.run_ui(egui::RawInput::default(), |_| {}).textures_delta.clear();
         let sample = "नमस्ते दुनिया";
         let font = FontId::proportional(BODY);
-        // Only assert when the host OS has a Devanagari font installed (Windows and macOS always
-        // do; minimal Linux containers may not).
-        if !ctx.fonts_mut(|f| f.has_glyphs(&font, sample)) {
-            return;
-        }
+        assert!(ctx.fonts_mut(|f| f.has_glyphs(&font, sample)), "expected Hindi ({sample}) glyphs from OS system font fallback");
         let galley = ctx.fonts_mut(|f| f.layout_no_wrap(sample.to_owned(), font.clone(), Color32::WHITE));
         assert!(galley.rect.width() > 0.0, "Hindi text should have positive width");
         assert!(
@@ -932,16 +949,28 @@ mod tests {
     }
 
     /// `Ubuntu-Light` stays ahead of CJK craft-fonts in Proportional, medium, and semibold so
-    /// Cyrillic and Greek glyphs use Latin-proportioned faces rather than full-width CJK faces.
+    /// Cyrillic and Greek glyphs use Latin-proportioned faces rather than full-width CJK faces,
+    /// and `medium` keeps bold craft faces ahead of regular ones (#1808).
     #[test]
     fn ubuntu_light_precedes_craft_faces_in_proportional_and_weighted_families() {
-        let defs = ui_fonts().stack().definitions;
+        let defs = font_stack().definitions;
         for family in [FontFamily::Proportional, FontFamily::Name("medium".into()), FontFamily::Name("semibold".into())] {
             let chain = defs.families.get(&family).unwrap_or_else(|| panic!("{family:?} missing"));
             let ubuntu = chain.iter().position(|n| n == "Ubuntu-Light").unwrap_or_else(|| panic!("Ubuntu-Light missing from {family:?}: {chain:?}"));
             assert!(ubuntu > 0, "Figtree should precede Ubuntu-Light in {family:?}: {chain:?}");
             if let Some(first_craft) = chain.iter().position(|n| n.starts_with("Noto ") || n.starts_with("BIZ ")) {
                 assert!(ubuntu < first_craft, "Ubuntu-Light should precede craft faces in {family:?}: {chain:?}");
+            }
+        }
+        if let Some(bold_face) = CRAFT_FONTS.iter().find(|f| f.style.eq_ignore_ascii_case("bold")) {
+            let bold_name = format!("{} {}", bold_face.family, bold_face.style);
+            let regular_name = format!("{} Regular", bold_face.family);
+            for family in [FontFamily::Name("medium".into()), FontFamily::Name("semibold".into())] {
+                let chain = &defs.families[&family];
+                let bold_idx = chain.iter().position(|n| *n == bold_name).unwrap_or_else(|| panic!("{bold_name} missing in {family:?}: {chain:?}"));
+                if let Some(reg_idx) = chain.iter().position(|n| *n == regular_name) {
+                    assert!(bold_idx < reg_idx, "{bold_name} should precede {regular_name} in {family:?}: {chain:?}");
+                }
             }
         }
     }

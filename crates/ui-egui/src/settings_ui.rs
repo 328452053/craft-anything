@@ -214,6 +214,17 @@ fn row(ui: &mut Ui, title: &str, sub: &str, add: impl FnOnce(&mut Ui)) {
     row_with_subtitle(ui, title, &tr(sub), add);
 }
 
+fn row_label_key() -> egui::Id {
+    egui::Id::new("settings-current-row-label")
+}
+
+fn label_from_row(resp: egui::Response, ui: &Ui) -> egui::Response {
+    match ui.data(|d| d.get_temp::<Option<egui::Id>>(row_label_key())).flatten() {
+        Some(id) => resp.labelled_by(id),
+        None => resp,
+    }
+}
+
 fn row_with_subtitle(ui: &mut Ui, title: &str, sub: &str, add: impl FnOnce(&mut Ui)) {
     let t = Tokens::get(ui.ctx());
     let narrow = ui.available_width() < theme::breakpoint::SETTINGS_LABELS;
@@ -222,32 +233,38 @@ fn row_with_subtitle(ui: &mut Ui, title: &str, sub: &str, add: impl FnOnce(&mut 
     let add = |ui: &mut Ui| {
         ui.scope_builder(egui::UiBuilder::new().id(egui::Id::new(("settings-row-controls", title))), add);
     };
-    let labels = |ui: &mut Ui| {
+    let labels = |ui: &mut Ui| -> egui::Id {
         ui.set_width(if narrow { ui.available_width() } else { 280.0 });
         let title = RichText::new(tr(title)).font(theme::medium(theme::BODY));
-        if narrow {
-            ui.label(title);
+        let label_id = if narrow {
+            ui.label(title).id
         } else {
             ui.allocate_ui_with_layout(Vec2::new(ui.available_width(), widgets::control_height()), egui::Layout::left_to_right(egui::Align::Center), |ui| {
-                ui.label(title);
-            });
-        }
+                ui.label(title).id
+            })
+            .inner
+        };
         if !sub.is_empty() {
             ui.add(egui::Label::new(RichText::new(sub).color(t.text_faint).size(theme::CAPTION).line_height(Some(theme::leading(theme::CAPTION)))).wrap());
         }
+        label_id
     };
     if narrow {
         ui.vertical(|ui| {
-            ui.vertical(labels);
+            let id = ui.vertical(labels).inner;
+            ui.data_mut(|d| d.insert_temp(row_label_key(), Some(id)));
             controls(ui, add);
+            ui.data_mut(|d| d.remove::<Option<egui::Id>>(row_label_key()));
         });
     } else {
         ui.horizontal_top(|ui| {
-            ui.vertical(labels);
+            let id = ui.vertical(labels).inner;
             ui.add_space(theme::space::LG);
             // The title and a standard control share a line. Keep the same scope ID as on narrow rows.
             let h = widgets::control_height();
+            ui.data_mut(|d| d.insert_temp(row_label_key(), Some(id)));
             ui.allocate_ui_with_layout(Vec2::new(ui.available_width(), h), egui::Layout::left_to_right(egui::Align::Center), add);
+            ui.data_mut(|d| d.remove::<Option<egui::Id>>(row_label_key()));
         });
     }
     ui.add_space(theme::space::MD);
@@ -325,7 +342,7 @@ fn general(app: &mut CraftApp, ui: &mut Ui) {
     }
     one_control(ui, "When a folder you pick has files", "Whether they're the app to edit in place, or material the app starts from beside them.", |ui| {
         let current = crate::folders::EXISTING_CHOICES.iter().find(|(_, v)| *v == app.settings.existing_files).map_or("Ask each time", |(l, _)| *l);
-        widgets::dropdown("existing-files").selected_text(tr(current)).show_ui(ui, |ui| {
+        let r = widgets::dropdown("existing-files").selected_text(tr(current)).show_ui(ui, |ui| {
             for (label, value) in crate::folders::EXISTING_CHOICES {
                 if widgets::menu_item(ui, app.settings.existing_files == value, tr(label)).clicked() {
                     app.settings.existing_files = value;
@@ -333,6 +350,7 @@ fn general(app: &mut CraftApp, ui: &mut Ui) {
                 }
             }
         });
+        label_from_row(r.response, ui);
     });
     row(ui, "Theme", "", |ui| {
         // System first: it's the default, and the other two are what it picks between.
@@ -405,7 +423,7 @@ fn language(app: &mut CraftApp, ui: &mut Ui) {
     one_control(ui, "Language", "", |ui| {
         let selected = (!app.settings.language.trim().is_empty()).then(|| crate::i18n::language_from_tag(&app.settings.language).unwrap_or("en"));
         let current = LANGUAGES.iter().find(|l| Some(l.code) == selected).map(|l| l.name).unwrap_or("System");
-        widgets::dropdown("lang").selected_text(tr(current)).show_ui(ui, |ui| {
+        let r = widgets::dropdown("lang").selected_text(tr(current)).show_ui(ui, |ui| {
             if widgets::menu_item(ui, app.settings.language.trim().is_empty(), tr("System")).clicked() {
                 app.settings.language.clear();
                 crate::i18n::set_language("");
@@ -421,6 +439,7 @@ fn language(app: &mut CraftApp, ui: &mut Ui) {
                 }
             }
         });
+        label_from_row(r.response, ui);
     });
 }
 
@@ -1473,7 +1492,7 @@ fn number<T: egui::emath::Numeric>(ui: &mut Ui, value: &mut T, range: std::ops::
     ui.scope(|ui| {
         ui.style_mut().text_styles.insert(egui::TextStyle::Button, theme::medium(widgets::CONTROL_TEXT));
         ui.spacing_mut().interact_size = Vec2::new(NUMBER_W, h);
-        ui.add(egui::DragValue::new(value).range(range).prefix(prefix).suffix(suffix)).changed()
+        label_from_row(ui.add(egui::DragValue::new(value).range(range).prefix(prefix).suffix(suffix)), ui).changed()
     })
     .inner
 }
@@ -1533,7 +1552,7 @@ fn builds(app: &mut CraftApp, ui: &mut Ui) {
     let table = craft_anything_engines::assets::Catalogue::built_in();
     one_control(ui, "Picture model", "What pictures and textures are made with.", |ui| {
         let current = table.image_model(a.image_model.as_deref()).or_else(|_| table.image_model(None)).map(|m| m.name.clone()).unwrap_or_default();
-        widgets::dropdown("image-model").selected_text(current).show_ui(ui, |ui| {
+        let r = widgets::dropdown("image-model").selected_text(current).show_ui(ui, |ui| {
             for m in table.images() {
                 let cost = m.cost(craft_anything_engines::assets::Shape::Square);
                 let label = if cost > 0.0 {
@@ -1548,6 +1567,7 @@ fn builds(app: &mut CraftApp, ui: &mut Ui) {
                 }
             }
         });
+        label_from_row(r.response, ui);
     });
     if table.image_model(app.settings.assets.image_model.as_deref()).is_ok_and(|m| m.id == craft_anything_engines::assets::comfyui::ID) {
         changed |= comfy_rows(app, ui);
