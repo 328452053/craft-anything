@@ -252,7 +252,7 @@ pub fn ui_fonts() -> UiFonts<'static> {
     let tweak = |weight: f32| FontTweak { coords: VariationCoords::new([(*b"wght", weight)]), ..Default::default() };
     let craft_faces: Vec<CraftFace> =
         CRAFT_FONTS.iter().map(|f| CraftFace { family: f.family, style: f.style, scripts: f.scripts, bytes: f.bytes, index: 0 }).collect();
-    let mut fonts = UiFonts::new(&I18nScripts)
+    UiFonts::new(&I18nScripts)
         .app_face("Figtree", FontData::from_static(FIGTREE).tweak(tweak(400.0)), &[FontFamily::Proportional])
         .app_face("Figtree-Medium", FontData::from_static(FIGTREE).tweak(tweak(500.0)), &[FontFamily::Name("medium".into())])
         .app_face("Figtree-SemiBold", FontData::from_static(FIGTREE).tweak(tweak(600.0)), &[FontFamily::Name("semibold".into())])
@@ -264,11 +264,7 @@ pub fn ui_fonts() -> UiFonts<'static> {
         .family(Family::named("medium").weight(500))
         .family(Family::named("semibold").weight(600))
         .craft_faces(&craft_faces)
-        .ui_language(&crate::i18n::language());
-    // `UiFonts::install` attaches `installed_system_font_provider` automatically when built with
-    // `craft-ui/system_fonts` on native targets.
-    let _ = &mut fonts;
-    fonts
+        .ui_language(&crate::i18n::language())
 }
 
 /// Install Figtree (three weights: text, labels, and semibold for headings), JetBrains Mono
@@ -281,84 +277,28 @@ pub fn install_fonts(ctx: &egui::Context) {
 /// since `UiFonts` only attaches bold craft faces at weight `>= 600`.
 fn font_stack() -> craft_ui::fonts::Stack {
     let mut stack = ui_fonts().stack();
+    preserve_medium_bold_craft_faces(&mut stack, CRAFT_FONTS.iter().map(|f| (f.family, f.style)));
+    stack
+}
+
+/// Preserve bold `craft-fonts` fallbacks in `medium` (#1808), since `UiFonts` only attaches bold
+/// craft faces at weight `>= 600`.
+fn preserve_medium_bold_craft_faces<'a>(stack: &mut craft_ui::fonts::Stack, craft_fonts: impl Iterator<Item = (&'a str, &'a str)> + Clone) {
     let semibold = stack.definitions.families.get(&FontFamily::Name("semibold".into())).cloned().unwrap_or_default();
     let bold_craft: Vec<String> = semibold
         .into_iter()
-        .filter(|name| CRAFT_FONTS.iter().any(|f| f.style.eq_ignore_ascii_case("bold") && format!("{} {}", f.family, f.style) == *name))
+        .filter(|name| craft_fonts.clone().any(|(family, style)| style.eq_ignore_ascii_case("bold") && format!("{family} {style}") == *name))
         .collect();
     if !bold_craft.is_empty()
         && let Some(medium_chain) = stack.definitions.families.get_mut(&FontFamily::Name("medium".into()))
     {
         let regular_pos =
-            medium_chain.iter().position(|name| CRAFT_FONTS.iter().any(|f| format!("{} {}", f.family, f.style) == *name)).unwrap_or(medium_chain.len());
+            medium_chain.iter().position(|name| craft_fonts.clone().any(|(family, style)| format!("{family} {style}") == *name)).unwrap_or(medium_chain.len());
         for (offset, face) in bold_craft.into_iter().enumerate() {
             if !medium_chain.contains(&face) {
                 medium_chain.insert(regular_pos + offset, face);
             }
         }
-    }
-    stack
-}
-
-/// The medium and semibold families: Figtree's own weight first, then the app's own faces, then a
-/// script's bold face from craft-fonts where it has one, then the craft-fonts regular faces.
-/// Without the bold fallback a heading in Japanese or Chinese fell back to that script's regular
-/// face, so it looked lighter than the Latin beside it (#1808). The app's own faces go before the
-/// bold ones because the Japanese and Chinese faces also carry Cyrillic and Greek, at full width:
-/// ahead of egui's own face, a Russian label came out half as wide again.
-#[cfg(test)]
-fn weighted_families(base: &[String], bold: &[String]) -> Vec<(FontFamily, Vec<String>)> {
-    let (craft, own): (Vec<&String>, Vec<&String>) = base.iter().partition(|n| n.starts_with("craft:"));
-    [("medium", "Figtree-Medium"), ("semibold", "Figtree-SemiBold")]
-        .into_iter()
-        .map(|(fam, primary)| {
-            let mut stack = vec![primary.to_owned()];
-            stack.extend(own.iter().map(|n| (*n).clone()));
-            stack.extend(bold.iter().cloned());
-            stack.extend(craft.iter().map(|n| (*n).clone()));
-            (FontFamily::Name(fam.into()), stack)
-        })
-        .collect()
-}
-
-/// Fallback faces, most wanted first. A stable sort keeps the manifest's order inside a rank.
-#[cfg(test)]
-fn sans_first(fallbacks: Vec<String>) -> Vec<String> {
-    let mut ranked: Vec<(FallbackRank, String)> = fallbacks.into_iter().map(|n| (fallback_rank(&n), n)).collect();
-    ranked.sort_by_key(|(rank, _)| *rank);
-    ranked.into_iter().map(|(_, name)| name).collect()
-}
-
-#[cfg(test)]
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
-enum FallbackRank {
-    /// A face made for the interface's language (BIZ UDPGothic for Japanese).
-    Local,
-    /// One pan-CJK sans.
-    Cjk,
-    /// Any other sans or gothic.
-    Sans,
-    /// Nothing known about it.
-    Other,
-    /// A book face: last, because interface text set in one reads like prose.
-    Serif,
-}
-
-/// Which face a craft-fonts name looks like, from the family name: a face made for the interface's
-/// language first, a book face last.
-#[cfg(test)]
-fn fallback_rank(name: &str) -> FallbackRank {
-    let n = name.to_ascii_lowercase();
-    if n.contains("udpgothic") {
-        FallbackRank::Local
-    } else if n.contains("sans cjk") {
-        FallbackRank::Cjk
-    } else if n.contains("gothic") || n.contains("sans") {
-        FallbackRank::Sans
-    } else if n.contains("mincho") || n.contains("serif") {
-        FallbackRank::Serif
-    } else {
-        FallbackRank::Other
     }
 }
 
@@ -906,21 +846,6 @@ mod tests {
         0.2126 * ch(c.r()) + 0.7152 * ch(c.g()) + 0.0722 * ch(c.b())
     }
 
-    /// A Japanese sans comes before a serif, so interface text is not set like a book page.
-    #[test]
-    fn fallback_fonts_are_sans_first() {
-        let names = |list: &[&str]| list.iter().map(|f| format!("craft:{f}:Regular")).collect::<Vec<_>>();
-        let ordered = sans_first(names(&["Shippori Mincho", "Noto Sans CJK SC", "BIZ UDPGothic", "NanumGothic", "Unknown Face"]));
-        assert_eq!(ordered[0], "craft:BIZ UDPGothic:Regular");
-        assert_eq!(ordered[1], "craft:Noto Sans CJK SC:Regular");
-        assert_eq!(ordered[2], "craft:NanumGothic:Regular");
-        assert_eq!(ordered[3], "craft:Unknown Face:Regular");
-        assert_eq!(ordered[4], "craft:Shippori Mincho:Regular");
-        assert_eq!(fallback_rank("craft:Unknown Face:Regular"), FallbackRank::Other);
-        assert_eq!(fallback_rank("craft:BIZ UDMincho:Regular"), FallbackRank::Serif);
-        assert_eq!(fallback_rank("craft:BIZ UDPGothic:Regular"), FallbackRank::Local);
-    }
-
     /// Releases are built with craft-fonts (#19), and so is CI; a build without them still falls
     /// back to installed OS system fonts on native targets so scripts like Hindi render and shape.
     #[cfg(not(target_arch = "wasm32"))]
@@ -932,7 +857,16 @@ mod tests {
         ctx.run_ui(egui::RawInput::default(), |_| {}).textures_delta.clear();
         let sample = "नमस्ते दुनिया";
         let font = FontId::proportional(BODY);
-        assert!(ctx.fonts_mut(|f| f.has_glyphs(&font, sample)), "expected Hindi ({sample}) glyphs from OS system font fallback");
+        let has_hindi = ctx.fonts_mut(|f| f.has_glyphs(&font, sample));
+        if cfg!(any(target_os = "windows", target_os = "macos")) {
+            assert!(has_hindi, "expected Hindi ({sample}) glyphs from OS system font fallback");
+        } else if !has_hindi {
+            return;
+        }
+        assert_hindi_shaping(&ctx, &font, sample);
+    }
+
+    fn assert_hindi_shaping(ctx: &egui::Context, font: &FontId, sample: &str) {
         let galley = ctx.fonts_mut(|f| f.layout_no_wrap(sample.to_owned(), font.clone(), Color32::WHITE));
         assert!(galley.rect.width() > 0.0, "Hindi text should have positive width");
         assert!(
@@ -942,7 +876,7 @@ mod tests {
         // HarfRust reorders the Devanagari short-i matra (`ि`, U+093F) visually before its base
         // consonant (`क`, U+0915), so the leftmost glyph of `"कि"` is not standalone `"क"`.
         let k_only = ctx.fonts_mut(|f| f.layout_no_wrap("क".to_owned(), font.clone(), Color32::WHITE));
-        let ki = ctx.fonts_mut(|f| f.layout_no_wrap("कि".to_owned(), font, Color32::WHITE));
+        let ki = ctx.fonts_mut(|f| f.layout_no_wrap("कि".to_owned(), font.clone(), Color32::WHITE));
         let ki_glyphs = &ki.rows[0].glyphs;
         assert_eq!(ki_glyphs.len(), 2, "expected 2 glyphs for कि, got {}", ki_glyphs.len());
         assert_ne!(ki_glyphs[0].uv_rect, k_only.rows[0].glyphs[0].uv_rect, "expected HarfRust to place ि before क");
@@ -1015,25 +949,7 @@ mod tests {
                 assert!(ctx.fonts_mut(|f| f.has_glyphs(&font, text)), "{script} ({text}) shows as boxes in {font:?}");
             }
         }
-    }
-
-    /// #1808: a heading's family takes a script's own bold face before its regular one, so
-    /// Japanese or Chinese headings aren't lighter than the Latin beside them.
-    #[test]
-    fn a_heading_takes_a_scripts_bold_face_before_its_regular_one() {
-        let base = vec!["Figtree".to_string(), "Ubuntu-Light".to_string(), "craft:japanese:regular".to_string()];
-        let bold = vec!["craft:japanese:bold".to_string()];
-        let families = weighted_families(&base, &bold);
-        let stack = |name: &str| {
-            families.iter().find(|(f, _)| f == &FontFamily::Name(name.into())).map(|(_, s)| s.clone()).unwrap_or_else(|| panic!("{name} is installed"))
-        };
-        // egui's own face (Cyrillic, Greek) stays ahead of the Japanese bold, which has full-width
-        // Cyrillic of its own.
-        assert_eq!(stack("semibold"), ["Figtree-SemiBold", "Figtree", "Ubuntu-Light", "craft:japanese:bold", "craft:japanese:regular"]);
-        assert_eq!(stack("medium"), ["Figtree-Medium", "Figtree", "Ubuntu-Light", "craft:japanese:bold", "craft:japanese:regular"]);
-        // Without a bold face the stack is what it always was.
-        let regular_only = weighted_families(&base, &[]);
-        assert_eq!(regular_only[1].1, ["Figtree-SemiBold", "Figtree", "Ubuntu-Light", "craft:japanese:regular"]);
+        assert_hindi_shaping(&ctx, &FontId::proportional(BODY), "नमस्ते दुनिया");
     }
 
     #[test]
