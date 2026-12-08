@@ -227,7 +227,7 @@ pub fn conversation(app: &mut CraftApp, ui: &mut Ui, dense: bool) {
     let pad = ((width - max_w) / 2.0).max(0.0);
     // The history gets exactly what the composer leaves (its height is measured last frame), so
     // a panel never grows to fit us.
-    let comp_id = ui.id().with(("composer-h", dense));
+    let comp_id = ui.scope_id().with(("composer-h", dense));
     // Before the first measure, a guess that isn't short: anything left over on that frame grows
     // the console's panel, and it keeps that size.
     let comp_h = ui.data(|d| d.get_temp::<f32>(comp_id)).unwrap_or(if dense { 125.0 } else { 70.0 });
@@ -398,7 +398,7 @@ fn disabled_backend_recovery(app: &mut CraftApp, ui: &mut Ui) {
     let Some(name) = app.backends.iter().find(|b| Some(&b.name) == app.state.backend.as_ref() && !b.enabled).map(|b| b.name.clone()) else {
         return;
     };
-    let pending_id = ui.id().with(("enable-chat-backend", &name));
+    let pending_id = ui.scope_id().with(("enable-chat-backend", &name));
     let pending = ui.data(|d| d.get_temp::<u64>(pending_id)).is_some_and(|id| app.jobs.list.iter().any(|j| j.id == id && j.outcome.is_none()));
     if !pending {
         ui.data_mut(|d| d.remove::<u64>(pending_id));

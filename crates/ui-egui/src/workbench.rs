@@ -788,7 +788,7 @@ fn hex_view(app: &mut CraftApp, ui: &mut Ui) {
         widgets::empty_state(ui, "folder", "A folder has no bytes of its own", "Open one of the files inside it to see its bytes.");
         return;
     }
-    let goto_id = ui.id().with("hex-goto");
+    let goto_id = ui.scope_id().with("hex-goto");
     let mut goto: String = ui.data_mut(|d| d.get_temp::<String>(goto_id).unwrap_or_default());
     let mut scroll_to: Option<usize> = None;
     ui.horizontal(|ui| {

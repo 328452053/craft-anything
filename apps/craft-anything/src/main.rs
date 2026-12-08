@@ -334,8 +334,8 @@ fn next_start_note(renderer: Option<renderer::Renderer>, shown: bool) -> String 
 }
 
 /// The result of a run that may have panicked. A panic before the window's first frames were shown
-/// becomes an error, which the start-failure dialog then reports: on eframe 0.36 that is how wgpu
-/// reports a surface it can't configure (no usable GPU, or no desktop). It can also be any other bug
+/// becomes an error, which the start-failure dialog then reports (alongside `eframe::Error::Wgpu`,
+/// which `egui-wgpu` returns when a surface cannot be configured). It can also be any other bug
 /// in the app's first moments, so the text says "internal error" and doesn't blame the graphics. A
 /// panic after the window was up is resumed, ending the app as a panic always did.
 fn start_result(run: std::thread::Result<eframe::Result>, shown: bool) -> eframe::Result {

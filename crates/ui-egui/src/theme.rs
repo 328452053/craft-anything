@@ -225,7 +225,7 @@ const RADIUS: f32 = 6.0;
 const RADIUS_LG: f32 = 8.0;
 
 fn tokens_id() -> egui::Id {
-    egui::Id::new("craft-anything-theme")
+    egui::Id::unique("craft-anything-theme")
 }
 
 // ---- fonts -------------------------------------------------------------------------------------
@@ -249,22 +249,27 @@ include!(concat!(env!("OUT_DIR"), "/craft_fonts.rs"));
 /// headings), JetBrains Mono (code), any embedded `CRAFT_FONTS`, and OS system font fallback on
 /// native targets.
 pub fn ui_fonts() -> UiFonts<'static> {
-    let tweak = |weight: f32| FontTweak { coords: VariationCoords::new([(*b"wght", weight)]), ..Default::default() };
     let craft_faces: Vec<CraftFace> =
         CRAFT_FONTS.iter().map(|f| CraftFace { family: f.family, style: f.style, scripts: f.scripts, bytes: f.bytes, index: 0 }).collect();
+    ui_fonts_for(&crate::i18n::language(), &craft_faces)
+}
+
+fn ui_fonts_for(ui_language: &str, craft_faces: &[CraftFace]) -> UiFonts<'static> {
+    let tweak = |weight: f32| FontTweak { coords: VariationCoords::new([(*b"wght", weight)]), ..Default::default() };
     UiFonts::new(&I18nScripts)
         .app_face("Figtree", FontData::from_static(FIGTREE).tweak(tweak(400.0)), &[FontFamily::Proportional])
         .app_face("Figtree-Medium", FontData::from_static(FIGTREE).tweak(tweak(500.0)), &[FontFamily::Name("medium".into())])
         .app_face("Figtree-SemiBold", FontData::from_static(FIGTREE).tweak(tweak(600.0)), &[FontFamily::Name("semibold".into())])
         .app_face("JetBrainsMono", FontData::from_static(JETBRAINS_MONO), &[FontFamily::Monospace])
-        // Keep egui's Latin/Cyrillic/Greek face ahead of CJK craft-fonts (see #1808).
-        .egui_face("Ubuntu-Light", &[FontFamily::Proportional, FontFamily::Name("medium".into()), FontFamily::Name("semibold".into())])
+        // Keep egui's Latin/Cyrillic/Greek and symbol faces ahead of CJK craft-fonts (see #1808).
+        .egui_face("Ubuntu-Light", &[FontFamily::Proportional, FontFamily::Monospace, FontFamily::Name("medium".into()), FontFamily::Name("semibold".into())])
+        .egui_face("Hack", &[FontFamily::Monospace])
         .family(Family::proportional())
         .family(Family::monospace())
         .family(Family::named("medium").weight(500))
         .family(Family::named("semibold").weight(600))
-        .craft_faces(&craft_faces)
-        .ui_language(&crate::i18n::language())
+        .craft_faces(craft_faces)
+        .ui_language(ui_language)
 }
 
 /// Install Figtree (three weights: text, labels, and semibold for headings), JetBrains Mono
@@ -273,33 +278,66 @@ pub fn install_fonts(ctx: &egui::Context) {
     font_stack().install(ctx);
 }
 
-/// Build the resolved font stack, preserving bold `craft-fonts` fallbacks in `medium` (#1808)
-/// since `UiFonts` only attaches bold craft faces at weight `>= 600`.
 fn font_stack() -> craft_ui::fonts::Stack {
-    let mut stack = ui_fonts().stack();
-    preserve_medium_bold_craft_faces(&mut stack, CRAFT_FONTS.iter().map(|f| (f.family, f.style)));
-    stack
+    let craft_faces: Vec<CraftFace> =
+        CRAFT_FONTS.iter().map(|f| CraftFace { family: f.family, style: f.style, scripts: f.scripts, bytes: f.bytes, index: 0 }).collect();
+    font_stack_for(&crate::i18n::language(), &craft_faces)
 }
 
-/// Preserve bold `craft-fonts` fallbacks in `medium` (#1808), since `UiFonts` only attaches bold
-/// craft faces at weight `>= 600`.
-fn preserve_medium_bold_craft_faces<'a>(stack: &mut craft_ui::fonts::Stack, craft_fonts: impl Iterator<Item = (&'a str, &'a str)> + Clone) {
-    let semibold = stack.definitions.families.get(&FontFamily::Name("semibold".into())).cloned().unwrap_or_default();
-    let bold_craft: Vec<String> = semibold
+/// Build the resolved font stack, keeping `Ubuntu-Light`/`Hack` ahead of CJK craft-fonts (#1808)
+/// and preserving bold `craft-fonts` fallbacks in `medium` after the primary app face (and any
+/// language-lead craft face).
+fn font_stack_for(ui_language: &str, craft_faces: &[CraftFace]) -> craft_ui::fonts::Stack {
+    let mut stack = ui_fonts_for(ui_language, craft_faces).stack();
+    let bold_craft: Vec<String> = stack
+        .definitions
+        .families
+        .get(&FontFamily::Name("semibold".into()))
         .into_iter()
-        .filter(|name| craft_fonts.clone().any(|(family, style)| style.eq_ignore_ascii_case("bold") && format!("{family} {style}") == *name))
+        .flatten()
+        .filter(|name| craft_faces.iter().any(|f| f.style.eq_ignore_ascii_case("bold") && f.name() == **name))
+        .cloned()
         .collect();
-    if !bold_craft.is_empty()
-        && let Some(medium_chain) = stack.definitions.families.get_mut(&FontFamily::Name("medium".into()))
-    {
-        let regular_pos =
-            medium_chain.iter().position(|name| craft_fonts.clone().any(|(family, style)| format!("{family} {style}") == *name)).unwrap_or(medium_chain.len());
-        for (offset, face) in bold_craft.into_iter().enumerate() {
-            if !medium_chain.contains(&face) {
-                medium_chain.insert(regular_pos + offset, face);
+
+    for (family, primary, with_bold) in [
+        (FontFamily::Proportional, "Figtree", false),
+        (FontFamily::Name("medium".into()), "Figtree-Medium", true),
+        (FontFamily::Name("semibold".into()), "Figtree-SemiBold", false),
+    ] {
+        let Some(chain) = stack.definitions.families.get_mut(&family) else { continue };
+        let Some(primary_pos) = chain.iter().position(|n| n == primary) else { continue };
+        let mut reordered = chain[..=primary_pos].to_vec();
+        let mut rest: Vec<String> = chain[primary_pos + 1..].to_vec();
+        if let Some(ubuntu_pos) = rest.iter().position(|n| n == "Ubuntu-Light") {
+            reordered.push(rest.remove(ubuntu_pos));
+        }
+        if with_bold {
+            for bold in &bold_craft {
+                if !reordered.contains(bold) {
+                    if let Some(pos) = rest.iter().position(|n| n == bold) {
+                        reordered.push(rest.remove(pos));
+                    } else {
+                        reordered.push(bold.clone());
+                    }
+                }
             }
         }
+        reordered.extend(rest);
+        *chain = reordered;
     }
+
+    if let Some(mono) = stack.definitions.families.get_mut(&FontFamily::Monospace) {
+        let mut reordered = Vec::with_capacity(mono.len());
+        let mut rest = mono.clone();
+        for name in ["JetBrainsMono", "Hack", "Ubuntu-Light"] {
+            if let Some(pos) = rest.iter().position(|n| n == name) {
+                reordered.push(rest.remove(pos));
+            }
+        }
+        reordered.extend(rest);
+        *mono = reordered;
+    }
+    stack
 }
 
 pub fn medium(size: f32) -> FontId {
@@ -882,30 +920,45 @@ mod tests {
         assert_ne!(ki_glyphs[0].uv_rect, k_only.rows[0].glyphs[0].uv_rect, "expected HarfRust to place ि before क");
     }
 
-    /// `Ubuntu-Light` stays ahead of CJK craft-fonts in Proportional, medium, and semibold so
-    /// Cyrillic and Greek glyphs use Latin-proportioned faces rather than full-width CJK faces,
-    /// and `medium` keeps bold craft faces ahead of regular ones (#1808).
+    /// `Ubuntu-Light` stays ahead of CJK craft-fonts in Proportional, medium, and semibold (and
+    /// `Hack` + `Ubuntu-Light` stay ahead of craft-fonts in Monospace) so Cyrillic, Greek, and
+    /// UI symbols use Latin-proportioned faces rather than full-width CJK faces; `medium` keeps
+    /// bold craft faces ahead of regular ones after `Figtree-Medium` (#1808), even in Thai or
+    /// Georgian where the language's own face leads.
     #[test]
     fn ubuntu_light_precedes_craft_faces_in_proportional_and_weighted_families() {
-        let defs = font_stack().definitions;
-        for family in [FontFamily::Proportional, FontFamily::Name("medium".into()), FontFamily::Name("semibold".into())] {
-            let chain = defs.families.get(&family).unwrap_or_else(|| panic!("{family:?} missing"));
-            let ubuntu = chain.iter().position(|n| n == "Ubuntu-Light").unwrap_or_else(|| panic!("Ubuntu-Light missing from {family:?}: {chain:?}"));
-            assert!(ubuntu > 0, "Figtree should precede Ubuntu-Light in {family:?}: {chain:?}");
-            if let Some(first_craft) = chain.iter().position(|n| n.starts_with("Noto ") || n.starts_with("BIZ ")) {
-                assert!(ubuntu < first_craft, "Ubuntu-Light should precede craft faces in {family:?}: {chain:?}");
-            }
-        }
-        if let Some(bold_face) = CRAFT_FONTS.iter().find(|f| f.style.eq_ignore_ascii_case("bold")) {
-            let bold_name = format!("{} {}", bold_face.family, bold_face.style);
-            let regular_name = format!("{} Regular", bold_face.family);
-            for family in [FontFamily::Name("medium".into()), FontFamily::Name("semibold".into())] {
-                let chain = &defs.families[&family];
-                let bold_idx = chain.iter().position(|n| *n == bold_name).unwrap_or_else(|| panic!("{bold_name} missing in {family:?}: {chain:?}"));
-                if let Some(reg_idx) = chain.iter().position(|n| *n == regular_name) {
-                    assert!(bold_idx < reg_idx, "{bold_name} should precede {regular_name} in {family:?}: {chain:?}");
+        let synthetic = [
+            CraftFace { family: "BIZ UDPGothic", style: "Regular", scripts: &["Jpan"], bytes: FIGTREE, index: 0 },
+            CraftFace { family: "BIZ UDPGothic", style: "Bold", scripts: &["Jpan"], bytes: FIGTREE, index: 0 },
+            CraftFace { family: "Noto Sans Thai", style: "Regular", scripts: &["Thai"], bytes: FIGTREE, index: 0 },
+            CraftFace { family: "Noto Sans Georgian", style: "Regular", scripts: &["Geor"], bytes: FIGTREE, index: 0 },
+        ];
+        for lang in ["en", "ja", "th", "ka"] {
+            let defs = font_stack_for(lang, &synthetic).definitions;
+            for (family, primary) in [
+                (FontFamily::Proportional, "Figtree"),
+                (FontFamily::Name("medium".into()), "Figtree-Medium"),
+                (FontFamily::Name("semibold".into()), "Figtree-SemiBold"),
+            ] {
+                let chain = defs.families.get(&family).unwrap_or_else(|| panic!("{family:?} missing"));
+                let primary_pos = chain.iter().position(|n| n == primary).unwrap_or_else(|| panic!("{primary} missing in {lang} {family:?}: {chain:?}"));
+                let ubuntu = chain.iter().position(|n| n == "Ubuntu-Light").unwrap_or_else(|| panic!("Ubuntu-Light missing in {lang} {family:?}: {chain:?}"));
+                let biz_reg =
+                    chain.iter().position(|n| n == "BIZ UDPGothic Regular").unwrap_or_else(|| panic!("BIZ Regular missing in {lang} {family:?}: {chain:?}"));
+                assert!(primary_pos < ubuntu, "{primary} should precede Ubuntu-Light in {lang} {family:?}: {chain:?}");
+                assert!(ubuntu < biz_reg, "Ubuntu-Light should precede BIZ UDPGothic in {lang} {family:?}: {chain:?}");
+                if family != FontFamily::Proportional {
+                    let biz_bold =
+                        chain.iter().position(|n| n == "BIZ UDPGothic Bold").unwrap_or_else(|| panic!("BIZ Bold missing in {lang} {family:?}: {chain:?}"));
+                    assert!(primary_pos < biz_bold && biz_bold < biz_reg, "bold should sit after {primary} and before regular in {lang} {family:?}: {chain:?}");
                 }
             }
+            let mono = &defs.families[&FontFamily::Monospace];
+            let jb = mono.iter().position(|n| n == "JetBrainsMono").unwrap();
+            let hack = mono.iter().position(|n| n == "Hack").unwrap();
+            let ubuntu = mono.iter().position(|n| n == "Ubuntu-Light").unwrap();
+            let biz = mono.iter().position(|n| n == "BIZ UDPGothic Regular").unwrap();
+            assert!(jb < hack && hack < ubuntu && ubuntu < biz, "Monospace order broken in {lang}: {mono:?}");
         }
     }
 
