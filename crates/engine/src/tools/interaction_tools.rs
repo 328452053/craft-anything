@@ -331,7 +331,8 @@ fn engine_build(part: &str) -> bool {
     let name = norm.rsplit('/').next().unwrap_or_default();
     let rest = rest.to_ascii_lowercase();
     match name {
-        "unity.exe" | "unity" => rest.contains("-batchmode"),
+        // Only words outside quotes: a quoted `"x -batchmode y"` is one argument, not the flag.
+        "unity.exe" | "unity" | "tuanjie.exe" => rest.split('"').step_by(2).flat_map(str::split_whitespace).any(|arg| arg == "-batchmode"),
         n if n.starts_with("godot") => rest.contains("--headless") || rest.contains("--path"),
         "runuat.bat" | "runuat.sh" | "build.bat" | "build.sh" => norm.contains("engine/build/batchfiles/"),
         "unrealeditor-cmd.exe" | "unrealeditor-cmd" => true,
@@ -700,16 +701,9 @@ fn kinds_of_from(ws: Option<&Workspace>, tool: &str, input: &Value, from: Option
     if SYSTEM_COMMANDS.iter().any(|k| c.contains(k)) || changes_records {
         kinds.push(ActionKind::System);
     }
-    // Quotes and escapes can spell a delete command without its text (`r\m`, `"rm"`), and the
-    // substring check alone would miss it. Paths keep their case: on a Mac or Linux `/Users/x`
-    // isn't `/users/x`.
-    let plain: String = command.chars().filter(|ch| !matches!(ch, '\\' | '"' | '\'' | '^')).collect::<String>().to_ascii_lowercase();
-    let spoken = shell_words_spoken(command);
-    let names_delete = DELETES.iter().any(|k| c.contains(k) || plain.contains(k))
-        || spoken.iter().any(|word| names_a_delete(&word.text))
-        || spells_a_find_delete(&spoken)
-        || expands_a_command_beside_an_outside_word(&spoken);
-    if names_delete && deletes_outside(command, ws, from) {
+    // The agent's Bash is a POSIX shell on Windows too; a shell that may be either is read both ways.
+    let escapes = cfg!(not(windows)) || matches!(CommandShell::of_tool(tool), Some(CommandShell::Posix | CommandShell::Unknown));
+    if spells_a_delete(command) && deletes_outside(command, ws, from, escapes) {
         kinds.push(ActionKind::DeleteOutside);
     }
     if kinds.is_empty() {
@@ -1191,6 +1185,49 @@ fn names_a_shell(word: &str) -> bool {
     )
 }
 
+/// Whether a command may run a delete. Every whole name in the text counts, with quotes, escapes and
+/// line continuations taken out (`r\m`, `"rm"`, `r\<newline>m`), whatever quotes, comments or lines
+/// it sits in: the word reading can be fooled about where a word starts, so it can't be what decides
+/// that no delete is there. Only whole names count, so `platform` isn't `rm`. The word reading,
+/// joined and without comments too, adds what isn't a name (`find -delete`, an expanded command).
+fn spells_a_delete(command: &str) -> bool {
+    let joined = command.replace("\\\n", "");
+    // cmd doesn't join a continuation, so the text is read both ways.
+    let names = |text: &str| {
+        let plain: String = text.chars().filter(|ch| !matches!(ch, '\\' | '"' | '\'' | '^')).collect();
+        plain.split(|ch: char| !(ch.is_ascii_alphanumeric() || matches!(ch, '.' | '_' | '-'))).any(|name| names_a_delete(name) || name == "-delete")
+    };
+    if names(command) || names(&joined) {
+        return true;
+    }
+    // Bash doesn't continue a comment on a backslash, so comments are cut both before and after joining.
+    [command, &joined, &without_comments(command), &without_comments(&joined)].into_iter().any(|cmd| {
+        let words = shell_words_spoken(cmd);
+        words.iter().any(|word| names_a_delete(&word.text)) || spells_a_find_delete(&words) || expands_a_command_beside_an_outside_word(&words)
+    })
+}
+
+/// Each line cut at a `#` that starts a word, where a POSIX shell's comment begins. Quotes aren't
+/// tracked, so a `#` inside one cuts too; callers only use this as an extra, stricter reading.
+fn without_comments(command: &str) -> String {
+    command.lines().map(|line| comment_at(line).map_or(line, |at| &line[..at])).collect::<Vec<_>>().join("\n")
+}
+
+/// Where a line's comment starts: a `#` at the start, after whitespace or after an operator
+/// character (`;#`, `&&#`, `(#`, `>#`), where Bash starts a word.
+fn comment_at(line: &str) -> Option<usize> {
+    line.char_indices()
+        .find(|&(i, c)| c == '#' && line[..i].chars().next_back().is_none_or(|p| p.is_whitespace() || matches!(p, ';' | '&' | '|' | '(' | ')' | '<' | '>')))
+        .map(|(i, _)| i)
+}
+
+/// Whether the word reading can't be trusted to see every command: a comment (Bash ignores its
+/// quotes, the word reading doesn't), or a quoted word that runs over a line, which is how a quote
+/// in a comment or a here-document swallows the commands after it.
+fn hides_commands(command: &str, words: &[ShellWord]) -> bool {
+    command.lines().any(|line| comment_at(line).is_some()) || words.iter().any(|word| word.quoted && word.text.contains('\n'))
+}
+
 /// Whether a word names a delete command, with quotes and Unix escapes taken out, so `r\m`,
 /// `"rm"` and `r""m` are seen as `rm`. Only a bare name counts: `./rm` or `app/rm` is the
 /// project's own program, and the guard can't know what it does. On Windows a bare `rm.exe` or
@@ -1289,13 +1326,11 @@ fn windows_normalizes(path: &str) -> bool {
 /// does with the paths it is given, shell state inherited from outside the command isn't modelled,
 /// a nested shell that also deletes is refused rather than parsed, and a path can change between
 /// this check and the delete (a build command is checked again just before it runs).
-fn deletes_outside(command: &str, ws: Option<&Workspace>, from: Option<&Path>) -> bool {
+/// `escapes`: the shell removes a backslash before opening a path (a POSIX shell, Git Bash on
+/// Windows too); cmd keeps it as a separator.
+fn deletes_outside(command: &str, ws: Option<&Workspace>, from: Option<&Path>, escapes: bool) -> bool {
     let words = shell_words_spoken(command);
-    let plain: String = command.chars().filter(|ch| !matches!(ch, '\\' | '"' | '\'' | '^')).collect::<String>().to_ascii_lowercase();
-    let text_delete = DELETES.iter().any(|k| plain.contains(k))
-        || words.iter().any(|word| names_a_delete(&word.text))
-        || spells_a_find_delete(&words)
-        || expands_a_command_beside_an_outside_word(&words);
+    let text_delete = spells_a_delete(command);
     if !text_delete {
         // The build tool checks every command; a command that doesn't delete has nothing to check.
         return false;
@@ -1304,7 +1339,10 @@ fn deletes_outside(command: &str, ws: Option<&Workspace>, from: Option<&Path>) -
         // `xargs rm` and `parallel rm` delete what a list names, and the list isn't in the text.
         return true;
     }
-    if has_ambiguous_quote(command) || has_ambiguous_escape(command) {
+    // Bash joins a backslash line continuation, except in a comment, and cmd doesn't; where the
+    // command's words and folders land can't be known, so refuse rather than guess. The same goes
+    // for any command the word reading may not see whole.
+    if has_ambiguous_quote(command) || has_ambiguous_escape(command) || command.contains("\\\n") || hides_commands(command, &words) {
         return true;
     }
     let temp = std::env::temp_dir();
@@ -1391,9 +1429,9 @@ fn deletes_outside(command: &str, ws: Option<&Workspace>, from: Option<&Path>) -
             {
                 return true;
             }
-            // On Unix a backslash escapes the next character; a path written with one can't be
-            // compared lexically with what the shell opens. Windows uses it as a separator.
-            if cfg!(not(windows)) && dir.contains('\\') {
+            // In a POSIX shell a backslash escapes the next character; a path written with one
+            // can't be compared lexically with what the shell opens. cmd uses it as a separator.
+            if escapes && words.get(i + 1).is_some_and(removes_a_backslash) {
                 return true;
             }
             // Windows drops trailing dots and spaces, so the text path isn't the folder opened.
@@ -1515,9 +1553,9 @@ fn deletes_outside(command: &str, ws: Option<&Workspace>, from: Option<&Path>) -
             // A quoted script (`eval`, `sh -c`) hides its own commands; its folder is unknown.
             return true;
         }
-        if cfg!(not(windows)) && !delete_word && tok.contains('\\') && (tok.contains("..") || absolute || tok.contains(['/', '.'])) {
-            // On Unix the shell removes the backslash before opening the path; comparing the
-            // written spelling would check a different file.
+        if escapes && !delete_word && removes_a_backslash(&words[i]) && (tok.contains("..") || absolute || tok.contains(['/', '.'])) {
+            // A POSIX shell removes the backslash before opening the path (`.\./x` is `../x`);
+            // comparing the written spelling would check a different file.
             return true;
         }
         if text_delete && segment_delete && !delete_word && !absolute && !tok.starts_with('-') && !redirection && !cwd_known {
@@ -1611,7 +1649,7 @@ fn deletes_outside(command: &str, ws: Option<&Workspace>, from: Option<&Path>) -
 /// Whether a command's delete operands reach outside, from the folder it will run in. Used again
 /// immediately before a build command runs.
 pub(crate) fn command_deletes_outside(command: &str, ws: &Workspace, from: &Path) -> bool {
-    deletes_outside(command, Some(ws), Some(from))
+    deletes_outside(command, Some(ws), Some(from), CommandShell::for_build_commands() == CommandShell::Posix)
 }
 
 /// A shell word and whether any part of it was quoted, so a quoted `&&` stays an argument
@@ -1620,6 +1658,14 @@ pub(crate) fn command_deletes_outside(command: &str, ws: &Workspace, from: &Path
 struct ShellWord {
     text: String,
     quoted: bool,
+    /// A backslash outside quotes, which a POSIX shell removes (`.\./x` is `../x`).
+    escaped: bool,
+}
+
+/// Whether a POSIX shell may open a different path than `word` spells, by removing a backslash.
+/// On Windows a quoted path keeps its backslashes (`"C:\x"`), so only an unquoted one counts.
+fn removes_a_backslash(word: &ShellWord) -> bool {
+    word.text.contains('\\') && (cfg!(not(windows)) || word.escaped)
 }
 
 /// A command's arguments the way a shell reads them: quoted text (`"a b"`, `'a b'`) and an escaped
@@ -1629,6 +1675,7 @@ fn shell_words_spoken(command: &str) -> Vec<ShellWord> {
     let mut words = Vec::new();
     let mut word = String::new();
     let mut quoted = false;
+    let mut escaped = false;
     let mut started = false;
     let mut quote: Option<char> = None;
     let mut chars = command.chars().peekable();
@@ -1649,19 +1696,21 @@ fn shell_words_spoken(command: &str) -> Vec<ShellWord> {
             }
             None if c.is_whitespace() => {
                 if started {
-                    words.push(ShellWord { text: std::mem::take(&mut word), quoted });
+                    words.push(ShellWord { text: std::mem::take(&mut word), quoted, escaped });
                     quoted = false;
+                    escaped = false;
                     started = false;
                 }
             }
             None => {
+                escaped |= c == '\\';
                 word.push(c);
                 started = true;
             }
         }
     }
     if started {
-        words.push(ShellWord { text: word, quoted });
+        words.push(ShellWord { text: word, quoted, escaped });
     }
     words
 }
@@ -1989,6 +2038,7 @@ mod tests {
         assert!(matches!(decide_command("app/target/debug/missing.exe", &app), Decision::Ask { .. }));
         for ok in [
             "\"C:\\Program Files\\Unity\\Hub\\Editor\\6000.0.23f1\\Editor\\Unity.exe\" -batchmode -quit -nographics -projectPath app -executeMethod CraftBuild.Build -logFile app/Logs/build.log",
+            "\"C:\\Program Files\\Tuanjie\\Hub\\Editor\\2022.3.62t18\\Editor\\Tuanjie.exe\" -batchmode -quit -nographics -projectPath app -executeMethod CraftBuild.Build -logFile app/Logs/build.log",
             "\"D:/Engines/Godot_v4.4.1-stable_win64.exe\" --headless --path app --quit-after 120",
             "\"C:/Program Files/Epic Games/UE_5.4/Engine/Build/BatchFiles/RunUAT.bat\" BuildCookRun -project=app/Game.uproject",
         ] {
@@ -1996,6 +2046,8 @@ mod tests {
         }
         for ask in [
             "\"C:/Unity/Editor/Unity.exe\" -projectPath app",
+            "\"C:/Program Files/Tuanjie/Hub/Editor/2022.3.62t18/Editor/Tuanjie.exe\" -logFile app/-batchmode.log",
+            "\"C:/Program Files/Tuanjie/Hub/Editor/2022.3.62t18/Editor/Tuanjie.exe\" -logFile \"app/ -batchmode .log\"",
             "\"D:/Games/Arena/bin_win32/arena_client.exe\"",
             "C:/Program Files/Tool/tool.exe",
             "../elsewhere/tool.exe",
@@ -2078,6 +2130,11 @@ mod tests {
             format!("head \"{beside}/craft.json\""),
         ];
         for cmd in &allowed {
+            if cfg!(windows) && cmd.contains(CMD_SPECIAL) {
+                // On Windows a command cmd reads differently is never taken as a read (reads_only_in).
+                assert_eq!(kinds_of(Some(&w), "Bash", &json!({"command": cmd})), [ActionKind::System], "{cmd}");
+                continue;
+            }
             assert_eq!(kinds_of(Some(&w), "Bash", &json!({"command": cmd})), [ActionKind::Commands], "{cmd}");
             assert_eq!(outcome(Some(&w), true, "Bash", &json!({"command": cmd})), Outcome::Allow, "{cmd}");
         }
@@ -2848,7 +2905,6 @@ mod tests {
             "builtin cd && r^m -rf Documents",
             "find . -execdir rm -rf Documents",
             "cd app \\&& rm -rf reports",
-            "rm -rf reports/v\\ictim",
             "bash -c 'cd ~ && rm -rf Documents'",
             "sh -c 'rm -rf Documents'",
             "cmd /c del Documents",
@@ -2889,6 +2945,42 @@ mod tests {
         }
         let moved = format!("cd ./a && mv {}/app/a link && rm -rf ../Documents", w.root.display());
         assert!(command_deletes_outside(&moved, &w, &w.app_dir()), "{moved}");
+        // #2746: the agent's Bash removes a backslash on Windows too, so `.\./victim` is `../victim`.
+        for cmd in [
+            "rm -rf reports/v\\ictim",
+            "rm -rf .\\./victim",
+            "cd app && rm -rf .\\./.\\./victim",
+            // A line continuation, which Bash joins (not in a comment) and cmd doesn't: asked about.
+            "builtin cd && r\\\nm -rf Documents",
+            "builtin cd && \"r\\\nm\" -rf Documents",
+            "builtin cd && rm -rf \"r\nm\"",
+            "# x\\\ncd && rm -rf Documents",
+            "r\\\nm -rf ../../victim",
+            "rm -rf .\\\n./.\\\n./victim",
+            // A quote in a comment, which Bash ignores, mustn't hide the delete after it.
+            "# '\nrm -rf ~/victim\n# '",
+            "# '\nr\\\nm\t-rf\t~/victim\n# '",
+            // A comment doesn't continue on a backslash, and one can start after `;`.
+            "# '\\\nrm\t-rf\t~/victim\n# '",
+            "echo hi;# '\nrm\t-rf\t~/victim\necho x;# '",
+            "echo hi;# '\nrm -rf ~/victim\necho x;# '",
+            // A here-document's quote, which Bash reads as text, mustn't hide the delete after it.
+            "cat <<E\n'\nE\nrm -rf ~/victim\ncat <<E\n'\nE",
+            "cat <<E\n'\nE\nrm.exe\t-rf\t~/victim\ncat <<E\n'\nE",
+        ] {
+            assert!(kinds_of(Some(&w), "Bash", &json!({"command": cmd})).contains(&ActionKind::DeleteOutside), "{cmd}");
+        }
+        // Only a whole delete name counts: `platform` in a message over two lines isn't `rm`.
+        for cmd in ["# don't\necho done", "git commit -m \"Fix platform support\n\nKeep Windows paths quoted\""] {
+            assert_eq!(kinds_of(Some(&w), "Bash", &json!({"command": cmd})), vec![ActionKind::Commands], "{cmd}");
+        }
+        for tool in ["Shell", "Cmd"] {
+            assert!(kinds_of(Some(&w), tool, &json!({"command": "cd\\\ndel Documents"})).contains(&ActionKind::DeleteOutside), "{tool}");
+        }
+        // Build commands run in a POSIX shell there, which removes the backslash too.
+        if cfg!(not(windows)) {
+            assert!(command_deletes_outside("rm -rf reports/v\\ictim", &w, &w.app_dir()));
+        }
         for cmd in [
             "rm -rf Documents",
             "echo hi && rm -rf Documents",
@@ -2950,9 +3042,9 @@ mod tests {
     #[test]
     fn auto_mode_keeps_relative_deletes_without_a_move() {
         for cmd in ["rm -rf dist", "rm -rf dist; npm run build", "rm -rf dist | tee log", "rm -rf dist &", "(rm -rf dist)"] {
-            assert!(!deletes_outside(cmd, None, None), "{cmd}");
+            assert!(!deletes_outside(cmd, None, None, true), "{cmd}");
         }
-        assert!(deletes_outside("rm -rf ../dist", None, None));
+        assert!(deletes_outside("rm -rf ../dist", None, None, true));
     }
 
     #[test]

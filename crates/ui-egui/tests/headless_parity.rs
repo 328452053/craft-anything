@@ -119,6 +119,8 @@ const ACTIONS: &[Action] = &[
     a("Settings (all)",      "see every setting",                              Tool(&["settings_show"])),
     a("Theme",               "light or dark",                                  UiOnly("a look, not a product action (it is stored in settings, so settings_set theme also works)")),
     a("set_ui_scale",        "magnify the app window or reset to 100%",       UiOnly("window presentation only; does not change documents or the system display scale")),
+    a("Title bar › Request rate", "see the live request figures of this window", UiOnly("they belong to this window's process; project_ai_requests_show reads a project's saved records")),
+    a("Request list",        "see where the time of each request went",       UiOnly("the list is this window's own; project_ai_requests_show reads only the saved records of a project")),
 
     // ---- AI brains ---------------------------------------------------------------------------
     a("refresh_backends",    "the connected AI brains",                        Cli("ai list")),

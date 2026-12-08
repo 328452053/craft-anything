@@ -241,7 +241,6 @@ ne fait que le retirer de la liste.
 > - **Publié :** les versions publiques avec installateurs pour Windows, macOS, Linux et FreeBSD sont
 >   publiées sur la [page Releases](https://github.com/storytold/craft-anything/releases) ; elles sont
 >   toujours en alpha.
-> - **Ensuite :** le niveau managé.
 >
 > [docs/STATUS.md](docs/STATUS.md) contient le détail et comment chaque partie a été vérifiée,
 > [docs/tool-status.md](docs/tool-status.md) la checklist outil par outil, et

@@ -212,6 +212,34 @@ pub enum Caller {
 /// person (it can't loosen a project's approvals that way).
 pub const AGENT_ENV: &str = "CRAFT_ANYTHING_AGENT";
 
+/// [`AGENT_ENV`]'s value for a run in `deep` mode or in Clean room. The app sets it, so a CLI the
+/// agent runs knows which mode the person started the run in ([`cli_run_mode`]).
+pub fn agent_env_value(deep: bool) -> &'static str {
+    if deep { "deep" } else { "clean-room" }
+}
+
+/// The mode a `craft-anything-cli` run takes, and whether a `--deep` it was given was set aside.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CliRunMode {
+    /// `Session::deep_for_run`: None follows the saved settings.
+    pub deep_for_run: Option<bool>,
+    /// `--deep` was asked for but a coding agent runs this CLI in a Clean room run.
+    pub deep_refused: bool,
+}
+
+/// The mode for a CLI run. `asked` is `--deep` (`Some(true)`) or `--clean-room` (`Some(false)`);
+/// `agent` is [`AGENT_ENV`]'s value when a coding agent Craft Anything started runs this CLI.
+/// The person's own run takes what they asked. An agent's run takes the mode the app started it
+/// in, whatever the saved settings say: only a Deep run ([`agent_env_value`]) may go Deep, and any
+/// other value (Clean room, an older app's `1`, an empty one) keeps it in Clean room.
+pub fn cli_run_mode(agent: Option<&std::ffi::OsStr>, asked: Option<bool>) -> CliRunMode {
+    match agent {
+        None => CliRunMode { deep_for_run: asked, deep_refused: false },
+        Some(v) if v == agent_env_value(true) => CliRunMode { deep_for_run: Some(asked.unwrap_or(true)), deep_refused: false },
+        Some(_) => CliRunMode { deep_for_run: Some(false), deep_refused: asked == Some(true) },
+    }
+}
+
 /// Cooperative cancellation, shared with long-running work (it lives in `platform`, so the
 /// transports below the engine can take it too).
 pub use craft_anything_platform::cancel::CancelToken;

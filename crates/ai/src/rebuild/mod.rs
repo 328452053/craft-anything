@@ -1011,7 +1011,7 @@ impl Worker {
         // have moved it to another stack, which the recorded one doesn't show. An API builder over
         // SSH builds here, so only a coding agent on the other computer skips it.
         if !study::tools_run_remotely(remote, api.is_some()) && stacks::toolchain_in(&ws.app_dir()).is_none() {
-            missing_program_stop(&ws.manifest.stack, |p| craft_anything_platform::which(p).is_some())?;
+            missing_program_stop(&ws.manifest.stack, |p| craft_anything_platform::which(p).is_some(), craft_anything_platform::in_flatpak())?;
         }
         let api_resumed = api.as_ref().is_some_and(crate::agent::ApiConversation::resumed);
         let kept = KeptHistory { in_mode: kept_without_api.in_mode || api_resumed, elsewhere: kept_without_api.elsewhere };
@@ -1066,7 +1066,16 @@ impl Worker {
         let ghidra = s.settings.ghidra_launcher().is_some();
         let image_model = s.settings.assets.image_model.clone();
         drop(s);
-        let cx = BriefCx { ws, deep, ghidra, editor: self.editor.as_deref(), assets: self.assets, image_model: image_model.as_deref(), sees_pictures };
+        let cx = BriefCx {
+            ws,
+            deep,
+            ghidra,
+            editor: self.editor.as_deref(),
+            assets: self.assets,
+            image_model: image_model.as_deref(),
+            sees_pictures,
+            sandboxed: craft_anything_platform::in_flatpak() && !study::tools_run_remotely(remote, api_loop),
+        };
         // The project's settings as they are now, for an agent that carries on its session.
         let now = || kind.follow_up_sections(&cx).iter().map(|s| format!("\n\n{s}")).collect::<String>() + &pictures_reminder(ws, sees_pictures);
         let mut prompt = match &opts.message {
@@ -1545,8 +1554,12 @@ impl Worker {
                             seconds
                         }
                     };
+                    let began = Instant::now();
+                    let shown = agent.waiting_to_retry(std::time::Duration::from_secs(seconds), rate_limited);
                     wait_for(&self.stop, seconds)?;
+                    drop(shown);
                     self.stop.check()?;
+                    agent.waited_to_retry(began.elapsed());
                     retry = true;
                 }
                 r => return r,
@@ -2010,9 +2023,16 @@ pub fn builder_backend(cfg: &crate::AiConfig, named: Option<&str>) -> Result<cra
 }
 
 /// Stops a build whose stack needs a program (`cargo`) this computer doesn't have, with how to get it.
-fn missing_program_stop(stack: &str, have: impl Fn(&str) -> bool) -> Result<(), ToolError> {
+fn missing_program_stop(stack: &str, have: impl Fn(&str) -> bool, flatpak: bool) -> Result<(), ToolError> {
     let Some((program, from)) = stacks::missing_program(stack, have) else { return Ok(()) };
-    Err(ToolError::new(ErrorCode::BadSettings, format!("{stack} is built with {program}, which isn't on this computer.")).with_remediation(format!(
-        "{from}, then try again; or start the project again with another stack (\"Build with\" in the app, --build-with in the CLI)."
-    )))
+    const OTHER_STACK: &str = "start the project again with another stack (\"Build with\" in the app, --build-with in the CLI)";
+    // Installing it on the computer doesn't help: the Flatpak's sandbox can't run it (#2783).
+    let remediation = if flatpak {
+        format!(
+            "This app is running as a Flatpak, and its sandbox can't use {program} from your computer. To build with {stack}, run the AppImage, .deb, .rpm or tarball version instead; or {OTHER_STACK}."
+        )
+    } else {
+        format!("{from}, then try again; or {OTHER_STACK}.")
+    };
+    Err(ToolError::new(ErrorCode::BadSettings, format!("{stack} is built with {program}, which isn't on this computer.")).with_remediation(remediation))
 }

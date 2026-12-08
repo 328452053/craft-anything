@@ -1679,14 +1679,24 @@ const NOW_LENGTH: usize = 90;
 
 /// "Now: Running cargo test (42s)", or what finished last between actions.
 fn now_words(app: &CraftApp, now: &ActivityNow) -> Option<String> {
+    let short = |w: String| match w.char_indices().nth(NOW_LENGTH) {
+        Some((end, _)) => format!("{}…", w.get(..end).unwrap_or_default()),
+        None => w,
+    };
     let words = |a: &Action| {
         let registry = app.engine.registry();
-        let w = a.words_with(|tool| registry.canonical(tool).and_then(|id| registry.get(id)).map(|s| s.title.to_string()));
-        match w.char_indices().nth(NOW_LENGTH) {
-            Some((end, _)) => format!("{}…", w.get(..end).unwrap_or_default()),
-            None => w,
-        }
+        short(a.words_with(|tool| registry.canonical(tool).and_then(|id| registry.get(id)).map(|s| s.title.to_string())))
     };
+    // A card waiting for the person holds the action back: it hasn't started. A request can
+    // come before its action is recorded; the card's own title says what it waits on then.
+    let open = app.state.feed.iter().find_map(|i| match i {
+        FeedItem::Ask { request, answer: None, .. } => Some(request),
+        _ => None,
+    });
+    if let Some(request) = open {
+        let what = now.current.as_ref().map_or_else(|| short(request.title.clone()), |(a, _)| words(a));
+        return Some(trf("Waiting for your answer: {what}", &[("what", &what)]));
+    }
     match (&now.current, &now.last) {
         (Some((a, took)), _) => {
             let line = trf("Now: {what} ({time})", &[("what", &words(a)), ("time", &crate::usage::duration_words(*took))]);

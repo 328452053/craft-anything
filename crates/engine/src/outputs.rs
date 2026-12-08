@@ -21,8 +21,8 @@ pub fn site_dir(app: &Path) -> Option<PathBuf> {
 /// often builds several (the app, its CLI, tools), so the project's own Cargo.toml files decide:
 /// its `default-run`, then a program whose package uses a window or game library, then the root
 /// package's; the newest build of that program wins (release or debug) across the target
-/// directories. Only when the manifests name no programs is it the newest executable, from the
-/// first target directory inside `app` that has one.
+/// directories. Only when the manifests name no programs, or Cargo's list of them is incomplete,
+/// is it the newest executable, from the first target directory inside `app` that has one.
 /// Build scripts and dependencies live in subfolders and are skipped, and so are stray copies
 /// (`app.running-123.exe`) of a declared one.
 pub fn built_program(app: &Path) -> Option<PathBuf> {
@@ -127,8 +127,8 @@ fn target_dir_of(run: craft_anything_platform::process::Process) -> Option<PathB
 /// The program `app`'s manifests name (see [`built_program`]): its newest build in `targets`.
 /// A target directory outside `app` (`CARGO_TARGET_DIR`, a shared or parent folder) holds other
 /// projects' programs too, so a program there counts only when Cargo's record of its build names
-/// `app`'s sources ([`built_from`]). With no name, the newest program in a target directory inside
-/// `app`.
+/// `app`'s sources ([`built_from`]). With no name, or with names Cargo may not have listed all of,
+/// the newest program in a target directory inside `app`.
 fn program_in(app: &Path, targets: &[PathBuf]) -> Option<PathBuf> {
     let built = |target: &Path| -> Vec<PathBuf> {
         ["release", "debug"]
@@ -146,13 +146,8 @@ fn program_in(app: &Path, targets: &[PathBuf]) -> Option<PathBuf> {
         }
         programs.into_iter().max_by_key(|p| p.metadata().and_then(|m| m.modified()).ok())
     };
-    let wanted = cargo_programs(app);
-    if wanted.is_empty() {
-        // A shared target directory holds other projects' programs: without a name, only the
-        // project's own target directories may supply one.
-        return targets.iter().filter(|target| inside_app(app, target)).find_map(|target| newest(built(target), None));
-    }
-    wanted.iter().find_map(|name| {
+    let programs = cargo_programs_known(app);
+    let found = programs.names.iter().find_map(|name| {
         let named = |p: &PathBuf| p.file_stem().and_then(|s| s.to_str()) == Some(name.as_str());
         // The name first: a shared folder may hold many projects' programs, and only one with
         // this name needs its record read.
@@ -164,7 +159,14 @@ fn program_in(app: &Path, targets: &[PathBuf]) -> Option<PathBuf> {
             })
             .collect();
         newest(ours, Some(name.as_str()))
-    })
+    });
+    // A shared target directory holds other projects' programs: without a name, or with names
+    // Cargo may not have listed all of, only the project's own target directories may supply
+    // one. A package that turned discovery off names no program, so an old binary there isn't.
+    if !programs.no_program && (programs.names.is_empty() || programs.incomplete) {
+        return found.or_else(|| targets.iter().filter(|target| inside_app(app, target)).find_map(|target| newest(built(target), None)));
+    }
+    found
 }
 
 /// Cargo's dep-info file beside a program it built (`<target>/<profile>/<name>.d`).
@@ -340,18 +342,65 @@ const WINDOW_CRATES: &[&str] = &[
     "softbuffer",
 ];
 
-/// The programs `app`'s Cargo manifests declare, best first (see [`built_program`]).
+/// Most `src/bin` entries examined from one package, failed reads included: a real project has a
+/// handful, and a huge or hostile tree cannot make discovery unbounded.
+const MAX_SRC_BIN_ENTRIES: usize = 256;
+
+/// What `app`'s Cargo packages build.
+struct CargoPrograms {
+    /// The declared or discovered program names, best first (see [`built_program`]).
+    names: Vec<String>,
+    /// Every package is known to have no program: Cargo's automatic bin discovery is off and
+    /// no `[[bin]]` is declared.
+    no_program: bool,
+    /// The packages or their `src/bin` folders could not be read in full: an entry or manifest
+    /// failed, or a folder held more entries than were read, so `names` may be missing one.
+    incomplete: bool,
+}
+
+/// The programs `app`'s Cargo packages declare or Cargo discovers (`src/main.rs`, `src/bin/…`),
+/// best first (see [`built_program`]).
+#[cfg(test)]
 fn cargo_programs(app: &Path) -> Vec<String> {
+    cargo_programs_known(app).names
+}
+
+/// The programs `app`'s Cargo packages declare or Cargo discovers (`src/main.rs`, `src/bin/…`),
+/// best first (see [`built_program`]) and what an empty or partial list means.
+fn cargo_programs_known(app: &Path) -> CargoPrograms {
     let read = |dir: &Path| -> Option<toml::Table> { std::fs::read_to_string(dir.join("Cargo.toml")).ok()?.parse().ok() };
-    let Some(root) = read(app) else { return Vec::new() };
+    let Some(root) = read(app) else {
+        return CargoPrograms { names: Vec::new(), no_program: false, incomplete: false };
+    };
+    let mut no_program = true;
+    let mut incomplete = false;
+    let mut packages = 0usize;
     // The packages: the root's (if it has one) first, then the workspace members.
     let mut dirs = vec![app.to_path_buf()];
     let members = root.get("workspace").and_then(|w| w.get("members")).and_then(|m| m.as_array()).cloned().unwrap_or_default();
     for m in members.iter().filter_map(|m| m.as_str()) {
         match m.strip_suffix("/*") {
             Some(parent) => {
-                let mut found: Vec<PathBuf> =
-                    std::fs::read_dir(app.join(parent)).into_iter().flatten().flatten().map(|e| e.path()).filter(|p| p.join("Cargo.toml").is_file()).collect();
+                let mut found: Vec<PathBuf> = Vec::new();
+                match std::fs::read_dir(app.join(parent)) {
+                    Ok(entries) => {
+                        for entry in entries {
+                            let Ok(entry) = entry else {
+                                no_program = false;
+                                incomplete = true;
+                                continue;
+                            };
+                            let path = entry.path();
+                            if path.join("Cargo.toml").is_file() {
+                                found.push(path);
+                            }
+                        }
+                    }
+                    Err(_) => {
+                        no_program = false;
+                        incomplete = true;
+                    }
+                }
                 found.sort();
                 dirs.extend(found);
             }
@@ -364,18 +413,36 @@ fn cargo_programs(app: &Path) -> Vec<String> {
     let mut root_bins = Vec::new();
     let mut other = Vec::new();
     for (i, dir) in dirs.iter().enumerate() {
-        let Some(t) = read(dir) else { continue };
+        let Some(t) = read(dir) else {
+            no_program = false;
+            incomplete = true;
+            continue;
+        };
         let Some(pkg) = t.get("package").and_then(|p| p.as_table()) else { continue };
+        packages += 1;
         let mut bins: Vec<String> = t
             .get("bin")
             .and_then(|b| b.as_array())
             .map(|bs| bs.iter().filter_map(|b| b.get("name")?.as_str().map(str::to_string)).collect())
             .unwrap_or_default();
-        if bins.is_empty()
-            && dir.join("src").join("main.rs").is_file()
-            && let Some(name) = pkg.get("name").and_then(|n| n.as_str())
-        {
-            bins.push(name.to_string());
+        // Cargo discovers `src/main.rs` and `src/bin/*.rs` / `src/bin/*/main.rs` unless the
+        // package turns `autobins` off. Only when the manifest names no bin: a declared one is
+        // the package's program, and the discovered ones may be tools.
+        let autobins = pkg.get("autobins").and_then(toml::Value::as_bool).unwrap_or(true);
+        if bins.is_empty() && autobins {
+            if dir.join("src").join("main.rs").is_file()
+                && let Some(name) = pkg.get("name").and_then(|n| n.as_str())
+            {
+                bins.push(name.to_string());
+            }
+            let bin_dir = dir.join("src").join("bin");
+            let entries = std::fs::read_dir(&bin_dir).into_iter().flatten().map(|entry| entry.map(|entry| entry.path()));
+            let (discovered, complete) = src_bin_names(entries, &bins);
+            incomplete |= !complete;
+            bins.extend(discovered);
+        }
+        if autobins || !bins.is_empty() {
+            no_program = false;
         }
         if let Some(d) = pkg.get("default-run").and_then(|d| d.as_str()) {
             default_run.push(d.to_string());
@@ -395,7 +462,39 @@ fn cargo_programs(app: &Path) -> Vec<String> {
             out.push(name);
         }
     }
-    out
+    CargoPrograms { names: out, no_program: no_program && packages > 0, incomplete }
+}
+
+/// The bin names among `src/bin` entry paths, sorted, and whether every entry was read. A failed
+/// read or an entry past [`MAX_SRC_BIN_ENTRIES`] leaves it incomplete; a folder that can't be
+/// opened is complete. `skip` holds names already chosen, which aren't repeated.
+fn src_bin_names(mut entries: impl Iterator<Item = std::io::Result<PathBuf>>, skip: &[String]) -> (Vec<String>, bool) {
+    let mut names = Vec::new();
+    let mut complete = true;
+    for entry in entries.by_ref().take(MAX_SRC_BIN_ENTRIES) {
+        let Ok(path) = entry else {
+            complete = false;
+            continue;
+        };
+        let name = if path.is_file() && path.extension().and_then(|e| e.to_str()) == Some("rs") {
+            path.file_stem().and_then(|s| s.to_str()).map(str::to_string)
+        } else if path.is_dir() && path.join("main.rs").is_file() {
+            path.file_name().and_then(|s| s.to_str()).map(str::to_string)
+        } else {
+            None
+        };
+        if let Some(name) = name.filter(|n| !n.starts_with('.'))
+            && !skip.contains(&name)
+        {
+            names.push(name);
+        }
+    }
+    if entries.next().is_some() {
+        complete = false;
+    }
+    names.sort();
+    names.dedup();
+    (names, complete)
 }
 
 /// The program a child should start when it runs with `app` as its working directory: an
@@ -1399,5 +1498,177 @@ mod target_dir_tests {
         assert_eq!(built_program_in(&app, env), Some(own.clone()), "the newer build wins, wherever it is");
         std::fs::remove_file(&own).unwrap();
         assert_eq!(built_program_in(&app, env), Some(other), "an older build of its own is still its own");
+    }
+
+    /// Cargo builds `src/bin/*.rs` and `src/bin/*/main.rs` without `[[bin]]`; with a shared
+    /// target directory only a named program is found there, so the picker must name them.
+    #[test]
+    fn auto_discovered_binaries_are_found_in_a_shared_target() {
+        let d = tempfile::tempdir().unwrap();
+        let app = d.path().join("app");
+        std::fs::create_dir_all(app.join("src/bin/viewer")).unwrap();
+        std::fs::write(app.join("Cargo.toml"), "[package]\nname = \"app\"\nversion = \"0.1.0\"\n").unwrap();
+        std::fs::write(app.join("src/bin/game.rs"), "fn main() {}\n").unwrap();
+        std::fs::write(app.join("src/bin/viewer/main.rs"), "fn main() {}\n").unwrap();
+        std::fs::write(app.join("src/bin/.hidden.rs"), "fn main() {}\n").unwrap();
+        assert_eq!(cargo_programs(&app), ["game", "viewer"], "Cargo's auto-discovered bins, without the dotfile");
+        let shared = d.path().join("shared");
+        std::fs::create_dir_all(shared.join("debug")).unwrap();
+        let program = shared.join("debug").join(exe("game"));
+        make_program(&program);
+        dep_info(&program, &[&app.join("src/bin/game.rs")]);
+        let env = CargoEnv { target_dir: Some(shared.into()), ..CargoEnv::default() };
+        assert_eq!(built_program_in(&app, &env), Some(program), "the shared build is the app's");
+    }
+
+    /// A `src/bin` folder larger than the read limit can hide the built program's name. With no
+    /// discovered name built, the project's own target folder still supplies its program, as
+    /// when the names are unknown.
+    #[test]
+    fn truncated_src_bin_discovery_keeps_the_unnamed_fallback() {
+        let d = tempfile::tempdir().unwrap();
+        let app = d.path().join("app");
+        std::fs::create_dir_all(app.join("src/bin")).unwrap();
+        std::fs::write(app.join("Cargo.toml"), "[package]\nname = \"app\"\nversion = \"0.1.0\"\n").unwrap();
+        for n in 0..=MAX_SRC_BIN_ENTRIES {
+            std::fs::write(app.join("src/bin").join(format!("filler_{n:03}.rs")), "fn main() {}\n").unwrap();
+        }
+        let program = app.join("target").join("debug").join(exe("built"));
+        std::fs::create_dir_all(program.parent().unwrap()).unwrap();
+        make_program(&program);
+        assert_eq!(built_program_in(&app, &CargoEnv::default()), Some(program), "a program whose name the read skipped");
+    }
+
+    /// A complete list of names with no build doesn't fall back to an unrelated binary in the
+    /// project's own target folder: the unnamed fallback is for unknown names only.
+    #[test]
+    fn a_complete_discovery_does_not_fall_back_to_an_unrelated_binary() {
+        let d = tempfile::tempdir().unwrap();
+        let app = d.path().join("app");
+        std::fs::create_dir_all(app.join("src/bin")).unwrap();
+        std::fs::write(app.join("Cargo.toml"), "[package]\nname = \"app\"\nversion = \"0.1.0\"\n").unwrap();
+        std::fs::write(app.join("src/bin/game.rs"), "fn main() {}\n").unwrap();
+        let stale = app.join("target").join("debug").join(exe("old"));
+        std::fs::create_dir_all(stale.parent().unwrap()).unwrap();
+        make_program(&stale);
+        assert_eq!(built_program_in(&app, &CargoEnv::default()), None, "game wasn't built, so an old binary isn't its program");
+    }
+
+    /// Exactly the read limit is a complete list: nothing was skipped, so an unrelated binary in
+    /// the project's own target folder isn't taken for a program Cargo didn't build.
+    #[test]
+    fn the_src_bin_read_limit_is_exact() {
+        let d = tempfile::tempdir().unwrap();
+        let app = d.path().join("app");
+        std::fs::create_dir_all(app.join("src/bin")).unwrap();
+        std::fs::write(app.join("Cargo.toml"), "[package]\nname = \"app\"\nversion = \"0.1.0\"\n").unwrap();
+        for n in 0..MAX_SRC_BIN_ENTRIES {
+            std::fs::write(app.join("src/bin").join(format!("filler_{n:03}.rs")), "fn main() {}\n").unwrap();
+        }
+        let stale = app.join("target").join("debug").join(exe("old"));
+        std::fs::create_dir_all(stale.parent().unwrap()).unwrap();
+        make_program(&stale);
+        assert_eq!(built_program_in(&app, &CargoEnv::default()), None, "the whole list was read, and none was built");
+    }
+
+    /// An unreadable `src/bin` entry marks discovery incomplete so the program picker may fall
+    /// back; a missing folder is complete.
+    #[test]
+    fn an_unreadable_src_bin_entry_makes_discovery_incomplete() {
+        let d = tempfile::tempdir().unwrap();
+        let app = d.path().join("app");
+        std::fs::create_dir_all(app.join("src/bin")).unwrap();
+        std::fs::write(app.join("src/bin/game.rs"), "fn main() {}\n").unwrap();
+        let entries = [Ok(app.join("src/bin/game.rs")), Err(std::io::Error::other("unreadable"))];
+        let (names, complete) = src_bin_names(entries.into_iter(), &[]);
+        assert_eq!(names, ["game"]);
+        assert!(!complete, "a failed entry leaves discovery incomplete");
+        let missing = std::fs::read_dir(app.join("src/bin/none")).into_iter().flatten().map(|entry| entry.map(|entry| entry.path()));
+        assert_eq!(src_bin_names(missing, &[]), (Vec::new(), true), "a missing folder is complete");
+    }
+
+    /// A workspace member glob that can't be read leaves the names incomplete, so a program in
+    /// the project's own target folder may still be its own; a readable empty glob stays complete.
+    #[test]
+    fn an_unreadable_workspace_member_glob_keeps_the_unnamed_fallback() {
+        let d = tempfile::tempdir().unwrap();
+        let app = d.path().join("app");
+        std::fs::create_dir_all(app.join("src")).unwrap();
+        std::fs::write(app.join("Cargo.toml"), "[package]\nname = \"app\"\nversion = \"0.1.0\"\n\n[workspace]\nmembers = [\"members/*\"]\n").unwrap();
+        std::fs::write(app.join("src/main.rs"), "fn main() {}\n").unwrap();
+        let program = app.join("target").join("debug").join(exe("built"));
+        std::fs::create_dir_all(program.parent().unwrap()).unwrap();
+        make_program(&program);
+        assert_eq!(built_program_in(&app, &CargoEnv::default()), Some(program), "the member list is unknown, so the app's own program stands in");
+        std::fs::create_dir_all(app.join("members")).unwrap();
+        assert_eq!(built_program_in(&app, &CargoEnv::default()), None, "a readable empty glob keeps the names complete");
+    }
+
+    /// A workspace member whose manifest can't be read leaves the names incomplete, so a program
+    /// in the project's own target folder may still be its own; a readable member stays complete.
+    #[test]
+    fn an_unreadable_workspace_member_manifest_keeps_the_unnamed_fallback() {
+        let d = tempfile::tempdir().unwrap();
+        let app = d.path().join("app");
+        std::fs::create_dir_all(app.join("src")).unwrap();
+        std::fs::write(app.join("Cargo.toml"), "[package]\nname = \"app\"\nversion = \"0.1.0\"\n\n[workspace]\nmembers = [\"missing\"]\n").unwrap();
+        std::fs::write(app.join("src/main.rs"), "fn main() {}\n").unwrap();
+        let program = app.join("target").join("debug").join(exe("built"));
+        std::fs::create_dir_all(program.parent().unwrap()).unwrap();
+        make_program(&program);
+        assert_eq!(built_program_in(&app, &CargoEnv::default()), Some(program), "the member's names are unknown, so the app's own program stands in");
+        std::fs::create_dir_all(app.join("missing")).unwrap();
+        std::fs::write(app.join("missing/Cargo.toml"), "[package]\nname = \"member\"\nversion = \"0.1.0\"\n").unwrap();
+        assert_eq!(built_program_in(&app, &CargoEnv::default()), None, "a readable member list keeps the names complete");
+    }
+
+    /// `autobins = false` turns discovery off: a `src/main.rs` Cargo didn't build isn't a bin.
+    #[test]
+    fn autobins_false_infers_no_binary() {
+        let d = tempfile::tempdir().unwrap();
+        let app = d.path().join("app");
+        std::fs::create_dir_all(app.join("src/bin")).unwrap();
+        std::fs::write(app.join("Cargo.toml"), "[package]\nname = \"app\"\nversion = \"0.1.0\"\nautobins = false\n\n[lib]\npath = \"src/lib.rs\"\n").unwrap();
+        std::fs::write(app.join("src/lib.rs"), "pub fn f() {}\n").unwrap();
+        std::fs::write(app.join("src/main.rs"), "fn main() {}\n").unwrap();
+        std::fs::write(app.join("src/bin/game.rs"), "fn main() {}\n").unwrap();
+        assert!(cargo_programs(&app).is_empty(), "autobins off names no bin");
+        let shared = d.path().join("shared");
+        std::fs::create_dir_all(shared.join("debug")).unwrap();
+        let program = shared.join("debug").join(exe("app"));
+        make_program(&program);
+        dep_info(&program, &[&app.join("src/main.rs")]);
+        let env = CargoEnv { target_dir: Some(shared.into()), ..CargoEnv::default() };
+        assert_eq!(built_program_in(&app, &env), None, "a stale binary Cargo didn't build");
+    }
+
+    /// `autobins = false` means Cargo built no program, so a binary left in the project's own
+    /// target folder isn't started as though it were one.
+    #[test]
+    fn autobins_false_does_not_fall_back_to_an_old_binary_inside_the_project() {
+        let d = tempfile::tempdir().unwrap();
+        let app = d.path().join("app");
+        std::fs::create_dir_all(app.join("src/bin")).unwrap();
+        std::fs::write(app.join("Cargo.toml"), "[package]\nname = \"app\"\nversion = \"0.1.0\"\nautobins = false\n\n[lib]\npath = \"src/lib.rs\"\n").unwrap();
+        std::fs::write(app.join("src/lib.rs"), "pub fn f() {}\n").unwrap();
+        std::fs::write(app.join("src/main.rs"), "fn main() {}\n").unwrap();
+        assert!(cargo_programs(&app).is_empty(), "autobins off names no bin");
+        let stale = app.join("target").join("debug").join(exe("tool"));
+        std::fs::create_dir_all(stale.parent().unwrap()).unwrap();
+        make_program(&stale);
+        assert_eq!(built_program_in(&app, &CargoEnv::default()), None, "an old binary inside the project is still not its program");
+    }
+
+    /// When the manifest can't be read, the names are unknown rather than absent, so the
+    /// project's own target folder may still supply its program.
+    #[test]
+    fn an_unreadable_manifest_keeps_the_unnamed_fallback() {
+        let d = tempfile::tempdir().unwrap();
+        let app = d.path().join("app");
+        std::fs::create_dir_all(app.join("target").join("debug")).unwrap();
+        std::fs::write(app.join("Cargo.toml"), "not a manifest").unwrap();
+        let program = app.join("target").join("debug").join(exe("tool"));
+        make_program(&program);
+        assert_eq!(built_program_in(&app, &CargoEnv::default()), Some(program), "the only program in the project's own target folder");
     }
 }

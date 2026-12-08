@@ -264,7 +264,6 @@ permite listar projetos de outras pastas. Remover uma entrada apenas a retira da
 >   e jogos e algumas ferramentas da engine testadas apenas com componentes simulados.
 > - **Versões publicadas:** há releases com instaladores para Windows, macOS, Linux e FreeBSD na
 >   [página de releases](https://github.com/storytold/craft-anything/releases). Elas continuam sendo versões alpha.
-> - **Próximo passo:** uma modalidade de serviço gerenciado.
 >
 > [docs/STATUS.md](docs/STATUS.md) detalha o funcionamento e as verificações realizadas.
 > [docs/tool-status.md](docs/tool-status.md) traz a situação de cada ferramenta, e

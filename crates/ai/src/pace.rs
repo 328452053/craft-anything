@@ -47,20 +47,26 @@ impl ChatModel for Paced {
             on_delta(Delta::Status(waiting(&self.backend, wait)));
         }
         // A stop ends the wait; the model itself then answers it as it does any stopped turn.
+        let began = Instant::now();
+        let shown = (!wait.is_zero()).then(|| crate::requests::held(&self.backend));
         while !stop.is_stopped()
             && let Some(left) = at.checked_duration_since(Instant::now()).filter(|d| !d.is_zero())
         {
             std::thread::sleep(left.min(Duration::from_millis(100)));
         }
-        self.inner.turn(req, on_delta, stop)
+        drop(shown);
+        if wait.is_zero() {
+            return self.inner.turn(req, on_delta, stop);
+        }
+        self.inner.turn(&TurnRequest { tag: req.tag.held_for(began.elapsed()), ..req.clone() }, on_delta, stop)
     }
 
     fn model(&self) -> String {
         self.inner.model()
     }
 
-    fn context_window(&self) -> Option<crate::window::Window> {
-        self.inner.context_window()
+    fn context_window(&self, tag: &crate::requests::Tag) -> Option<crate::window::Window> {
+        self.inner.context_window(tag)
     }
 }
 
@@ -80,7 +86,7 @@ mod tests {
             "m".into()
         }
 
-        fn context_window(&self) -> Option<crate::window::Window> {
+        fn context_window(&self, _: &crate::requests::Tag) -> Option<crate::window::Window> {
             Some(crate::window::Window { tokens: 32_768, source: "test" })
         }
     }
@@ -89,7 +95,7 @@ mod tests {
     fn ask(backend: &str, gap: Duration, stop: &Stop) -> Vec<String> {
         let mut paced = Paced { inner: Box::new(Refuses), backend: backend.into(), gap };
         assert_eq!(paced.model(), "m");
-        let req = TurnRequest { system: "", messages: &[], tools: &[], effort: Effort::Low, max_tokens: 1 };
+        let req = TurnRequest { system: "", messages: &[], tools: &[], effort: Effort::Low, max_tokens: 1, tag: Default::default() };
         let mut said = Vec::new();
         let mut on_delta = |d| {
             if let Delta::Status(text) = d {
@@ -117,7 +123,7 @@ mod tests {
     #[test]
     fn the_servers_window_is_still_read_through_the_pacing() {
         let paced = Paced { inner: Box::new(Refuses), backend: "window".into(), gap: Duration::from_secs(60) };
-        assert_eq!(paced.context_window().map(|w| w.tokens), Some(32_768));
+        assert_eq!(paced.context_window(&Default::default()).map(|w| w.tokens), Some(32_768));
     }
 
     #[test]

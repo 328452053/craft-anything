@@ -50,6 +50,7 @@ pub const TOOLS: &[&str] = &[
     // Projects and the rebuild run.
     "project_list",
     "project_show",
+    "project_ai_requests_show",
     "project_inbox_answer",
     "project_play",
     "project_preview",

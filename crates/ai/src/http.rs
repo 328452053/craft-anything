@@ -1,5 +1,7 @@
 //! HTTP plumbing: one ureq agent (rustls), JSON POST with streamed responses, and an SSE parser.
 
+use crate::model::{Delta, Stop, TurnResult};
+use crate::requests::{Call, Count, Reported};
 use craft_anything_evidence::{ErrorCode, ToolError};
 use craft_anything_platform::retry;
 use serde_json::Value;
@@ -106,6 +108,10 @@ pub(crate) fn host_of(url: &str) -> String {
     host.trim_end_matches('.').to_ascii_lowercase()
 }
 
+/// The detail that holds the HTTP status of a response, and only of one: a stream error keeps its code in
+/// `status`, which is not an HTTP status.
+pub(crate) const HTTP_STATUS_KEY: &str = "http_status";
+
 /// Turn a non-2xx response into a plain error. Keys are never echoed.
 pub fn status_error(what: &str, status: u16, body: &str) -> ToolError {
     // Gemini's OpenAI-compatible endpoint wraps its error in a one-item array.
@@ -147,6 +153,7 @@ pub fn status_error(what: &str, status: u16, body: &str) -> ToolError {
     };
     ToolError::new(code, format!("{what} answered {status}: {detail}")).with_remediation(remediation).with_details(serde_json::json!({
         "status": status,
+        (HTTP_STATUS_KEY): status,
         "provider_error": provider,
         "context_window": overflow.map(|o| o.0),
         "prompt_tokens": overflow.and_then(|o| o.1),
@@ -237,15 +244,39 @@ fn response_detail(value: &Value) -> Option<String> {
 }
 
 /// POST JSON and return a reader over the (streamed) body; errors on non-2xx.
-pub fn post_json(agent: &ureq::Agent, what: &str, url: &str, headers: &[(&str, String)], body: &Value) -> Result<Box<dyn Read + Send>, ToolError> {
+pub fn post_json(
+    agent: &ureq::Agent,
+    what: &str,
+    url: &str,
+    headers: &[(&str, String)],
+    body: &Value,
+    count: Option<Count<'_>>,
+) -> Result<(Box<dyn Read + Send>, Call), ToolError> {
+    let mut call = Call::start(count);
+    let sent = send_json(agent, what, url, headers, body, &mut call);
+    match sent {
+        Ok(reader) => Ok((reader, call)),
+        Err(e) => {
+            let failed = Err(e);
+            call.finish(&failed);
+            failed
+        }
+    }
+}
+
+fn send_json(agent: &ureq::Agent, what: &str, url: &str, headers: &[(&str, String)], body: &Value, call: &mut Call) -> Result<Box<dyn Read + Send>, ToolError> {
     let mut req = agent.post(url).header("content-type", "application/json");
     for (k, v) in headers {
         req = req.header(*k, v.as_str());
     }
     let resp = req.send(body.to_string()).map_err(|e| net_error(what, url, e))?;
     let status = resp.status().as_u16();
+    call.answered(status);
     if !(200..300).contains(&status) {
-        let retry_after = resp.headers().get("retry-after").and_then(|h| h.to_str().ok()).and_then(|s| s.trim().parse::<u64>().ok());
+        let retry_after = retry_after_header(&resp);
+        if let Some(seconds) = retry_after {
+            call.retry_after(seconds);
+        }
         let text = resp.into_body().read_to_string().unwrap_or_default();
         let mut error = status_error(what, status, &text);
         if let (Some(seconds), Some(Value::Object(details))) = (retry_after, error.details.as_mut()) {
@@ -256,13 +287,73 @@ pub fn post_json(agent: &ureq::Agent, what: &str, url: &str, headers: &[(&str, S
     Ok(Box::new(resp.into_body().into_reader()))
 }
 
+fn retry_after_header<T>(resp: &ureq::http::Response<T>) -> Option<u64> {
+    resp.headers().get("retry-after").and_then(|h| h.to_str().ok()).and_then(|s| s.trim().parse::<u64>().ok())
+}
+
+/// One streamed reply, as the parser of an API collects it.
+pub(crate) trait Reply {
+    fn apply(&mut self, ev: &SseEvent, on_delta: &mut dyn FnMut(Delta)) -> Result<(), ToolError>;
+    fn done(&self) -> bool;
+    fn reported(&self) -> Reported;
+    fn finish(self, fallback_model: &str) -> Result<TurnResult, ToolError>;
+}
+
+/// Read a reply to its end, with its times and tokens in the record of the request.
+pub(crate) fn read_reply<R: Reply>(
+    body: Box<dyn Read + Send>,
+    mut call: Call,
+    mut reply: R,
+    model: &str,
+    on_delta: &mut dyn FnMut(Delta),
+    stop: &Stop,
+) -> Result<TurnResult, ToolError> {
+    let streamed = parse_sse(body, |ev| {
+        stop.check()?;
+        call.first_data();
+        reply.apply(&ev, &mut |delta| {
+            if matches!(&delta, Delta::Text(text) if !text.trim().is_empty()) {
+                call.first_text();
+            }
+            on_delta(delta);
+        })?;
+        Ok(!reply.done())
+    })
+    .and_then(|()| stop.check());
+    call.tokens(reply.reported());
+    let finished = streamed.and_then(|()| reply.finish(model));
+    call.finish(&finished);
+    finished
+}
+
 /// How many times a GET cut short by a signal is tried in all.
 const GET_TRIES: u32 = 3;
 
 /// GET JSON. A GET is safe to repeat, unlike a POST that may already be billed, so a call cut
 /// short by a signal on this computer is simply made again within `deadline`.
-pub fn get_json(agent: &ureq::Agent, what: &str, url: &str, headers: &[(&str, String)], deadline: Instant) -> Result<Value, ToolError> {
-    get_json_within(deadline, |left| get_json_once(agent, what, url, headers, left)).map_err(get_error)
+pub fn get_json(
+    agent: &ureq::Agent,
+    what: &str,
+    url: &str,
+    headers: &[(&str, String)],
+    deadline: Instant,
+    count: Option<Count<'_>>,
+) -> Result<Value, ToolError> {
+    get_counted(deadline, count, |left, call| get_json_once(agent, what, url, headers, left, call)).map_err(get_error)
+}
+
+fn get_counted(deadline: Instant, count: Option<Count<'_>>, mut once: impl FnMut(Duration, &mut Call) -> Result<Value, ToolError>) -> Result<Value, ToolError> {
+    let mut tries = 0u32;
+    get_json_within(deadline, |left| {
+        let mut call = Call::start(count);
+        if tries > 0 {
+            call.retried();
+        }
+        tries = tries.saturating_add(1);
+        let got = once(left, &mut call);
+        call.finish(&got);
+        got
+    })
 }
 
 /// The retry loop `get_json` uses, with the call separate so a test can cut it short.
@@ -273,7 +364,7 @@ fn get_json_within(deadline: Instant, call: impl FnMut(Duration) -> Result<Value
 /// One GET attempt, with every phase bounded by the time left so a retry stays inside the caller's
 /// deadline. The phase timeouts keep their own kind (a reached-but-slow server still says so); the
 /// global timeout is a hair later so it only caps the whole attempt.
-fn get_json_once(agent: &ureq::Agent, what: &str, url: &str, headers: &[(&str, String)], left: Duration) -> Result<Value, ToolError> {
+fn get_json_once(agent: &ureq::Agent, what: &str, url: &str, headers: &[(&str, String)], left: Duration, call: &mut Call) -> Result<Value, ToolError> {
     let mut req = agent
         .get(url)
         .config()
@@ -290,6 +381,12 @@ fn get_json_once(agent: &ureq::Agent, what: &str, url: &str, headers: &[(&str, S
     }
     let resp = req.call().map_err(|e| net_error(what, url, e))?;
     let status = resp.status().as_u16();
+    call.answered(status);
+    if (200..300).contains(&status) {
+        call.first_data();
+    } else if let Some(seconds) = retry_after_header(&resp) {
+        call.retry_after(seconds);
+    }
     let text = resp.into_body().read_to_string().map_err(|e| net_error(what, url, e))?;
     if !(200..300).contains(&status) {
         return Err(status_error(what, status, &text));
@@ -770,6 +867,26 @@ mod tests {
     }
 
     #[test]
+    fn each_try_of_an_interrupted_read_is_counted_as_its_own_request() {
+        let _alone = crate::tests::requests::one_at_a_time();
+        let tag = crate::requests::Tag::default();
+        let count = Count { backend: "Requests-interrupted", model: "", tag: &tag, stop: None };
+        let mut tries = 0;
+        let read = get_counted(Instant::now() + Duration::from_secs(5), Some(count), |_, _| {
+            tries += 1;
+            if tries == 1 {
+                let cut = ureq::Error::Io(std::io::Error::from(std::io::ErrorKind::Interrupted));
+                Err(net_error("Stand-in", "http://127.0.0.1:1/v1/models", cut))
+            } else {
+                Ok(serde_json::json!({}))
+            }
+        });
+        assert!(read.is_ok(), "{read:?}");
+        let made: Vec<bool> = crate::requests::live(Instant::now()).finished.iter().filter(|r| r.backend == "Requests-interrupted").map(|r| r.retry).collect();
+        assert_eq!(made, [true, false], "newest first");
+    }
+
+    #[test]
     fn a_post_keeps_a_structured_retry_after_header() {
         use std::io::Write;
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
@@ -795,7 +912,7 @@ mod tests {
             let body = r#"{"error":{"type":"rate_limit_error","message":"服务限流"}}"#;
             write!(stream, "HTTP/1.1 429 Too Many Requests\r\nRetry-After: 7\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()).unwrap();
         });
-        let result = post_json(&quick_agent(Duration::from_secs(5)), "Stand-in", &url, &[], &serde_json::json!({}));
+        let result = post_json(&quick_agent(Duration::from_secs(5)), "Stand-in", &url, &[], &serde_json::json!({}), None);
         let error = match result {
             Err(error) => error,
             Ok(_) => panic!("a rate limit is not a response stream"),

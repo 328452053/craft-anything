@@ -33,4 +33,8 @@ The website-language parser uses icu_locale_core 2.3.0 (Unicode ICU4X), unmodifi
 Unicode-3.0. Copyright © 2020-2024 Unicode, Inc. Its complete license and notices ship in the
 third-party licence bundle; the source and exact version are recorded in ATTRIBUTION.md.
 
+This software is based in part on the work of the Independent JPEG Group: the jpeg-encoder crate,
+built in through craft-image-codecs, is (MIT OR Apache-2.0) AND IJG. Its licence ships in the
+third-party licence bundle; ATTRIBUTION.md records the source and version.
+
 Builds made with craft-fonts (CRAFT_FONTS_DIR) also embed the fonts listed in ATTRIBUTION.md.

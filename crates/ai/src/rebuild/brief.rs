@@ -113,6 +113,10 @@ fn program_from_outside(sees: bool) -> String {
 /// Explain saved-profile use without treating it as proof of authentication (#1178).
 pub(super) const SIGNED_IN_NOTE: &str = "The capture used the person's saved sign-in profile and no password page was detected. That does not prove the site accepted the session: a public page or passwordless sign-in step may still be signed out. Use the captured evidence and the person's request, not profile use alone, to decide which pages to rebuild. If the intended signed-in view is unclear, ask the person with core_person_ask before building; this also applies when you cannot see the pictures. Don't make a sign-in page the thing you build unless their request asks for one.";
 
+/// In the Flatpak a missing compiler can't be installed from inside, so the builder says so rather
+/// than working around it (#2783).
+const FLATPAK_NOTE: &str = "Craft Anything is running as a Flatpak here, and its sandbox can't run the computer's compilers and toolchains, and nothing you install outside app/ reaches it. If the build needs one that isn't there (a C compiler or linker, Rust, Go, .NET, Java, Node.js, Unity or Unreal), don't try to install it or work around it: stop and tell the person in plain words that the Flatpak can't build this, and that the AppImage, .deb, .rpm or tarball version of Craft Anything can.";
+
 /// The first message to the builder: the request, the evidence, the kind's goal and stack steps,
 /// the shared rules, then the kind's own sections. `extra`: what the person also said.
 pub(super) fn brief(kind: &dyn TargetKind, cx: &BriefCx, extra: Option<&str>) -> String {
@@ -166,6 +170,9 @@ pub(super) fn brief(kind: &dyn TargetKind, cx: &BriefCx, extra: Option<&str>) ->
     }
     if let Some(note) = start_files_note(m) {
         s.push_str(&format!("\n\n{note}"));
+    }
+    if cx.sandboxed {
+        s.push_str(&format!("\n\n{FLATPAK_NOTE}"));
     }
     if let Some(e) = extra.filter(|e| e.trim() != m.request.trim()) {
         s.push_str(&format!("\n\nThe person also said: \"{e}\""));
@@ -455,5 +462,7 @@ fn next_check(api_loop: bool) -> &'static str {
 pub(super) fn follow_up(message: &str, kind: &dyn TargetKind, api_loop: bool) -> String {
     let build = kind.rebuild_words();
     let check = next_check(api_loop);
-    format!("The person asks: \"{message}\"\n\nMake the change in app/, then {build}, fix any errors. {check} Reply with 1-3 plain sentences on what changed.")
+    format!(
+        "The person asks: \"{message}\"\n\nIf the message only asks a question, answer it without changing files. Otherwise, make the requested change in app/, then {build}, fix any errors. {check} Reply with 1-3 plain sentences answering the question or saying what changed."
+    )
 }

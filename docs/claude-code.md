@@ -118,11 +118,11 @@ The questions below matter for a paid offering, where we would be the party.
    our app orchestrates. The legal page explicitly allows end users to use their own
    subscription with the unmodified binary, which is what we do. Still, **confirm with Anthropic
    (sales/partnerships) that orchestrating the user's own CLI this way is acceptable at scale**,
-   especially for the planned managed-subscription tier.
+   especially before any paid offering (#2837).
 2. "Advertised usage limits for Pro and Max plans assume ordinary, individual usage." Rebuild
    rounds are bounded (default: first build + up to 6 refinements in the app, 2 in the CLI; `--rounds` changes it) to keep
    usage ordinary.
-3. The managed tier (we pay for model access) must use the Claude API with our own key under
+3. A managed tier (we pay for model access; parked, see #2837) must use the Claude API with our own key under
    the Commercial Terms, never users' subscriptions.
 
 ## The compliant alternative

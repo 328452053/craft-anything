@@ -151,7 +151,16 @@ fn run(cli: &Cli, a: &RebuildArgs) -> Result<bool, ToolError> {
                 (None, Some(d)) => Place::In(d),
                 (None, None) => Place::Projects,
             };
-            let ws = rebuild::project::new_project(&settings, &a.target, &a.request, place, a.build_with.as_deref(), a.generate_assets, a.backend.as_deref())?;
+            // Generated assets are paid from the person's keys: only the person turns them on, not
+            // a coding agent the app started (it runs this CLI with `AGENT_ENV` set).
+            let agent = std::env::var_os(craft_anything_engine::AGENT_ENV).is_some();
+            if agent && a.generate_assets {
+                eprintln!(
+                    "craft-anything-cli: --generate-assets is ignored: a coding agent started by Craft Anything is running this command, and only the person can turn on generated assets. The project starts with them off."
+                );
+            }
+            let generate_assets = a.generate_assets && !agent;
+            let ws = rebuild::project::new_project(&settings, &a.target, &a.request, place, a.build_with.as_deref(), generate_assets, a.backend.as_deref())?;
             if folder.is_some() {
                 engine.session().remember_project(&ws.root)?;
             }

@@ -42,6 +42,9 @@ confidence-threshold = 0.9
 # it is not built, so it gets no exception. Add one if it ever enters the graph.)
 exceptions = [
     { allow = ["MPL-2.0"], crate = "option-ext" }, # via dirs
+    # Via craft-image-codecs, which the engine decodes pictures with. Permissive, on the Craft
+    # licence list (craft-contrib standards/licences.md); its notice is in NOTICE and ATTRIBUTION.md.
+    { allow = ["IJG"], crate = "jpeg-encoder" },
 ]
 
 [bans]

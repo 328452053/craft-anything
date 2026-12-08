@@ -82,7 +82,7 @@ fn opencode_go_lists_models_at_the_documented_url() {
 }
 
 #[derive(Debug, Clone)]
-struct Seen {
+pub(crate) struct Seen {
     path: String,
     headers: Vec<(String, String)>,
     body: Value,
@@ -95,7 +95,7 @@ impl Seen {
 }
 
 /// Serve canned responses `(status, content_type, body)` in order; record requests.
-fn mock(responses: Vec<(u16, &'static str, String)>) -> (String, Arc<Mutex<Vec<Seen>>>) {
+pub(crate) fn mock(responses: Vec<(u16, &'static str, String)>) -> (String, Arc<Mutex<Vec<Seen>>>) {
     let l = TcpListener::bind("127.0.0.1:0").unwrap();
     let url = format!("http://{}", l.local_addr().unwrap());
     let seen = Arc::new(Mutex::new(Vec::new()));
@@ -525,11 +525,13 @@ fn a_local_server_is_reachable_only_when_it_lists_models() {
     assert!(of("Real").is_ok(), "{reach:?}");
 }
 
+pub(crate) mod requests;
+
 fn sse(events: &[Value]) -> String {
     events.iter().map(|e| format!("event: {}\r\ndata: {}\r\n\r\n", e["type"].as_str().unwrap_or("message"), e)).collect()
 }
 
-fn chat_sse(chunks: &[Value]) -> String {
+pub(crate) fn chat_sse(chunks: &[Value]) -> String {
     let mut s: String = chunks.iter().map(|c| format!("data: {c}\n\n")).collect();
     s.push_str("data: [DONE]\n\n");
     s
@@ -1041,7 +1043,14 @@ fn an_openai_style_ais_effort_is_sent_only_once_chosen() {
         let ask = |h: &AiHub| {
             let mut slot = h.build_model(&h.entry("Box").unwrap()).unwrap();
             let messages = [Msg::user_text("hi")];
-            let request = TurnRequest { system: "S", messages: &messages, tools: &[], effort: prompt::choose_effort(slot.effort), max_tokens: 100 };
+            let request = TurnRequest {
+                system: "S",
+                messages: &messages,
+                tools: &[],
+                effort: prompt::choose_effort(slot.effort),
+                max_tokens: 100,
+                tag: Default::default(),
+            };
             slot.model.turn(&request, &mut |_| {}, &Stop::default()).unwrap();
         };
         let effort = |h: &AiHub| crate::effort_in_use(&h.entry("Box").unwrap().config, h.options().get("Box"));
@@ -2039,7 +2048,7 @@ fn a_picture_reaches_each_api_the_way_it_expects() {
         let mut model = openai::OpenAi::compatible("Local", &url, None, "scripted");
         model.react = react;
         for messages in [std::slice::from_ref(&shown), std::slice::from_ref(&resumed)] {
-            let request = TurnRequest { system: "S", messages, tools: &[], effort: Effort::Low, max_tokens: 100 };
+            let request = TurnRequest { system: "S", messages, tools: &[], effort: Effort::Low, max_tokens: 100, tag: Default::default() };
             model.turn(&request, &mut |_| {}, &Stop::default()).unwrap();
         }
         let seen = seen.lock().unwrap();
@@ -2068,7 +2077,7 @@ fn a_picture_reaches_each_api_the_way_it_expects() {
     let (url, seen) = mock(vec![(200, "text/event-stream", reply.clone()), (200, "text/event-stream", reply)]);
     let mut model = anthropic::Anthropic::new(Some(&url), "sk-test-123".into(), "claude-opus-5-5");
     for messages in [std::slice::from_ref(&shown), std::slice::from_ref(&resumed)] {
-        let request = TurnRequest { system: "S", messages, tools: &[], effort: Effort::Low, max_tokens: 100 };
+        let request = TurnRequest { system: "S", messages, tools: &[], effort: Effort::Low, max_tokens: 100, tag: Default::default() };
         model.turn(&request, &mut |_| {}, &Stop::default()).unwrap();
     }
     let seen = seen.lock().unwrap();
@@ -2105,7 +2114,7 @@ fn json_text_recovery_preserves_non_actions_and_stop_reasons() {
     use crate::model::{Effort, Msg, Stop, StopReason, ToolDef, TurnRequest};
     let tools = [ToolDef { name: "look".into(), description: "Look at a file".into(), schema: json!({"type":"object"}) }];
     let messages = [Msg::user_text("check")];
-    let request = TurnRequest { system: "S", messages: &messages, tools: &tools, effort: Effort::Low, max_tokens: 100 };
+    let request = TurnRequest { system: "S", messages: &messages, tools: &tools, effort: Effort::Low, max_tokens: 100, tag: Default::default() };
     for react in [false, true] {
         for (text, finish, expected) in [
             (r#"{"name":"unknown","arguments":{}}"#, "stop", StopReason::EndTurn),
@@ -2135,7 +2144,7 @@ fn json_text_recovery_preserves_non_actions_and_stop_reasons() {
         let (url, _seen) = mock(vec![(200, "text/event-stream", reply)]);
         let mut model = openai::OpenAi::compatible("Local", &url, None, "scripted");
         model.auto_react = automatic;
-        let request = TurnRequest { system: "S", messages: &messages, tools: offered, effort: Effort::Low, max_tokens: 100 };
+        let request = TurnRequest { system: "S", messages: &messages, tools: offered, effort: Effort::Low, max_tokens: 100, tag: Default::default() };
         assert!(model.turn(&request, &mut |_| {}, &Stop::default()).unwrap().message.tool_uses().is_empty());
     }
 }
@@ -2145,7 +2154,7 @@ fn native_tool_calls_are_not_duplicated_by_json_text() {
     use crate::model::{Effort, Msg, Stop, StopReason, ToolDef, TurnRequest};
     let tools = [ToolDef { name: "look".into(), description: "Look at a file".into(), schema: json!({"type":"object"}) }];
     let messages = [Msg::user_text("check")];
-    let request = TurnRequest { system: "S", messages: &messages, tools: &tools, effort: Effort::Low, max_tokens: 100 };
+    let request = TurnRequest { system: "S", messages: &messages, tools: &tools, effort: Effort::Low, max_tokens: 100, tag: Default::default() };
     for react in [false, true] {
         let reply = chat_sse(&[json!({"choices":[{"delta":{
             "content":r#"{"name":"look","arguments":{}}"#,
@@ -2336,7 +2345,7 @@ fn openrouter_with_no_provider_for_tools_falls_back_to_the_text_protocol() {
     use crate::model::{Effort, Msg, Stop, ToolDef, TurnRequest};
     let tools = [ToolDef { name: "look".into(), description: "Look at a file".into(), schema: json!({"type":"object"}) }];
     let messages = [Msg::user_text("hi")];
-    let request = TurnRequest { system: "S", messages: &messages, tools: &tools, effort: Effort::Low, max_tokens: 100 };
+    let request = TurnRequest { system: "S", messages: &messages, tools: &tools, effort: Effort::Low, max_tokens: 100, tag: Default::default() };
     let none = json!({"error": {"code": 404, "message": "No endpoints found that can handle the requested parameters."}}).to_string();
     let reply = chat_sse(&[json!({"choices":[{"delta":{"content":"hello"},"finish_reason":"stop"}]})]);
     let (url, seen) = mock(vec![(404, "application/json", none), (200, "text/event-stream", reply)]);
@@ -2356,7 +2365,7 @@ fn openrouter_with_no_provider_for_tools_falls_back_to_the_text_protocol() {
 fn openrouter_asks_again_for_an_answer_the_key_can_afford() {
     use crate::model::{Effort, Msg, Stop, TurnRequest};
     let messages = [Msg::user_text("hi")];
-    let request = TurnRequest { system: "S", messages: &messages, tools: &[], effort: Effort::Low, max_tokens: 100 };
+    let request = TurnRequest { system: "S", messages: &messages, tools: &[], effort: Effort::Low, max_tokens: 100, tag: Default::default() };
     let refusal = |n: u64| {
         let message = format!(
             "This request requires more credits, or fewer max_tokens. You requested up to 131072 tokens, but can only afford {n}. To increase, visit https://openrouter.ai/settings/credits and add more credits"

@@ -714,6 +714,8 @@ pub struct AcpConversation {
     /// The backend's stored key and its `authMethods` id, for an agent that asks the host to
     /// `authenticate` (`ACP_KEY_AGENTS`: Devin).
     auth: Option<(String, String)>,
+    /// The run is in Deep mode; otherwise our CLI the agent runs stays in Clean room.
+    deep: bool,
 }
 
 impl AcpConversation {
@@ -855,7 +857,14 @@ impl AcpConversation {
             access_error: None,
             session_config: Vec::new(),
             auth: None,
+            deep: false,
         }
+    }
+
+    /// The run's mode, passed to our CLI the agent runs ([`craft_anything_engine::agent_env_value`]).
+    pub fn with_deep(mut self, deep: bool) -> Self {
+        self.deep = deep;
+        self
     }
 
     fn lock(&self) -> craft_anything_platform::sync::MutexGuard<'_, Option<Shared>> {
@@ -886,8 +895,9 @@ impl AcpConversation {
             .process(&self.program)
             .args(&self.args)
             .cwd(&self.cwd)
-            // Our own CLI, started from inside the agent, calls tools as an agent (not the person).
-            .env(craft_anything_engine::AGENT_ENV, "1")
+            // Our own CLI, started from inside the agent, calls tools as an agent (not the person),
+            // in the run's mode.
+            .env(craft_anything_engine::AGENT_ENV, craft_anything_engine::agent_env_value(self.deep))
             .stdin(StdinMode::Piped)
             // One process serves the whole chat; a builder turn may take hours.
             .timeout(Duration::from_secs(24 * 3600))

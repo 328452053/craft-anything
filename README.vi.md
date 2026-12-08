@@ -243,7 +243,6 @@ chỉ xóa nó khỏi danh sách.
 >   kiểm tra hành vi cho ứng dụng và trò chơi, vài công cụ engine mới chỉ kiểm tra với bản thay thế.
 > - **Đã phát hành:** bản phát hành công khai với trình cài đặt cho Windows, macOS, Linux và FreeBSD được
 >   đăng trên [trang Releases](https://github.com/storytold/craft-anything/releases); chúng vẫn là alpha.
-> - **Tiếp theo:** gói managed.
 >
 > [docs/STATUS.md](docs/STATUS.md) có chi tiết và cách từng phần được kiểm tra,
 > [docs/tool-status.md](docs/tool-status.md) có danh sách kiểm tra từng công cụ, và

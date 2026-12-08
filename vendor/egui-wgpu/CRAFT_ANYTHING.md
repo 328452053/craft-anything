@@ -1,6 +1,6 @@
 # egui-wgpu 0.37.0, patched for Craft Anything
 
-This is a copy of `egui-wgpu` 0.37.0 (from `storytold/egui` `6d518fc`, MIT OR Apache-2.0, see `LICENSE-*`) with one change, used through `[patch."https://github.com/storytold/egui.git"]` in the workspace `Cargo.toml`.
+This is a copy of `egui-wgpu` 0.37.0 (from `storytold/egui` `399fc6e`, MIT OR Apache-2.0, see `LICENSE-*`) with one change, used through `[patch."https://github.com/storytold/egui.git"]` in the workspace `Cargo.toml`.
 
 ## The change
 

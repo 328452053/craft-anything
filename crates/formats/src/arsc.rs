@@ -20,7 +20,7 @@ mod tests {
     fn hostile() {
         let s = fx::resources_arsc();
         for m in craft_anything_testkit::mutations(&s) {
-            let _ = parse(&m, Limits { max_entries: 1000 });
+            let _ = parse(&m, Limits { max_entries: 1000, ..Limits::default() });
         }
         for len in 0..s.len() {
             let _ = parse(&s[..len], Limits::default());

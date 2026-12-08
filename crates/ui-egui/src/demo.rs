@@ -136,6 +136,13 @@ pub fn app(engine: Arc<Engine>) -> CraftApp {
     let store = isolated_demo_dir("app");
     let keys = craft_anything_ai::KeyStore::file_only(store.join("keys.toml"));
     let hub = Arc::new(AiHub::with_stores(engine.clone(), store.join("config.toml"), keys));
+    // An empty language follows this computer's, and a headless app must not read its text from it.
+    {
+        let mut session = engine.session();
+        if session.settings.language.trim().is_empty() {
+            session.settings.language = "en".into();
+        }
+    }
     let mut app = CraftApp::new(engine, hub);
     app.persist = false;
     app.headless = true;
@@ -342,6 +349,16 @@ pub fn fill_project(app: &mut CraftApp) {
 mod tests {
     use super::*;
     use craft_anything_engine::Settings;
+
+    /// A session with no language set would follow this computer's, so a test's text would change
+    /// with where it runs.
+    #[test]
+    fn a_headless_app_reads_english_when_its_session_sets_no_language() {
+        let mut session = craft_anything_engine::testing::session();
+        session.settings.language.clear();
+        let app = app(Arc::new(craft_anything_engine::Engine::new(session)));
+        assert_eq!(app.settings.language, "en");
+    }
 
     /// Guards that `demo::engine` builds an isolated temp-folder session with
     /// `engines.only_configured`, distinct directories per call, and preserved caller settings.

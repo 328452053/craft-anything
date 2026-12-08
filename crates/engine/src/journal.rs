@@ -13,6 +13,8 @@ use std::time::{SystemTime, UNIX_EPOCH};
 /// Longest params/payload kept per entry (bytes of JSON). Longer values are replaced by a note.
 pub const MAX_FIELD_BYTES: usize = 4096;
 
+pub const AI_REQUEST: &str = "ai_request";
+
 /// Seconds since the Unix epoch and the UTC civil date (`YYYY-MM-DD`) and time (`hh:mm:ss`).
 pub fn now_utc() -> (u64, String, String) {
     let secs = SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
@@ -177,14 +179,20 @@ pub fn append(project_root: &Path, kind: &str, entry: Value) {
     map.insert("time".into(), json!(format!("{date}T{time}Z")));
     map.insert("kind".into(), json!(kind));
     let dir = journal_dir(project_root);
-    let line = match serde_json::to_string(&Value::Object(map)) {
+    let mut line = match serde_json::to_string(&Value::Object(map)) {
         Ok(l) => l,
         Err(_) => return,
     };
+    // `write_all` can split a record into several writes, so every writer and reader takes the day
+    // file's lock; another process appending at the same time waits for the whole record. A file
+    // system without locks still gets the record.
+    line.push('\n');
     let result = std::fs::create_dir_all(&dir).and_then(|_| {
-        let mut f = std::fs::OpenOptions::new().create(true).append(true).open(dir.join(format!("{date}.jsonl")))?;
-        f.write_all(line.as_bytes())?;
-        f.write_all(b"\n")
+        let mut f = std::fs::OpenOptions::new().create(true).read(true).append(true).open(dir.join(format!("{date}.jsonl")))?;
+        if let Err(e) = f.lock() {
+            log::debug!("journal lock unavailable: {e}");
+        }
+        f.write_all(line.as_bytes())
     });
     if let Err(e) = result {
         log::warn!("journal write failed: {e}");
@@ -193,25 +201,53 @@ pub fn append(project_root: &Path, kind: &str, entry: Value) {
 
 /// Journal days available, oldest first (`YYYY-MM-DD`).
 pub fn days(project_root: &Path) -> Vec<String> {
-    let mut out: Vec<String> = std::fs::read_dir(journal_dir(project_root))
-        .map(|d| {
-            d.flatten()
-                .filter_map(|e| e.file_name().to_str().and_then(|n| n.strip_suffix(".jsonl")).map(str::to_string))
-                .filter(|n| n.len() == 10 && n.chars().all(|c| c.is_ascii_digit() || c == '-'))
-                .collect()
-        })
-        .unwrap_or_default();
+    list_days(project_root).0
+}
+
+/// Whether `day` is written as a journal day, `YYYY-MM-DD`.
+pub fn is_day(day: &str) -> bool {
+    day.len() == 10 && day.bytes().enumerate().all(|(at, b)| if at == 4 || at == 7 { b == b'-' } else { b.is_ascii_digit() })
+}
+
+/// [`days`], with how many reads of the journal folder or of its entries failed.
+pub fn list_days(project_root: &Path) -> (Vec<String>, u64) {
+    let (mut out, mut failed) = (Vec::new(), 0u64);
+    match std::fs::read_dir(journal_dir(project_root)) {
+        Ok(entries) => {
+            for entry in entries {
+                let Ok(entry) = entry else {
+                    failed = failed.saturating_add(1);
+                    continue;
+                };
+                let day = entry.file_name().to_str().and_then(|n| n.strip_suffix(".jsonl")).map(str::to_string);
+                out.extend(day.filter(|day| is_day(day)));
+            }
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(_) => failed = 1,
+    }
     out.sort();
-    out
+    (out, failed)
 }
 
 /// Read entries of one day (unparseable lines are skipped).
 pub fn read_day(project_root: &Path, day: &str) -> Vec<Value> {
-    if day.len() != 10 || !day.chars().all(|c| c.is_ascii_digit() || c == '-') {
+    if !is_day(day) {
         return Vec::new();
     }
-    let text = std::fs::read_to_string(journal_dir(project_root).join(format!("{day}.jsonl"))).unwrap_or_default();
+    let text = read_day_bytes(project_root, day).ok().and_then(|b| String::from_utf8(b).ok()).unwrap_or_default();
     text.lines().filter_map(|l| serde_json::from_str(l).ok()).collect()
+}
+
+/// One day's file, read under a shared lock so that no record is read while [`append`] writes it.
+pub fn read_day_bytes(project_root: &Path, day: &str) -> std::io::Result<Vec<u8>> {
+    let mut f = std::fs::File::open(journal_dir(project_root).join(format!("{day}.jsonl")))?;
+    if let Err(e) = f.lock_shared() {
+        log::debug!("journal lock unavailable: {e}");
+    }
+    let mut bytes = Vec::new();
+    std::io::Read::read_to_end(&mut f, &mut bytes)?;
+    Ok(bytes)
 }
 
 #[cfg(test)]
@@ -281,6 +317,23 @@ mod tests {
         assert_eq!(civil(0).0, "1970-01-01");
         assert_eq!(civil(951_782_400).0, "2000-02-29");
         assert_eq!(civil(1_791_763_200).0, "2026-10-12");
+    }
+
+    #[test]
+    fn a_record_waits_for_the_lock_another_writer_holds() {
+        let dir = tempfile::tempdir().unwrap();
+        let (_, date, _) = now_utc();
+        std::fs::create_dir_all(journal_dir(dir.path())).unwrap();
+        let path = journal_dir(dir.path()).join(format!("{date}.jsonl"));
+        let held = std::fs::OpenOptions::new().create(true).read(true).append(true).open(&path).unwrap();
+        held.lock().unwrap();
+        let root = dir.path().to_path_buf();
+        let writer = std::thread::spawn(move || append(&root, "note", json!("late")));
+        std::thread::sleep(std::time::Duration::from_millis(200));
+        assert_eq!(std::fs::metadata(&path).unwrap().len(), 0, "the record went past the lock");
+        held.unlock().unwrap();
+        writer.join().unwrap();
+        assert_eq!(read_day(dir.path(), &date).len(), 1);
     }
 
     #[test]

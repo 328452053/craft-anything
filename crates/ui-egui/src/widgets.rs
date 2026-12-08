@@ -759,12 +759,16 @@ pub fn pill(ui: &mut Ui, text: &str, fg: Color32, bg: Color32) -> Response {
     pill_sized(ui, text, fg, bg, theme::CAPTION)
 }
 
+/// The size of a pill around a label of this size, set at `text_size`.
+pub fn pill_size(label: Vec2, text_size: f32) -> Vec2 {
+    Vec2::new(label.x + text_size * 18.0 / 11.0, label.y + text_size * 6.0 / 11.0)
+}
+
 /// [`pill`] with a given label size, its padding scaled to match.
 pub fn pill_sized(ui: &mut Ui, text: &str, fg: Color32, bg: Color32, text_size: f32) -> Response {
     let label = tr(text);
     let g = label_galley(ui, &label, text_size, fg);
-    let size = Vec2::new(g.size().x + text_size * 18.0 / 11.0, g.size().y + text_size * 6.0 / 11.0);
-    let (rect, resp) = ui.allocate_exact_size(size, Sense::hover());
+    let (rect, resp) = ui.allocate_exact_size(pill_size(g.size(), text_size), Sense::hover());
     // A full pill, whatever its size.
     ui.painter().rect_filled(rect, rect.height() / 2.0, bg);
     ui.painter().galley_with_override_text_color(rect.center() - g.size() / 2.0, g, fg);

@@ -1145,6 +1145,17 @@ impl Workspace {
         self.write_manifest(&self.manifest)
     }
 
+    /// As [`Workspace::set_person`], but `f` sees the person's fields as saved now and may refuse
+    /// the change (nothing is written then). A check of what may change belongs here, not on an
+    /// earlier read: the person may have saved since. A project file that can't be read now is an
+    /// error here, so `f` never decides on this copy's older values.
+    pub fn try_set_person(&mut self, f: impl FnOnce(&mut Manifest) -> Result<(), ToolError>) -> Result<(), ToolError> {
+        let disk = Workspace::open(&self.root)?;
+        self.manifest.take_person_fields(&disk.manifest);
+        f(&mut self.manifest)?;
+        self.write_manifest(&self.manifest)
+    }
+
     fn write_manifest(&self, m: &Manifest) -> Result<(), ToolError> {
         let newer = self.manifest.version.max(self.version_on_disk());
         if newer > MANIFEST_VERSION {
@@ -2424,6 +2435,26 @@ mod tests {
         run.set_person(|m| m.asset_budget_usd = 25.0).unwrap();
         let disk = Workspace::open(&run.root).unwrap().manifest;
         assert_eq!((disk.asset_budget_usd, disk.generate_assets), (25.0, true));
+        // A check made while saving sees what the person saved since, and a refusal writes nothing.
+        Workspace::open(&run.root).unwrap().set_person(|m| m.asset_budget_usd = 1.0).unwrap();
+        let seen = std::cell::Cell::new(f64::NAN);
+        let refused = run.try_set_person(|m| {
+            seen.set(m.asset_budget_usd);
+            Err(ToolError::invalid("refused"))
+        });
+        assert!(refused.is_err());
+        assert!(seen.get() < 25.0, "the check saw the old copy's budget: {}", seen.get());
+        assert!(Workspace::open(&run.root).unwrap().manifest.asset_budget_usd < 25.0, "nothing was written");
+        // With the project file unreadable there is nothing current to check against: no decision, no write.
+        let unreadable = b"not a project file";
+        std::fs::write(run.root.join(MANIFEST), unreadable).unwrap();
+        let asked = std::cell::Cell::new(false);
+        let outcome = run.try_set_person(|_| {
+            asked.set(true);
+            Ok(())
+        });
+        assert!(outcome.is_err() && !asked.get());
+        assert_eq!(std::fs::read(run.root.join(MANIFEST)).unwrap(), unreadable);
     }
 
     #[test]

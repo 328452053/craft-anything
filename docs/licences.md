@@ -13,6 +13,9 @@ and how the third-party licence bundle for a release is made.
 - **MPL-2.0 only by name.** It is file-level copyleft, so it is allowed per crate, never broadly:
   today only `option-ext` (via `dirs`), used unmodified. Dual-licensed crates such
   as `self_cell` and `r-efi` pass through their permissive option.
+- **IJG only by name.** The Independent JPEG Group licence is permissive but asks for an
+  acknowledgement: today only `jpeg-encoder` (via `craft-image-codecs`), whose notice is in
+  [`NOTICE`](../NOTICE) and [`ATTRIBUTION.md`](../ATTRIBUTION.md).
 - **We never link or bundle copyleft code** (GPL, LGPL, AGPL, SSPL, EUPL, CC-BY-SA and the like).
 - **Programs we only run may have any licence.** External programs started as separate
   processes (Ghidra, rizin, tshark, Frida, JADX, Apktool, rtl_433, adb, a browser, an agent

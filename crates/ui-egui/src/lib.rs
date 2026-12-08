@@ -37,6 +37,7 @@ pub mod project;
 pub mod prompt_box;
 pub mod raw_view;
 pub mod report;
+mod requests_ui;
 pub mod schema_form;
 pub mod settings_ui;
 pub mod sidebar;
@@ -2165,7 +2166,16 @@ impl CraftApp {
                 self.agent_connections.insert(name, Some(result));
             }
             Done::Backends(snapshot) => {
-                self.apply_backends(snapshot, job, roles_saved);
+                // An agent app found by an earlier look isn't saved: with nothing set up that can
+                // build, look again, or "Automatic (Claude Code)" from setup is gone after a restart.
+                // Not when an agent app is saved: one the person turned off stays off.
+                if self.apply_backends(snapshot, job, roles_saved)
+                    && self.detected.is_none()
+                    && !self.can_build()
+                    && !self.backends.iter().any(|b| b.kind == craft_anything_ai::BackendKind::AgentCli)
+                {
+                    self.detect_backends();
+                }
             }
             Done::BackendKeys { request, keys } => {
                 if request == self.backend_keys_request {
@@ -3187,6 +3197,42 @@ mod backend_snapshot_tests {
         assert_eq!(app.backends.iter().map(|b| b.name.as_str()).collect::<Vec<_>>(), ["New"]);
         app.handle_done(jobs::Finished { job: 3, result: Ok(snapshot(11, "Newer")) });
         assert_eq!(app.backends.iter().map(|b| b.name.as_str()).collect::<Vec<_>>(), ["Newer"]);
+    }
+
+    /// The coding agent setup found is only remembered while the app runs. After a restart, a
+    /// backends read with nothing that can build looks on this computer again; one with a builder
+    /// set up doesn't.
+    #[test]
+    fn a_restart_with_nothing_set_up_looks_for_coding_agents_again() {
+        let snapshot = |read: u64, backends: Vec<BackendConfig>| {
+            Done::Backends(BackendSnapshot {
+                read,
+                backends,
+                builder: None,
+                extractor: None,
+                options: Default::default(),
+                replaced: Default::default(),
+                missing_key: Default::default(),
+            })
+        };
+        let mut app = demo::app(demo::engine(Mode::Experienced, true));
+        app.detected = None;
+        app.detecting = false;
+        let agent = BackendConfig {
+            name: "Fixture agent".into(),
+            kind: craft_anything_ai::BackendKind::AgentCli,
+            model: "claude-code".into(),
+            base_url: None,
+            ssh_host: None,
+            enabled: true,
+        };
+        app.handle_done(jobs::Finished { job: 1, result: Ok(snapshot(10, vec![agent.clone()])) });
+        assert!(!app.detecting, "a builder that is set up needs no look");
+        let off = BackendConfig { enabled: false, ..agent };
+        app.handle_done(jobs::Finished { job: 2, result: Ok(snapshot(11, vec![off])) });
+        assert!(!app.detecting, "an agent app the person turned off isn't looked for and offered again");
+        app.handle_done(jobs::Finished { job: 3, result: Ok(snapshot(12, Vec::new())) });
+        assert!(app.detecting, "nothing set up can build: look for coding agents again");
     }
 
     /// #2341: opening a file (`open_path`) or website (`run_tool("web_site_open", Route::Chat)`)

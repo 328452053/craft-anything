@@ -139,8 +139,14 @@ pub fn ask(
             let host = Arc::new(ReadOnlyHost(EngineHost(engine)));
             let slot = hub.build_model(&entry)?;
             let toolsets = [Toolset::Core, Toolset::Build].into_iter().collect();
-            let conv =
-                crate::agent::ApiConversation::start_with(host, vec![slot], LoopConfig { prices: cfg.prices.clone(), ..LoopConfig::default() }, toolsets)?;
+            // The project root, so its request records go to the project's journal, not the investigation folder.
+            let project = Some(ws.root.clone());
+            let conv = crate::agent::ApiConversation::start_with(
+                host,
+                vec![slot],
+                LoopConfig { prices: cfg.prices.clone(), project, ..LoopConfig::default() },
+                toolsets,
+            )?;
             (Box::new(conv), AnsweredFrom::TheFiles, None)
         }
     };

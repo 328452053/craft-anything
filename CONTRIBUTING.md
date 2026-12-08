@@ -30,7 +30,11 @@ cargo test -p <crates you touched>
 cargo clippy -p <crates> --all-targets -- -D warnings
 cargo xtask layers
 cargo xtask secrets
+cargo xtask changes --check origin/main   # when you change a default people will notice
 ```
+
+A change people already using the app will notice (a default, a limit) adds a short note in
+[docs/changes/](docs/changes/README.md) saying what changed, why and how to change it back.
 
 Enable the secret-scan hook once per clone: `git config core.hooksPath .githooks`.
 

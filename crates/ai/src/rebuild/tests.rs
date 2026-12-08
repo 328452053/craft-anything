@@ -26,7 +26,7 @@ fn kind_of(request: &str, target: &TargetRef, stack: &str) -> &'static str {
     KindRegistry::built_in().detect(request, target, stack).unwrap().id()
 }
 fn brief(ws: &Workspace, k: &str, deep: bool, ghidra: bool, editor: Option<&Path>, assets: bool, extra: Option<&str>) -> String {
-    super::brief(kind(k).as_ref(), &BriefCx { ws, deep, ghidra, editor, assets, image_model: None, sees_pictures: true }, extra)
+    super::brief(kind(k).as_ref(), &BriefCx { ws, deep, ghidra, editor, assets, image_model: None, sees_pictures: true, sandboxed: false }, extra)
 }
 fn refine(k: &str, check: &CheckResult) -> String {
     kind(k).refine(check, true)
@@ -802,7 +802,7 @@ fn said_to_look(text: &str) -> Option<&'static str> {
 #[test]
 fn a_builder_that_cant_see_is_never_sent_to_a_picture() {
     let sees_only = |ws: &Workspace, k: &str, deep: bool, assets: bool, sees_pictures: bool| {
-        super::brief(kind(k).as_ref(), &BriefCx { ws, deep, ghidra: false, editor: None, assets, image_model: None, sees_pictures }, None)
+        super::brief(kind(k).as_ref(), &BriefCx { ws, deep, ghidra: false, editor: None, assets, image_model: None, sees_pictures, sandboxed: false }, None)
     };
     let mut checked = 0;
     // Everything a sighted builder is sent, to show the guard's phrases are still what it's told.
@@ -1270,6 +1270,82 @@ mod typed_retries {
         }
     }
 
+    #[test]
+    fn the_wait_before_a_builds_retry_is_held_time_of_the_next_request() {
+        wait_before_a_retry(429, "Requests-wait", "Requests-older");
+    }
+
+    #[test]
+    fn a_wait_after_a_busy_server_is_a_coming_retry_that_goes_after_an_older_delay() {
+        wait_before_a_retry(503, "Requests-busy", "Requests-before-busy");
+    }
+
+    /// A build whose request is answered with `status` and then succeeds, beside an older request.
+    fn wait_before_a_retry(status: u16, backend: &'static str, older_backend: &'static str) {
+        let _alone = crate::tests::requests::one_at_a_time();
+        use crate::agent::{ApiConversation, EngineHost, LoopConfig, ModelSlot};
+        use craft_anything_engine::ai_requests::RequestResult;
+        let reply = crate::tests::chat_sse(&[json!({"choices":[{"delta":{"content":"Built"}}]}), json!({"choices":[{"delta":{},"finish_reason":"stop"}]})]);
+        let refusal = json!({"error":{"message":"slow down"}}).to_string();
+        let (url, _) = crate::tests::mock(vec![(status, "application/json\r\nretry-after: 3", refusal), (200, "text/event-stream", reply)]);
+        let mut model = crate::openai::OpenAi::compatible("Stand-in", &url, None, "m");
+        model.backend = Some(backend.into());
+        let slot =
+            ModelSlot { name: backend.into(), model: Box::new(model), local: false, effort: None, max_turns: 10, context_tokens: 0, tools: Default::default() };
+        let dir = tempfile::tempdir().unwrap();
+        let mut ws = Workspace::create(dir.path(), "x", "Build a thing", TargetRef::None).unwrap();
+        let mut worker = check_worker(&ws, false);
+        worker.attach(&ws).unwrap();
+        let enabled = std::collections::BTreeSet::from([craft_anything_engine::Toolset::Core]);
+        let mut api = ApiConversation::start_with(Arc::new(EngineHost(worker.engine.clone())), vec![slot], LoopConfig::default(), enabled).unwrap();
+        // A request to another backend that has waited longer for its reply.
+        let silent = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let mut other = crate::openai::OpenAi::compatible("Stand-in", &format!("http://{}", silent.local_addr().unwrap()), None, "m");
+        other.backend = Some(older_backend.into());
+        let slot_of = ModelSlot {
+            name: older_backend.into(),
+            model: Box::new(other),
+            local: false,
+            effort: None,
+            max_turns: 10,
+            context_tokens: 100_000,
+            tools: Default::default(),
+        };
+        let mut older =
+            ApiConversation::start_with(Arc::new(EngineHost(worker.engine.clone())), vec![slot_of], LoopConfig::default(), Default::default()).unwrap();
+        older.send("Hello");
+        let both = || crate::tests::requests::in_progress(&[older_backend, backend]);
+        let deadline = std::time::Instant::now() + Duration::from_secs(20);
+        while both().in_progress.is_empty() {
+            assert!(std::time::Instant::now() < deadline, "the older request never started");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        let pause = Duration::from_millis(30);
+        worker
+            .turn_with_wait(&mut ws, &mut api, "Build the thing", true, None, |_, seconds| {
+                let now = std::time::Instant::now();
+                let shown = both().delay(now).unwrap();
+                if status == 429 {
+                    assert_eq!(shown.backend, backend, "a coming retry after a 429 goes first: {shown:?}");
+                } else {
+                    assert_eq!(shown.backend, older_backend, "another retry doesn't go before an older delay: {shown:?}");
+                }
+                let coming = crate::tests::requests::in_progress(&[backend]).delay(now).unwrap();
+                assert!(matches!(coming.progress, crate::requests::Progress::Retry { refused, .. } if refused == (status == 429)), "{coming:?}");
+                assert!(coming.seconds > 0 && coming.seconds <= seconds, "the time that remains: {coming:?}");
+                std::thread::sleep(pause);
+                Ok(())
+            })
+            .unwrap();
+        assert!(crate::tests::requests::in_progress(&[backend]).in_progress.is_empty(), "the retry is no longer coming");
+        older.stop();
+        let made: Vec<_> = crate::requests::live(std::time::Instant::now()).finished.into_iter().filter(|r| r.backend == backend).collect();
+        let (retried, refused) = (&made[0], &made[1]);
+        let result = if status == 429 { RequestResult::RateLimited } else { RequestResult::Failed };
+        assert_eq!((refused.result, refused.retry_after_secs, refused.held_ms), (result, Some(3), 0), "{refused:?}");
+        assert!(retried.retry && u128::from(retried.held_ms) >= pause.as_millis(), "{retried:?}");
+    }
+
     /// Write an executable stand-in CLI and start a conversation with it.
     #[cfg(unix)]
     fn executable_cli(ws: &Workspace, model: &str, script: &str) -> crate::cli_agents::CliConversation {
@@ -1603,8 +1679,11 @@ fn a_registered_kind_is_chosen_from_its_words_and_brings_its_checks() {
     let ws = Workspace::create(d.path(), "Deck", "Make slides", TargetRef::None).unwrap();
     let checks = kinds.get("slides").unwrap().checks(&ws);
     assert_eq!(checks.iter().map(|c| c.id()).collect::<Vec<_>>(), ["outline"]);
-    let b =
-        super::brief(&SlidesKind, &BriefCx { ws: &ws, deep: false, ghidra: false, editor: None, assets: false, image_model: None, sees_pictures: true }, None);
+    let b = super::brief(
+        &SlidesKind,
+        &BriefCx { ws: &ws, deep: false, ghidra: false, editor: None, assets: false, image_model: None, sees_pictures: true, sandboxed: false },
+        None,
+    );
     assert!(b.contains("What to build: a slide deck."), "{b}");
 }
 
@@ -1792,7 +1871,7 @@ fn other_pages_of_the_same_site_are_picked_from_its_links() {
     // The brief mentions the other pages only when some were captured.
     let d = tempfile::tempdir().unwrap();
     let ws = Workspace::create(d.path(), "Shop", "Clone it", TargetRef::Website { url: "https://shop.example.com/".into() }).unwrap();
-    let cx = |ws| BriefCx { ws, deep: false, ghidra: false, editor: None, assets: false, image_model: None, sees_pictures: true };
+    let cx = |ws| BriefCx { ws, deep: false, ghidra: false, editor: None, assets: false, image_model: None, sees_pictures: true, sandboxed: false };
     // #1590: and it always says how to run the site without Craft Anything.
     assert_eq!(kinds::WebsiteKind.brief_sections(&cx(&ws)), [kinds::website::HOW_TO_RUN]);
     std::fs::create_dir_all(ws.capture_dir()).unwrap();
@@ -3922,7 +4001,7 @@ fn a_resumed_game_builder_hears_the_asset_choice_as_it_is_now() {
     let mut ws = Workspace::create(d.path(), "Game", "A snake game", TargetRef::None).unwrap();
     let game = kind("game");
     fn cx(ws: &Workspace, assets: bool) -> BriefCx<'_> {
-        BriefCx { ws, deep: false, ghidra: false, editor: None, assets, image_model: None, sees_pictures: true }
+        BriefCx { ws, deep: false, ghidra: false, editor: None, assets, image_model: None, sees_pictures: true, sandboxed: false }
     }
     assert!(game.follow_up_sections(&cx(&ws, true)).is_empty(), "off and never used: nothing to say");
     // Turned on after the first build, with a key: the follow-up carries the asset note and budget.
@@ -5296,7 +5375,7 @@ fn a_sign_in_that_stopped_working_is_called_that() {
 /// (a fresh lock beside its saved analysis), so the analysis waits until `limit_secs`.
 fn waiting_for_another_analysis(d: &Path, limit_secs: u64) -> (Worker, std::sync::mpsc::Receiver<RunEvent>, Workspace, PathBuf) {
     let ws = Workspace::create(d, "Game", "Copy this game", TargetRef::None).unwrap();
-    let launcher = d.join("analyzeHeadless");
+    let launcher = d.join(if cfg!(windows) { "analyzeHeadless.bat" } else { "analyzeHeadless" });
     std::fs::write(&launcher, "").unwrap();
     let program = d.join("game.bin");
     std::fs::write(&program, b"not really a program").unwrap();
@@ -5468,10 +5547,13 @@ fn the_brief_says_signed_in_only_when_the_capture_was() {
 
 #[test]
 fn a_new_build_stops_before_any_turn_when_its_stacks_program_is_missing() {
-    let err = missing_program_stop("Rust + egui (eframe)", |_| false).unwrap_err();
+    let err = missing_program_stop("Rust + egui (eframe)", |_| false, false).unwrap_err();
     assert!(err.message.contains("cargo") && err.remediation.as_deref().is_some_and(|r| r.contains("rustup.rs")), "{err:?}");
-    assert!(missing_program_stop("Rust + egui (eframe)", |p| p == "cargo").is_ok());
-    assert!(missing_program_stop("Python", |_| false).is_ok(), "a stack with no program of its own isn't checked");
+    // In the Flatpak, installing Rust on the computer wouldn't help, so it says what would.
+    let err = missing_program_stop("Rust + egui (eframe)", |_| false, true).unwrap_err();
+    assert!(err.remediation.as_deref().is_some_and(|r| r.contains("Flatpak") && r.contains(".deb") && !r.contains("rustup.rs")), "{err:?}");
+    assert!(missing_program_stop("Rust + egui (eframe)", |p| p == "cargo", true).is_ok());
+    assert!(missing_program_stop("Python", |_| false, false).is_ok(), "a stack with no program of its own isn't checked");
     // Every stack built with Cargo says so, and how to get it.
     for s in stacks::catalogue().iter().filter(|s| s.name.starts_with("Rust") || s.name == "Bevy") {
         assert_eq!(stacks::missing_program(&s.name, |_| false).map(|(p, from)| (p, !from.is_empty())), Some(("cargo", true)), "{}", s.name);

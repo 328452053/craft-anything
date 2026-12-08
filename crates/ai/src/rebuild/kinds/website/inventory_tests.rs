@@ -8,7 +8,9 @@ fn workspace() -> (tempfile::TempDir, Workspace) {
 }
 
 fn brief(ws: &Workspace) -> String {
-    WebsiteKind.brief_sections(&BriefCx { ws, deep: false, ghidra: false, editor: None, assets: false, image_model: None, sees_pictures: true }).join("\n")
+    WebsiteKind
+        .brief_sections(&BriefCx { ws, deep: false, ghidra: false, editor: None, assets: false, image_model: None, sees_pictures: true, sandboxed: false })
+        .join("\n")
 }
 
 fn record(ws: &Workspace, name: &str, bytes: &[u8]) -> PathBuf {

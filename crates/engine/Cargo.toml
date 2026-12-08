@@ -31,11 +31,13 @@ hex = { workspace = true }
 regex = { workspace = true }
 dirs = "6"
 # Browser (Chrome DevTools Protocol) client: hand-rolled WebSocket framing needs only a SHA-1 and
-# base64 for the loopback handshake; PNG decoding is for screenshot pixel diffs. All pure Rust.
+# base64 for the loopback handshake. All pure Rust.
 base64 = "0.22"
+# PNG writing for screenshots and exported textures. It streams, so `encode_png_within` stops at its
+# size cap; craft-png's writer buffers the whole image first.
 png = "0.17"
-# The person's reference pictures may be JPEG, WebP or GIF (decoders only; pure Rust, MIT/Apache).
-image = { version = "0.25", default-features = false, features = ["jpeg", "webp", "gif"] }
+# Screenshot and reference-picture decoding (PNG, JPEG, WebP, a GIF's first frame).
+craft-image-codecs = { workspace = true }
 
 [features]
 # WASM component plugins (R1.8): compiles wasmtime, so off by default.
@@ -43,5 +45,7 @@ wasm-plugins = ["craft-anything-engines/wasm-plugins"]
 
 [dev-dependencies]
 sha1 = "0.10"
+# Encodes the JPEG, WebP and GIF fixtures the picture-decoding tests read back.
+image = { version = "0.25", default-features = false, features = ["jpeg", "webp", "gif"] }
 craft-anything-testkit = { workspace = true }
 tempfile = "3"

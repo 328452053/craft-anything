@@ -111,6 +111,11 @@ pub struct Session {
 }
 
 impl Session {
+    /// The root of the open project, if one is open.
+    pub fn project_root(&self) -> Option<std::path::PathBuf> {
+        self.project.as_ref().map(|p| p.root.clone())
+    }
+
     pub fn new(settings: Settings) -> Self {
         Session { settings, ..Default::default() }
     }

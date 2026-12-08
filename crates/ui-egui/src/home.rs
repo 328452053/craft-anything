@@ -217,6 +217,7 @@ pub fn modals(app: &mut CraftApp, ctx: &egui::Context) {
                         Modal::Pin => crate::pins::pin_modal(app, ui, &mut close),
                         Modal::PinRename(root, id) => crate::pins::rename_modal(app, ui, root, *id, &mut close),
                         Modal::PinDelete(root, id) => crate::pins::delete_modal(app, ui, root, *id, &mut close),
+                        Modal::Requests => crate::requests_ui::list(app, ui, &mut close),
                         Modal::About => {
                             ui.label(theme::heading("Craft Anything", theme::SECTION));
                             ui.label(RichText::new(format!("{} {}", tr("Version"), env!("CARGO_PKG_VERSION"))).color(t.text_dim));
@@ -240,7 +241,7 @@ pub fn modals(app: &mut CraftApp, ctx: &egui::Context) {
 /// The width a modal body asks for; the scroll area around it must reserve the same width.
 fn modal_width(modal: &Modal) -> f32 {
     match modal {
-        Modal::ExistingFiles | Modal::Pin => 560.0,
+        Modal::ExistingFiles | Modal::Pin | Modal::Requests => 560.0,
         Modal::Engine(_) | Modal::Assets | Modal::Ghidra | Modal::NeedBuilder { .. } => 520.0,
         _ => 440.0,
     }

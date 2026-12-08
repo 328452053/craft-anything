@@ -3,6 +3,8 @@
 
 use crate::http::{self, SseEvent};
 use crate::model::{Block, ChatModel, Delta, Effort, Msg, Speaker, Stop, StopReason, ToolDef, TurnRequest, TurnResult, Usage};
+use crate::requests::{Count, Reported, Said, Tag};
+use craft_anything_engine::ai_requests::RequestType;
 use craft_anything_evidence::{ErrorCode, ToolError};
 use serde_json::{Value, json};
 
@@ -51,6 +53,7 @@ pub struct Anthropic {
     pub fallbacks: bool,
     /// The AI's own limit on one streamed answer; none uses the defaults.
     pub stream_limit: Option<std::time::Duration>,
+    pub backend: Option<String>,
 }
 
 impl Anthropic {
@@ -61,6 +64,7 @@ impl Anthropic {
             model: if model.is_empty() { DEFAULT_MODEL.to_string() } else { model.to_string() },
             fallbacks: true,
             stream_limit: None,
+            backend: None,
         }
     }
 
@@ -118,11 +122,23 @@ impl Anthropic {
         body
     }
 
+    /// Count its requests for the backend `name`.
+    pub fn named(mut self, name: &str) -> Self {
+        self.backend = Some(name.to_string());
+        self
+    }
+
     /// Model ids available to this key.
     pub fn list_models(&self, timeout: std::time::Duration) -> Result<Vec<String>, ToolError> {
+        self.list_models_as(RequestType::ModelList, timeout)
+    }
+
+    pub(crate) fn list_models_as(&self, request_type: RequestType, timeout: std::time::Duration) -> Result<Vec<String>, ToolError> {
+        let tag = Tag::of(request_type);
+        let count = Count::of(&self.backend, "", &tag);
         let agent = http::quick_agent(timeout);
         let deadline = std::time::Instant::now() + timeout;
-        let v = http::get_json(&agent, "Anthropic", &self.url("models"), &self.headers(), deadline)?;
+        let v = http::get_json(&agent, "Anthropic", &self.url("models"), &self.headers(), deadline, count)?;
         Ok(v.get("data")
             .and_then(Value::as_array)
             .map(|a| a.iter().filter_map(|m| m.get("id").and_then(Value::as_str).map(str::to_string)).collect())
@@ -200,6 +216,7 @@ enum Partial {
 pub struct StreamState {
     blocks: Vec<Partial>,
     pub usage: Usage,
+    said: Said,
     pub stop: Option<StopReason>,
     pub model: String,
     pub done: bool,
@@ -288,6 +305,8 @@ impl StreamState {
                 }
                 if let Some(u) = v.get("usage") {
                     self.read_usage(u);
+                    // The count in `message_start` is only the opening one.
+                    self.said.output |= u.get("output_tokens").and_then(Value::as_u64).is_some();
                 }
             }
             "message_stop" => self.done = true,
@@ -311,6 +330,7 @@ impl StreamState {
 
     fn read_usage(&mut self, u: &Value) {
         let g = |k: &str| u.get(k).and_then(Value::as_u64);
+        self.said.input |= g("input_tokens").is_some();
         if let Some(n) = g("input_tokens") {
             self.usage.input_tokens = n;
         }
@@ -352,18 +372,30 @@ impl StreamState {
     }
 }
 
+impl http::Reply for StreamState {
+    fn apply(&mut self, ev: &SseEvent, on_delta: &mut dyn FnMut(Delta)) -> Result<(), ToolError> {
+        self.apply(ev, on_delta)
+    }
+
+    fn done(&self) -> bool {
+        self.done
+    }
+
+    fn reported(&self) -> Reported {
+        Reported::from_usage(self.usage, self.said)
+    }
+
+    fn finish(self, fallback_model: &str) -> Result<TurnResult, ToolError> {
+        self.finish(fallback_model)
+    }
+}
+
 impl ChatModel for Anthropic {
     fn turn(&mut self, req: &TurnRequest<'_>, on_delta: &mut dyn FnMut(Delta), stop: &Stop) -> Result<TurnResult, ToolError> {
         let agent = http::stream_agent(self.stream_limit);
-        let reader = http::post_json(&agent, "Anthropic", &self.url("messages"), &self.headers(), &self.body(req))?;
-        let mut state = StreamState::default();
-        http::parse_sse(reader, |ev| {
-            stop.check()?;
-            state.apply(&ev, on_delta)?;
-            Ok(!state.done)
-        })?;
-        stop.check()?;
-        state.finish(&self.model)
+        let count = Count::of(&self.backend, &self.model, &req.tag).map(|c| Count { stop: Some(stop), ..c });
+        let (body, call) = http::post_json(&agent, "Anthropic", &self.url("messages"), &self.headers(), &self.body(req), count)?;
+        http::read_reply(body, call, StreamState::default(), &self.model, on_delta, stop)
     }
 
     fn model(&self) -> String {
@@ -408,7 +440,7 @@ mod tests {
             ToolDef { name: "a".into(), description: "d".into(), schema: json!({"type": "object"}) },
             ToolDef { name: "b".into(), description: "d".into(), schema: json!({"type": "object"}) },
         ];
-        let b = a.body(&TurnRequest { system: "sys", messages: &msgs, tools: &tools, effort: Effort::High, max_tokens: MAX_TOKENS });
+        let b = a.body(&TurnRequest { system: "sys", messages: &msgs, tools: &tools, effort: Effort::High, max_tokens: MAX_TOKENS, tag: Default::default() });
         assert_eq!(b["model"], "claude-opus-5-5");
         assert_eq!(b["thinking"]["type"], "adaptive");
         assert_eq!(b["output_config"]["effort"], "high");
@@ -424,7 +456,7 @@ mod tests {
         assert_eq!(betas(&a).split(',').collect::<Vec<_>>(), [THINKING_BINDING_BETA, FALLBACK_BETA]);
         let mut off = a.clone();
         off.fallbacks = false;
-        let without = off.body(&TurnRequest { system: "s", messages: &msgs, tools: &[], effort: Effort::Low, max_tokens: 10 });
+        let without = off.body(&TurnRequest { system: "s", messages: &msgs, tools: &[], effort: Effort::Low, max_tokens: 10, tag: Default::default() });
         assert!(without.get("fallbacks").is_none());
         assert_eq!(without["thinking"]["block_binding"]["prefix_mismatch_behavior"], "drop_block");
         assert_eq!(betas(&off), THINKING_BINDING_BETA, "block_binding is refused without its beta header");
@@ -436,7 +468,8 @@ mod tests {
     fn the_conversation_so_far_is_marked_for_the_cache() {
         let a = Anthropic::new(None, "k".into(), "");
         let tools = vec![ToolDef { name: "a".into(), description: "d".into(), schema: json!({"type": "object"}) }];
-        let body = |msgs: &[Msg]| a.body(&TurnRequest { system: "s", messages: msgs, tools: &tools, effort: Effort::High, max_tokens: 10 });
+        let body =
+            |msgs: &[Msg]| a.body(&TurnRequest { system: "s", messages: msgs, tools: &tools, effort: Effort::High, max_tokens: 10, tag: Default::default() });
         let marked = |b: &Value| -> Vec<String> {
             let mut at = Vec::new();
             for (i, m) in b["messages"].as_array().into_iter().flatten().enumerate() {
@@ -478,7 +511,7 @@ mod tests {
             let client = Anthropic::new(None, "sk-test".into(), model);
             for effort in [Effort::None, Effort::Minimal] {
                 assert_eq!(effort_for(model, effort), Effort::Low);
-                let body = client.body(&TurnRequest { system: "s", messages: &[], tools: &[], effort, max_tokens: 10 });
+                let body = client.body(&TurnRequest { system: "s", messages: &[], tools: &[], effort, max_tokens: 10, tag: Default::default() });
                 assert_eq!(body["output_config"]["effort"], "low");
                 assert_eq!(Effort::parse(effort.as_str()), Some(effort));
             }
@@ -490,7 +523,7 @@ mod tests {
         assert_eq!(Effort::Max.within(&[]), Effort::Max);
         assert_eq!(Effort::parse("extreme"), None);
         let a = Anthropic::new(None, "k".into(), "claude-sonnet-4-6");
-        let b = a.body(&TurnRequest { system: "s", messages: &[], tools: &[], effort: Effort::Xhigh, max_tokens: 10 });
+        let b = a.body(&TurnRequest { system: "s", messages: &[], tools: &[], effort: Effort::Xhigh, max_tokens: 10, tag: Default::default() });
         assert_eq!(b["output_config"]["effort"], "high");
     }
 

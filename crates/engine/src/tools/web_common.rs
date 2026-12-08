@@ -833,25 +833,41 @@ pub struct Image {
 
 /// Read a PNG's declared dimensions without decoding the pixels.
 pub fn png_dimensions(bytes: &[u8]) -> Result<(u32, u32), ToolError> {
-    let decoder = png::Decoder::new(std::io::Cursor::new(bytes));
-    let reader = decoder.read_info().map_err(|e| ToolError::new(ErrorCode::GarbledOutput, format!("not a readable PNG: {e}")))?;
-    let info = reader.info();
-    Ok((info.width, info.height))
+    let (w, h, _) = craft_image_codecs::png_probe::header(bytes).map_err(|e| ToolError::new(ErrorCode::GarbledOutput, format!("not a readable PNG: {e}")))?;
+    Ok((w, h))
+}
+
+/// The decode budget: decoders refuse a pixel buffer over [`MAX_PIXELS_WORKING_SET`]. Pixels are
+/// kept as stored, not turned upright by EXIF orientation, since a screenshot comparison wants the
+/// bytes the picture holds.
+fn picture_options() -> craft_image_codecs::DecodeOptions {
+    let limits = craft_image_codecs::Limits { max_alloc: MAX_PIXELS_WORKING_SET, ..Default::default() };
+    craft_image_codecs::DecodeOptions { limits, keep_orientation: true }
+}
+
+/// `format` decoded from `bytes` and converted to 8-bit RGBA, within [`picture_options`].
+fn decode_rgba8(format: craft_image_codecs::Format, bytes: &[u8]) -> Result<Image, craft_image_codecs::CodecError> {
+    let opts = picture_options();
+    let img = craft_image_codecs::decode_as_with(format, bytes, &opts)?;
+    let (width, height) = img.dimensions();
+    let rgba = img.into_rgba8(&opts.limits)?;
+    Ok(Image { width, height, rgba })
 }
 
 /// Decode a picture (PNG, JPEG, WebP, or a GIF's first frame) to 8-bit RGBA, within the same
 /// memory budget as [`decode_png`].
 pub fn decode_picture(bytes: &[u8]) -> Result<Image, ToolError> {
+    use craft_image_codecs::Format;
     if bytes.starts_with(b"\x89PNG") {
         return decode_png(bytes);
     }
-    let unreadable = |e: image::ImageError| ToolError::new(ErrorCode::GarbledOutput, format!("not a readable PNG, JPEG, WebP or GIF picture: {e}"));
-    let mut reader = image::ImageReader::new(std::io::Cursor::new(bytes)).with_guessed_format().map_err(|e| unreadable(e.into()))?;
-    let mut limits = image::Limits::default();
-    limits.max_alloc = Some(MAX_PIXELS_WORKING_SET);
-    reader.limits(limits);
-    let rgba = reader.decode().map_err(unreadable)?.into_rgba8();
-    Ok(Image { width: rgba.width(), height: rgba.height(), rgba: rgba.into_raw() })
+    let unreadable = |e: &dyn std::fmt::Display| ToolError::new(ErrorCode::GarbledOutput, format!("not a readable PNG, JPEG, WebP or GIF picture: {e}"));
+    let format = match craft_image_codecs::detect(bytes) {
+        Some(f @ (Format::Jpeg | Format::WebP | Format::Gif)) => f,
+        Some(other) => return Err(unreadable(&format!("{other:?} is not one of them"))),
+        None => return Err(unreadable(&"the format is not recognised")),
+    };
+    decode_rgba8(format, bytes).map_err(|e| unreadable(&e))
 }
 
 /// Decode a PNG to 8-bit RGBA, refusing anything whose working set would exceed the budget.
@@ -860,41 +876,7 @@ pub fn decode_png(bytes: &[u8]) -> Result<Image, ToolError> {
     if (w as u64).saturating_mul(h as u64).saturating_mul(4) > MAX_PIXELS_WORKING_SET {
         return Err(ToolError::new(ErrorCode::OverLimit, format!("the image is too large to decode ({w}×{h})")));
     }
-    let mut decoder = png::Decoder::new(std::io::Cursor::new(bytes));
-    decoder.set_transformations(png::Transformations::EXPAND | png::Transformations::STRIP_16);
-    let mut reader = decoder.read_info().map_err(|e| ToolError::new(ErrorCode::GarbledOutput, format!("not a readable PNG: {e}")))?;
-    let mut buf = vec![0u8; reader.output_buffer_size()];
-    let frame = reader.next_frame(&mut buf).map_err(|e| ToolError::new(ErrorCode::GarbledOutput, format!("could not decode the PNG: {e}")))?;
-    let channels = frame.color_type.samples();
-    let (fw, fh) = (frame.width, frame.height);
-    let pixels = (fw as usize).saturating_mul(fh as usize);
-    let mut rgba = vec![0u8; pixels.saturating_mul(4)];
-    let data = buf.get(..frame.buffer_size()).unwrap_or(&buf);
-    for i in 0..pixels {
-        let src = i.saturating_mul(channels);
-        let dst = i.saturating_mul(4);
-        let (r, g, b, a) = match channels {
-            1 => {
-                let v = data.get(src).copied().unwrap_or(0);
-                (v, v, v, 255)
-            }
-            2 => {
-                let v = data.get(src).copied().unwrap_or(0);
-                (v, v, v, data.get(src + 1).copied().unwrap_or(255))
-            }
-            3 => (data.get(src).copied().unwrap_or(0), data.get(src + 1).copied().unwrap_or(0), data.get(src + 2).copied().unwrap_or(0), 255),
-            _ => (
-                data.get(src).copied().unwrap_or(0),
-                data.get(src + 1).copied().unwrap_or(0),
-                data.get(src + 2).copied().unwrap_or(0),
-                data.get(src + 3).copied().unwrap_or(255),
-            ),
-        };
-        if let Some(px) = rgba.get_mut(dst..dst + 4) {
-            px.copy_from_slice(&[r, g, b, a]);
-        }
-    }
-    Ok(Image { width: fw, height: fh, rgba })
+    decode_rgba8(craft_image_codecs::Format::Png, bytes).map_err(|e| ToolError::new(ErrorCode::GarbledOutput, format!("could not decode the PNG: {e}")))
 }
 
 /// Compare two decoded images. A pixel differs when any channel's absolute difference exceeds the

@@ -223,6 +223,7 @@ pub fn show(app: &mut CraftApp, ui: &mut Ui) {
             if app.beginner() {
                 deep_toggle(app, ui);
                 usage_pill(app, ui);
+                crate::requests_ui::label(app, ui, CONTROL, s);
                 return;
             }
             if icons::button_box(ui, "settings", CONTROL * s, app.state.settings_open, "Settings").clicked() {
@@ -237,6 +238,7 @@ pub fn show(app: &mut CraftApp, ui: &mut Ui) {
             backend_picker(app, ui);
             deep_toggle(app, ui);
             usage_pill(app, ui);
+            crate::requests_ui::label(app, ui, CONTROL, s);
             if app.jobs.busy() {
                 let n = app.jobs.running().filter(|j| j.visible).count();
                 ui.add(crate::widgets::Spinner::new().size(14.0 * s).color(t.accent))

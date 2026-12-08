@@ -14,6 +14,10 @@ release: `gh workflow run ci.yml --ref main`. The other workflows (`freebsd.yml`
 
 1. Bump the version on `main`: `cargo xtask version set X.Y.Z` (the workspace version in the root
    `Cargo.toml` is the single source; `cargo xtask version` prints it).
+   Put the output of `cargo xtask changes` (the "Changes you'll notice" section, from the notes in
+   [docs/changes/](changes/README.md)) at the top of the release notes. After publishing, clear
+   those notes in a PR of its own, made from the published release's commit so notes added to
+   `main` since are kept ([docs/changes/README.md](changes/README.md) says how).
 2. Fast-forward `release` to `main`. The push runs `.github/workflows/release.yml`, which builds every
    platform and creates or updates the draft GitHub Release **Craft Anything vX.Y.Z**.
 3. When every job is green, run the packaged Deep-build check below on macOS and Windows.
