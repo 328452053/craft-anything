@@ -97,7 +97,7 @@ pub fn choose(remembered: Option<Renderer>, last_start_failed: bool) -> Renderer
 /// renderer's fault, and the next start moves on anyway), and only while there is a next one, so
 /// it never loops.
 pub fn relaunch_with(current: Renderer, error: &str) -> Option<Renderer> {
-    if error.contains("wgpu") { current.next() } else { None }
+    if error.to_ascii_lowercase().contains("wgpu") { current.next() } else { None }
 }
 
 fn file(dir: &Path) -> PathBuf {
