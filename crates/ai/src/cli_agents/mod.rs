@@ -1870,9 +1870,13 @@ mod tests {
             enabled: true,
         };
         let chosen = |p: &Path| BackendOptions { command: Some(p.display().to_string()), ..Default::default() };
-        assert_eq!(program_of(&config(None), &chosen(&gone)).unwrap(), new.display().to_string(), "the same file in the newer build folder");
-        assert_eq!(program_of(&config(None), &chosen(&new)).unwrap(), new.display().to_string(), "a path that's there is used as it is");
-        let program = program_of(&config(None), &chosen(&gone)).unwrap();
+        // Look up with an empty search path and no desktop app, as on a machine with no agent
+        // installed: the expectations below must not depend on the developer's own (a Codex
+        // bundled with the ChatGPT app was found as "the usual name").
+        let lookup = |c: &BackendConfig, o: &BackendOptions| program_in_with_desktop(c, o, Some(std::ffi::OsString::new()), |_| None);
+        assert_eq!(lookup(&config(None), &chosen(&gone)).unwrap(), new.display().to_string(), "the same file in the newer build folder");
+        assert_eq!(lookup(&config(None), &chosen(&new)).unwrap(), new.display().to_string(), "a path that's there is used as it is");
+        let program = lookup(&config(None), &chosen(&gone)).unwrap();
         assert_eq!(replaced_program(&chosen(&gone), &program), Some(gone.display().to_string()), "the gone path is named");
         assert_eq!(replaced_program(&chosen(&new), &new.display().to_string()), None, "nothing replaced");
         assert_eq!(replaced_program(&BackendOptions::default(), "codex"), None, "nothing saved");
@@ -1880,16 +1884,16 @@ mod tests {
         assert_eq!(replaced_program(&bare, "claude"), None, "a bare name found as the same agent");
         let folder = new.parent().unwrap();
         assert_eq!(replaced_program(&chosen(folder), &new.display().to_string()), None, "a saved folder that's there isn't gone");
-        assert_eq!(program_of(&config(Some("box")), &chosen(&gone)).unwrap(), gone.display().to_string(), "another computer's path isn't checked here");
-        assert_eq!(program_of(&config(None), &BackendOptions::default()).unwrap(), "codex", "nothing chosen: the usual name");
+        assert_eq!(lookup(&config(Some("box")), &chosen(&gone)).unwrap(), gone.display().to_string(), "another computer's path isn't checked here");
+        assert_eq!(lookup(&config(None), &BackendOptions::default()).unwrap(), "codex", "nothing chosen: the usual name");
         // #467: a saved app bundle is never started; the usual name is looked up instead.
         let dir = tempfile::tempdir().unwrap();
         let bundle = dir.path().join("Codex.app");
         std::fs::create_dir_all(&bundle).unwrap();
-        assert_eq!(program_of(&config(None), &chosen(&bundle)).unwrap(), "codex", "an app bundle is not the program");
-        assert_eq!(program_of(&config(Some("box")), &chosen(&bundle)).unwrap(), bundle.display().to_string(), "another computer's path isn't checked here");
+        assert_eq!(lookup(&config(None), &chosen(&bundle)).unwrap(), "codex", "an app bundle is not the program");
+        assert_eq!(lookup(&config(Some("box")), &chosen(&bundle)).unwrap(), bundle.display().to_string(), "another computer's path isn't checked here");
         let bare = BackendOptions { command: Some("my-codex".into()), ..Default::default() };
-        assert_eq!(program_of(&config(None), &bare).unwrap(), "my-codex", "a bare name is left to PATH");
+        assert_eq!(lookup(&config(None), &bare).unwrap(), "my-codex", "a bare name is left to PATH");
     }
 
     /// The Claude desktop app's older installer names its app `claude.exe`; with its folder on
