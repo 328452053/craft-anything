@@ -2079,6 +2079,10 @@ Owner: maintainers · Status: in progress
       and then writes it, and a save from another process between the two is lost: an agent
       lowering the asset budget could replace a still lower one the person saved in that moment.
       Every writer takes one project file lock for the read and the write (review of #2773)
+- [x] A builder can't save a generated picture or model over Craft Anything's own records or
+      outside app/ through another spelling of a name (a trailing dot or space, `:`, a short name
+      like `NAME~1`), another letter case or a link, nor over a folder; a picture a 3D model is
+      made from can't be read through a link out of the project. Ideas from PR #503
 
 ### R2.9 Everyday use: typing, projects, settings
 Owner: maintainers · Status: in progress
