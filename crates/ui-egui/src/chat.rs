@@ -26,6 +26,8 @@ pub fn apply_event(chat: &mut Vec<ChatItem>, e: AgentEvent) {
         }
         // For logs and the Raw tab, not the conversation.
         AgentEvent::Output { .. } | AgentEvent::Raw { .. } => {}
+        // Native checklists belong to the project's plan card, not a running tool row.
+        AgentEvent::PlanUpdated { .. } => {}
         AgentEvent::Status { text } => {
             if let Some(ChatItem::Status(s)) = chat.last_mut() {
                 *s = text;

@@ -894,6 +894,7 @@ impl StreamParser {
         for e in events {
             match e {
                 AgentEvent::TextDelta { text } => self.did_work |= !text.trim().is_empty(),
+                AgentEvent::PlanUpdated { steps } => self.did_work |= !steps.is_empty(),
                 AgentEvent::ToolStarted { .. } | AgentEvent::ToolFinished { .. } | AgentEvent::ConsentNeeded { .. } => self.did_work = true,
                 AgentEvent::Error { .. } => self.said_error = true,
                 _ => {}
@@ -2842,6 +2843,13 @@ mod tests {
         assert!(a.contains(&"mcp_servers.craft-anything.tools.rebuild_start.approval_mode=\"approve\"".to_string()));
         assert!(a.contains(&"mcp_servers.craft-anything.tools.assets_image_generate.approval_mode=\"approve\"".to_string()), "#1464");
         assert!(!a.iter().any(|x| x.contains("default_tools_approval_mode")));
+        // #2854: only builders need the MCP checklist fallback; no blanket tool approval.
+        for access in [Access::Analyse, Access::Question, Access::Build, Access::CleanRoomBuild] {
+            let args = build_args(adapter_for("codex").as_ref(), &BackendOptions::default(), "q", "P:", &mcp(), None, access);
+            let approved = args.iter().any(|arg| arg == "mcp_servers.craft-anything.tools.build_checklist.approval_mode=\"approve\"");
+            assert_eq!(approved, matches!(access, Access::Build | Access::CleanRoomBuild), "{access:?}");
+            assert!(!args.iter().any(|arg| arg.contains("default_tools_approval_mode") || arg.contains("tools.build_command_run.approval_mode")));
+        }
         let g = build_args(adapter_for("gemini-cli").as_ref(), &BackendOptions::default(), "q", "", &mcp(), None, Access::Analyse);
         assert!(g.windows(2).any(|w| w[0] == "--output-format" && w[1] == "stream-json"));
         let o = BackendOptions { args: vec!["run".into()], ..Default::default() };

@@ -1366,6 +1366,9 @@ Owner: maintainers · Status: in progress
 
 ### R2.2 More coding agents
 Owner: open · Status: in progress
+- [x] Show Codex's native checklist snapshots in the existing plan card, preserving completion
+      flags and the saved feed without inventing an active step (#2854).
+      — claimed: dodgydave67, branch bugfix/r2.2-codex-live-checklist
 - [x] Insert a missing YAML server table before an explicit document end marker.
       — claimed: Plastic-time, branch rrfz/bugfix-r2.2-yaml-document-end
 - [x] Find Codex bundled with ChatGPT.app/Codex.app after a macOS Dock launch, and

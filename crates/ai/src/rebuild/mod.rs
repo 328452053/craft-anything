@@ -694,8 +694,7 @@ const RATE_LIMIT_WAIT: u64 = 5 * 60;
 /// Record `e` in the feed, send it and wake the window, under one lock.
 fn emit_event(feed: &Mutex<feed::FeedLog>, tx: &Sender<RunEvent>, wake: &Wake, e: RunEvent) {
     let mut feed = feed.lock().unwrap_or_else(PoisonError::into_inner);
-    feed.record(&e);
-    let _ = tx.send(e);
+    feed.record_and_send(e, tx);
     drop(feed);
     wake.call();
 }
