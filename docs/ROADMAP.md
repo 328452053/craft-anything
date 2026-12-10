@@ -2345,10 +2345,11 @@ Gaps found while using the app for real projects.
       the window and pushed the feed left; the header title can't wrap in egui, so it's the note's
       first line now, cut at 90 characters, and the full note wraps in the body — claimed: claude,
       branch bugfix/r2.9-feed-text-overflow
-- [ ] **decision** A program started from the CLI (`project_play`) keeps the shell's output pipe
-      open, so the command doesn't return until it closes (#207). Every fix found needs `unsafe` or
-      an unstable API: an exception to rule 9, or a limit we document. Meanwhile a reproducing test
-      marked `#[ignore]` and a line in the CLI docs are welcome
+- [x] A program started from the CLI (`project_play`) kept the shell's output pipe open, so the
+      command didn't return until it closed (#207). On Windows the CLI and the desktop app now
+      clear the inherit flag on their standard handles first thing, in
+      `crates/platform/src/win_handles.rs`, the one module allowed `unsafe`; the reproducing test
+      runs again
 - [x] macOS: the window drew Windows-style controls at the top right, since the app turned off the
       system's title bar (`with_decorations(false)`); it now keeps the system's buttons, frame and
       resize edges under a see-through title bar, which is 32 pt there so the buttons sit centred

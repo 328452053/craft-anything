@@ -107,6 +107,10 @@ fn startup_target(args: &[String]) -> Option<PathBuf> {
 /// Opens the window on the engine and AI hub (a path on the command line opens as the first
 /// target); if the window can't start, says why and where its log is.
 fn main() -> eframe::Result {
+    // A build or game we start and leave running must not hold the output pipe of whatever
+    // started us (a script, the Launcher) open (#207).
+    #[cfg(windows)]
+    craft_anything_platform::win_handles::keep_std_handles_out_of_children();
     let Some(launch_args) = prepare_launch() else {
         return Ok(());
     };
