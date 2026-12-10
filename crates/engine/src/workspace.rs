@@ -85,11 +85,20 @@ pub const GHIDRA_STOPPED: &str = "ghidra-stopped";
 pub const GHIDRA_STOP_LOCK: &str = "ghidra-stop.lock";
 
 /// The current `craft.json` format version. Bumping it means appending a step to [`MANIFEST_STEPS`].
-pub const MANIFEST_VERSION: u32 = 7;
+pub const MANIFEST_VERSION: u32 = 9;
 
 /// The steps that bring an older `craft.json` forward; step `i` goes from version `i` to `i + 1`.
-const MANIFEST_STEPS: &[versioned::Step<Value>] =
-    &[manifest_v0_to_v1, manifest_v1_to_v2, manifest_v2_to_v3, manifest_v3_to_v4, manifest_v4_to_v5, manifest_v5_to_v6, manifest_v6_to_v7];
+const MANIFEST_STEPS: &[versioned::Step<Value>] = &[
+    manifest_v0_to_v1,
+    manifest_v1_to_v2,
+    manifest_v2_to_v3,
+    manifest_v3_to_v4,
+    manifest_v4_to_v5,
+    manifest_v5_to_v6,
+    manifest_v6_to_v7,
+    manifest_v7_to_v8,
+    manifest_v8_to_v9,
+];
 const _: () = assert!(MANIFEST_STEPS.len() == MANIFEST_VERSION as usize, "one step per craft.json version");
 
 /// Version 0 (no `version` field) has the same shape as version 1; only the number is new.
@@ -144,6 +153,22 @@ fn manifest_v5_to_v6(doc: &mut Value) -> Result<(), String> {
 /// Version 7 keeps the person's latest website-language choice. Earlier preview builds also
 /// wrote the optional field at version 6; migration keeps those values unchanged.
 fn manifest_v6_to_v7(doc: &mut Value) -> Result<(), String> {
+    if doc.is_object() { Ok(()) } else { Err("the manifest isn't a JSON object".into()) }
+}
+
+/// Version 8 adds the spending limit on builds billed to an API key (`build_budget_usd`). A
+/// project from before it has none, as it had none then: nobody's limit changes unseen. The number
+/// is new so an older build, which would drop a limit when it saves, opens such a project
+/// read-only instead.
+fn manifest_v7_to_v8(doc: &mut Value) -> Result<(), String> {
+    if doc.is_object() { Ok(()) } else { Err("the manifest isn't a JSON object".into()) }
+}
+
+/// Version 9 adds the project's own ceiling for the builder's shell commands
+/// (`command_limit_minutes`). A project from before it has none and goes on using the one in
+/// Settings. The number is new so an older build, which would drop it when it saves, opens such a
+/// project read-only instead.
+fn manifest_v8_to_v9(doc: &mut Value) -> Result<(), String> {
     if doc.is_object() { Ok(()) } else { Err("the manifest isn't a JSON object".into()) }
 }
 
@@ -477,6 +502,16 @@ pub struct Manifest {
     /// What generated pictures and 3D models may cost before the person is asked (US dollars).
     #[serde(default = "default_asset_budget")]
     pub asset_budget_usd: f64,
+    /// What builds billed to an API key may spend in this project before the build stops and asks
+    /// (US dollars); none: no limit. Subscription and local-model builds don't count against it.
+    /// The person's, like the asset budget: read it through [`Manifest::build_budget`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub build_budget_usd: Option<f64>,
+    /// The most minutes one of the builder's own shell commands may run in this project; none:
+    /// the ceiling in Settings (`build.command_limit_minutes`). The person's, like the spending
+    /// limit: read it through [`crate::settings::BuildSettings::command_limit_for`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub command_limit_minutes: Option<u32>,
     /// The person lets the builder generate pictures and 3D models (paid, so off until they turn
     /// it on; it also needs a key for an asset provider).
     #[serde(default)]
@@ -552,6 +587,8 @@ impl Manifest {
             allowed_actions: Vec::new(),
             last_reply: String::new(),
             asset_budget_usd: ASSET_BUDGET_USD,
+            build_budget_usd: None,
+            command_limit_minutes: None,
             generate_assets: false,
             app_in_root: false,
             start_files: Vec::new(),
@@ -576,9 +613,18 @@ impl Manifest {
         self.agent_session_for(agent).filter(|_| self.agent_session_deep.unwrap_or(true) == deep)
     }
 
+    /// The spending limit on builds billed to an API key; none: no limit. A stored amount that
+    /// isn't a sensible number (negative, or too large to be one) is read as the default limit, so
+    /// a damaged file never means no limit.
+    pub fn build_budget(&self) -> Option<f64> {
+        self.build_budget_usd.map(|b| if b.is_finite() && b >= 0.0 { b } else { BUILD_BUDGET_USD })
+    }
+
     /// Take the fields the person owns from `other` (what's on disk).
     fn take_person_fields(&mut self, other: &Manifest) {
         self.asset_budget_usd = other.asset_budget_usd;
+        self.build_budget_usd = other.build_budget_usd;
+        self.command_limit_minutes = other.command_limit_minutes;
         self.generate_assets = other.generate_assets;
         self.allowed_actions = other.allowed_actions.clone();
         self.builder.clone_from(&other.builder);
@@ -592,6 +638,9 @@ impl Manifest {
 /// The starting budget for generated assets.
 pub const ASSET_BUDGET_USD: f64 = 5.0;
 
+/// The spending limit a new project's builds start with when they're billed to an API key (#399).
+pub const BUILD_BUDGET_USD: f64 = 10.0;
+
 fn default_asset_budget() -> f64 {
     ASSET_BUDGET_USD
 }
@@ -599,7 +648,8 @@ fn default_asset_budget() -> f64 {
 /// One generated asset (a picture or a 3D model) and what it cost.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct AssetRecord {
-    /// Where it was saved, relative to app/.
+    /// Where it was saved, relative to app/; empty for a generation that failed after it was, or
+    /// may have been, charged for (its cost still counts against the budget).
     pub file: String,
     /// "image" or "model".
     pub kind: String,
@@ -970,6 +1020,12 @@ pub fn suggest_name(request: &str, target: &TargetRef) -> String {
 impl Workspace {
     /// Create a new workspace folder under `projects_dir` (a fresh, unique folder).
     pub fn create(projects_dir: &Path, name: &str, request: &str, target: TargetRef) -> Result<Workspace, ToolError> {
+        Workspace::create_with(projects_dir, name, request, target, |_| {})
+    }
+
+    /// [`Workspace::create`], with `init` filling in what the project starts with before its first
+    /// save, so a project on disk never lacks them (a second save could fail and leave it without).
+    pub fn create_with(projects_dir: &Path, name: &str, request: &str, target: TargetRef, init: impl FnOnce(&mut Manifest)) -> Result<Workspace, ToolError> {
         std::fs::create_dir_all(projects_dir).map_err(|e| ToolError::io(projects_dir.display(), e))?;
         let base = slug(name);
         let mut root = projects_dir.join(&base);
@@ -982,7 +1038,9 @@ impl Workspace {
             root = projects_dir.join(format!("{base}-{n}"));
             n += 1;
         }
-        let ws = Workspace { root, manifest: Manifest::new(name, request, target) };
+        let mut manifest = Manifest::new(name, request, target);
+        init(&mut manifest);
+        let ws = Workspace { root, manifest };
         ws.save()?;
         Ok(ws)
     }
@@ -1022,11 +1080,21 @@ impl Workspace {
         // Ready stays ready; anything else can carry on (with a new conversation).
         copy.manifest.status = if m.status == Status::Ready { Status::Ready } else { Status::Stopped };
         copy.save()?;
-        let (budget, generate, builder, allowed, questions, approvals) =
-            (m.asset_budget_usd, m.generate_assets, m.builder.clone(), m.allowed_actions.clone(), m.questions, m.approvals.clone());
+        let (budget, build_budget, command_limit, generate, builder, allowed, questions, approvals) = (
+            m.asset_budget_usd,
+            m.build_budget_usd,
+            m.command_limit_minutes,
+            m.generate_assets,
+            m.builder.clone(),
+            m.allowed_actions.clone(),
+            m.questions,
+            m.approvals.clone(),
+        );
         let language = Workspace::open(&self.root)?.manifest.website_language;
         copy.set_person(|c| {
             c.asset_budget_usd = budget;
+            c.build_budget_usd = build_budget;
+            c.command_limit_minutes = command_limit;
             c.generate_assets = generate;
             c.builder = builder;
             c.allowed_actions = allowed;
@@ -1071,7 +1139,20 @@ impl Workspace {
     /// them. A folder that's already a project, or that has something named like a file Craft
     /// Anything keeps there, is refused, so nothing of theirs is ever replaced.
     pub fn create_at(folder: &Path, name: &str, request: &str, target: TargetRef, existing: Option<ExistingFiles>) -> Result<Workspace, ToolError> {
+        Workspace::create_at_with(folder, name, request, target, existing, |_| {})
+    }
+
+    /// [`Workspace::create_at`], with `init` as in [`Workspace::create_with`].
+    pub fn create_at_with(
+        folder: &Path,
+        name: &str,
+        request: &str,
+        target: TargetRef,
+        existing: Option<ExistingFiles>,
+        init: impl FnOnce(&mut Manifest),
+    ) -> Result<Workspace, ToolError> {
         let mut manifest = Manifest::new(name, request, target);
+        init(&mut manifest);
         match folder_state(folder)? {
             FolderState::Empty => std::fs::create_dir_all(folder).map_err(|e| ToolError::io(folder.display(), e))?,
             FolderState::Project => {
@@ -1141,6 +1222,17 @@ impl Workspace {
             self.manifest.take_person_fields(&disk.manifest);
         }
         f(&mut self.manifest);
+        self.write_manifest(&self.manifest)
+    }
+
+    /// As [`Workspace::set_person`], but `f` sees the person's fields as saved now and may refuse
+    /// the change (nothing is written then). A check of what may change belongs here, not on an
+    /// earlier read: the person may have saved since. A project file that can't be read now is an
+    /// error here, so `f` never decides on this copy's older values.
+    pub fn try_set_person(&mut self, f: impl FnOnce(&mut Manifest) -> Result<(), ToolError>) -> Result<(), ToolError> {
+        let disk = Workspace::open(&self.root)?;
+        self.manifest.take_person_fields(&disk.manifest);
+        f(&mut self.manifest)?;
         self.write_manifest(&self.manifest)
     }
 
@@ -2423,6 +2515,26 @@ mod tests {
         run.set_person(|m| m.asset_budget_usd = 25.0).unwrap();
         let disk = Workspace::open(&run.root).unwrap().manifest;
         assert_eq!((disk.asset_budget_usd, disk.generate_assets), (25.0, true));
+        // A check made while saving sees what the person saved since, and a refusal writes nothing.
+        Workspace::open(&run.root).unwrap().set_person(|m| m.asset_budget_usd = 1.0).unwrap();
+        let seen = std::cell::Cell::new(f64::NAN);
+        let refused = run.try_set_person(|m| {
+            seen.set(m.asset_budget_usd);
+            Err(ToolError::invalid("refused"))
+        });
+        assert!(refused.is_err());
+        assert!(seen.get() < 25.0, "the check saw the old copy's budget: {}", seen.get());
+        assert!(Workspace::open(&run.root).unwrap().manifest.asset_budget_usd < 25.0, "nothing was written");
+        // With the project file unreadable there is nothing current to check against: no decision, no write.
+        let unreadable = b"not a project file";
+        std::fs::write(run.root.join(MANIFEST), unreadable).unwrap();
+        let asked = std::cell::Cell::new(false);
+        let outcome = run.try_set_person(|_| {
+            asked.set(true);
+            Ok(())
+        });
+        assert!(outcome.is_err() && !asked.get());
+        assert_eq!(std::fs::read(run.root.join(MANIFEST)).unwrap(), unreadable);
     }
 
     #[test]
@@ -2779,6 +2891,49 @@ mod tests {
             assert_eq!(manifest.toolchain.as_deref(), Some("Gradle"));
             assert_eq!(manifest.website_language, recorded.then(|| WebsiteLanguage::Requested { tag: "fr".into() }));
         }
+    }
+
+    /// #399: a project from before the build spending limit opens with none, as it had none then,
+    /// and keeps its other fields; a limit set later is saved at the new version, so an older
+    /// build (which would drop it) opens the project read-only.
+    #[test]
+    fn a_version_7_project_opens_with_no_build_limit_and_its_fields_intact() {
+        let mut old: Value = serde_json::from_slice(MANIFEST_V0.as_bytes()).unwrap();
+        old["version"] = 7.into();
+        old["asset_budget_usd"] = 12.0.into();
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join(MANIFEST), serde_json::to_vec(&old).unwrap()).unwrap();
+        let mut ws = Workspace::open(dir.path()).unwrap();
+        let m = &ws.manifest;
+        assert_eq!(m.build_budget(), None, "no limit appears unseen");
+        assert_eq!((m.asset_budget_usd, m.agent_session.as_deref(), m.allowed_actions.as_slice()), (12.0, Some("abc"), &["bash:npm".to_string()][..]));
+        ws.set_person(|m| m.build_budget_usd = Some(3.0)).unwrap();
+        let saved: Value = serde_json::from_slice(&std::fs::read(dir.path().join(MANIFEST)).unwrap()).unwrap();
+        assert!(saved["version"].as_u64() > Some(7), "{saved}");
+        assert_eq!(saved["build_budget_usd"], 3.0);
+        // A damaged amount is never read as no limit.
+        ws.manifest.build_budget_usd = Some(-1.0);
+        assert!(ws.manifest.build_budget().is_some_and(|b| b >= 0.0));
+    }
+
+    /// #2429: a project from before its own command limit opens with none, so it goes on using
+    /// the one in Settings, and keeps its other fields; one set later is saved at the new version
+    /// (an older build would drop it) and read back.
+    #[test]
+    fn a_version_8_project_opens_with_no_command_limit_of_its_own_and_its_fields_intact() {
+        let mut old: Value = serde_json::from_slice(MANIFEST_V0.as_bytes()).unwrap();
+        old["version"] = 8.into();
+        old["build_budget_usd"] = 4.0.into();
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join(MANIFEST), serde_json::to_vec(&old).unwrap()).unwrap();
+        let mut ws = Workspace::open(dir.path()).unwrap();
+        let m = &ws.manifest;
+        assert_eq!(m.command_limit_minutes, None, "the Settings value goes on applying");
+        assert_eq!((m.build_budget(), m.agent_session.as_deref(), m.allowed_actions.as_slice()), (Some(4.0), Some("abc"), &["bash:npm".to_string()][..]));
+        ws.set_person(|m| m.command_limit_minutes = Some(30)).unwrap();
+        let saved: Value = serde_json::from_slice(&std::fs::read(dir.path().join(MANIFEST)).unwrap()).unwrap();
+        assert!(saved["version"].as_u64() > Some(8), "{saved}");
+        assert_eq!(Workspace::open(dir.path()).unwrap().manifest.command_limit_minutes, Some(30));
     }
 
     #[test]

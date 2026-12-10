@@ -240,7 +240,6 @@ craft-anything-cli rebuild - "Add a contact form" --project-folder "<your folder
 > - **已發布：** 附有 Windows、macOS、Linux 與 FreeBSD 安裝程式的公開版本，
 >   已發布在 [Releases 頁面](https://github.com/storytold/craft-anything/releases)；
 >   這些版本仍屬 alpha。
-> - **接下來：** 託管方案（managed tier）。
 >
 > [docs/STATUS.md](docs/STATUS.md) 有詳細說明以及每個部分的檢查方式，
 > [docs/tool-status.md](docs/tool-status.md) 是逐一列出工具的檢查清單，

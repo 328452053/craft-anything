@@ -1642,6 +1642,12 @@ mod tests {
         assert_eq!(p.functions.get(&0x1080).map(|f| f.insn_count), Some(9));
     }
 
+    fn analyze_uncancelled(img: &Image) {
+        if let Err(e) = Program::analyze(img, &Limits::default(), &NoControl) {
+            assert!(!matches!(e, DisasmError::Cancelled), "analysis reported cancellation without a cancel request");
+        }
+    }
+
     #[test]
     fn cancellation_is_honoured() {
         struct Stop;
@@ -1667,9 +1673,9 @@ mod tests {
             for arch in [Arch::X86, Arch::X86_64, Arch::Arm, Arch::Aarch64, Arch::X86_16] {
                 for seed in 0..4 {
                     let mut img = Image::raw(Arc::from(tk::noise(seed, 64)), arch, base);
-                    let _ = Program::analyze(&img, &Limits::default(), &NoControl);
+                    analyze_uncancelled(&img);
                     img.bin.sections[0].name = ".plt".into();
-                    let _ = Program::analyze(&img, &Limits::default(), &NoControl);
+                    analyze_uncancelled(&img);
                 }
             }
             let _ = tx.send(());
@@ -1684,15 +1690,15 @@ mod tests {
         for sample in [elf, a64, tk::pe64(), tk::macho64()] {
             for m in tk::mutations(&sample) {
                 if let Ok(img) = Image::parse(Arc::from(m)) {
-                    let _ = Program::analyze(&img, &Limits::default(), &NoControl);
+                    analyze_uncancelled(&img);
                 }
             }
         }
         for seed in 0..16 {
             let raw = Image::raw(Arc::from(tk::noise(seed, 4096)), craft_anything_formats::Arch::X86_64, 0x1000);
-            let _ = Program::analyze(&raw, &Limits::default(), &NoControl);
+            analyze_uncancelled(&raw);
             let raw = Image::raw(Arc::from(tk::noise(seed, 4096)), craft_anything_formats::Arch::Aarch64, 0x1000);
-            let _ = Program::analyze(&raw, &Limits::default(), &NoControl);
+            analyze_uncancelled(&raw);
         }
         // WebAssembly bodies: truncated, bit-flipped and resized modules, and noise after the
         // header. No decoded operand or flow may keep the placeholder of an unresolved target.

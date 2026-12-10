@@ -14,7 +14,7 @@ use craft_anything_ai::rebuild::feed::{self, apply};
 use craft_anything_ai::rebuild::{self, AppKind, KindRegistry, KindWords, Note, RebuildRun, RunEvent, RunOptions, Started, Step, Stopped, TargetKind};
 use craft_anything_engine::inbox::{Answer, Inbox, Request, RequestKind};
 use craft_anything_engine::outputs::CargoEnv;
-use craft_anything_engine::tools::project_tools::USAGE_RESET_TOOL;
+use craft_anything_engine::tools::project_tools::{BUILD_BUDGET_TOOL, COMMAND_LIMIT_TOOL, USAGE_RESET_TOOL};
 use craft_anything_engine::workspace::{CheckResult, Status, TargetRef, Workspace, suggest_name};
 use egui::{Color32, RichText, Ui, Vec2};
 use std::path::{Path, PathBuf};
@@ -150,20 +150,28 @@ impl CraftApp {
         let own = draft.folder.as_deref().and_then(Path::file_name).filter(|_| draft.mine);
         let name = own.map_or_else(|| suggest_name(&request, &target), |n| n.to_string_lossy().into_owned());
         let (projects_dir, budget, generate) = (self.settings.projects_dir(), self.settings.assets.budget(), game && draft.generate_assets);
+        let build_budget = self.settings.build.spending_limit();
         // The folder, its records and copies of the pictures are written on a worker (a slow or
         // network drive must not freeze the window); `created` starts the build.
         self.creating = Some(self.jobs.spawn(tr("Create the project"), false, move |_| {
             let attached = draft.folder.as_deref().is_some_and(rebuild::project::has_project);
+            // A new project starts with the stack, asset budget, build spending limit and builder
+            // from Make, in its first save; a folder that already held one keeps what the person
+            // set there.
+            let fields = rebuild::project::NewProjectFields {
+                stack: engine.map(|b| b.stack()),
+                budget,
+                build_budget,
+                generate_assets: generate,
+                builder: draft.ai.as_deref(),
+            };
+            let fill = |m: &mut craft_anything_engine::workspace::Manifest| fields.fill(m);
             let created = match &draft.folder {
                 Some(folder) if attached => Workspace::open(folder),
-                Some(folder) => Workspace::create_at(folder, &name, &request, target, draft.existing),
-                None => Workspace::create(&projects_dir, &name, &request, target),
+                Some(folder) => Workspace::create_at_with(folder, &name, &request, target, draft.existing, fill),
+                None => Workspace::create_with(&projects_dir, &name, &request, target, fill),
             };
-            let mut ws = created.map_err(|e| e.for_people())?;
-            // A new project starts with the stack, asset budget and builder from Make; a folder
-            // that already held one keeps what the person set there.
-            rebuild::project::apply_new_project_fields(&mut ws, attached, engine.map(|b| b.stack()), budget, generate, draft.ai.as_deref())
-                .map_err(|e| e.for_people())?;
+            let ws = created.map_err(|e| e.for_people())?;
             let pictures = ws.add_references(&draft.pictures).err().map(|e| e.message);
             let feed = if attached { feed::for_display_with(&ws, delivery_notice) } else { Vec::new() };
             Ok(Done::Created { ws: Box::new(ws), request, backend, pictures, attached, feed })
@@ -940,7 +948,7 @@ const PLAN_SHOWN: &str = "plan-steps-shown";
 fn plan_divider(ui: &mut Ui, t: &Tokens, height: &mut Option<f32>, shown: f32) {
     let hint = tr("Drag to give the plan more or less room; double-click to reset");
     let (rect, resp) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 10.0), egui::Sense::click_and_drag());
-    resp.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Other, true, &hint));
+    resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Splitter, true, &hint));
     let resp = resp.on_hover_cursor(egui::CursorIcon::ResizeVertical).on_hover_text(&hint);
     let active = resp.hovered() || resp.dragged() || resp.has_focus();
     ui.painter().rect_filled(egui::Rect::from_center_size(rect.center(), Vec2::new(36.0, 3.0)), 2.0, if active { t.text_faint } else { t.card_border });
@@ -1026,7 +1034,7 @@ fn checklist(ui: &mut Ui, steps: &[PlanStep], t: &Tokens, began: Option<std::tim
                             // Sighted users get the warning marker above; screen readers
                             // get the status through the accessible label and the text.
                             let name = format!("{}: {}", s.text, tr("Stopped here"));
-                            resp.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Label, true, &name));
+                            resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Label, true, &name));
                             ui.label(RichText::new(tr("Stopped here")).size(theme::SMALL).color(t.warning));
                         }
                     });
@@ -1065,7 +1073,8 @@ impl Facts {
             program: craft_anything_engine::outputs::launch_in(&dir, godot, cargo).is_some(),
             references: ws.references().len(),
             // Summed from +0.0: an empty f64 `sum()` is -0.0, shown as "$-0.00".
-            assets: (a.len(), a.iter().fold(0.0, |s, x| s + x.cost_usd)),
+            // A failed generation that may have been charged has a cost but no file.
+            assets: (a.iter().filter(|x| !x.file.is_empty()).count(), a.iter().fold(0.0, |s, x| s + x.cost_usd)),
             open_questions: craft_anything_ai::rebuild::self_check::open_questions(ws).into_iter().map(|u| u.question).collect(),
         }
     }
@@ -1152,12 +1161,171 @@ impl CraftApp {
         }
     }
 
-    /// After project_assets_budget or project_assets_allow: show the project's new settings.
+    /// After project_assets_budget, project_assets_allow, project_build_budget or
+    /// project_command_limit: show the project's new settings.
     pub(crate) fn assets_changed(&mut self) {
         if let Some(ws) = self.workspace.as_mut() {
             let _ = ws.reload();
         }
         self.refresh_side_panel();
+    }
+
+    /// Set the open project's build spending limit (`None`: no limit), through the
+    /// project_build_budget tool. Its control waits until this is saved.
+    fn set_build_budget(&mut self, root: &Path, limit: Option<f64>) {
+        let params = match limit {
+            Some(usd) => serde_json::json!({"project": root, "budget_usd": usd}),
+            None => serde_json::json!({"project": root, "no_limit": true}),
+        };
+        let job = self.act(BUILD_BUDGET_TOOL, params, tr("Set a project's build spending limit"));
+        self.limit_jobs.insert(BUILD_BUDGET_TOOL, job);
+    }
+
+    /// Set the open project's own command time limit (`None`: the one in Settings), through the
+    /// project_command_limit tool. Its control waits until this is saved.
+    fn set_command_limit(&mut self, root: &Path, minutes: Option<u32>) {
+        let params = match minutes {
+            Some(m) => serde_json::json!({"project": root, "minutes": m}),
+            None => serde_json::json!({"project": root, "from_settings": true}),
+        };
+        let job = self.act(COMMAND_LIMIT_TOOL, params, tr("Set a project's command time limit"));
+        self.limit_jobs.insert(COMMAND_LIMIT_TOOL, job);
+    }
+}
+
+/// The spending limits offered on the project page; another amount is set with the CLI.
+const SPENDING_CHOICES: [f64; 5] = [5.0, 10.0, 25.0, 50.0, 100.0];
+/// The command time limits offered on the project page, in minutes.
+const COMMAND_CHOICES: [u32; 7] = [10, 20, 30, 60, 120, 240, 480];
+
+/// "45 min", "2 h", "1 h 30 min".
+fn minutes_words(minutes: u64) -> String {
+    let (h, m) = (minutes / 60, minutes % 60);
+    match (h, m) {
+        (0, m) => trf("{n} min", &[("n", &m.to_string())]),
+        (h, 0) => trf("{n} h", &[("n", &h.to_string())]),
+        (h, m) => format!("{} {}", trf("{n} h", &[("n", &h.to_string())]), trf("{n} min", &[("n", &m.to_string())])),
+    }
+}
+
+/// A limit's name and its drop-down, the drop-down named by the label beside it. While a change
+/// to it is being saved (`saving`) it can't be opened, so the last choice is the one saved.
+fn limit_choice(ui: &mut Ui, label: &str, id: &str, selected: String, saving: bool, add: impl FnOnce(&mut Ui)) {
+    let t = Tokens::get(ui.ctx());
+    ui.horizontal_wrapped(|ui| {
+        let name = ui.label(RichText::new(tr(label)).color(t.text));
+        let r = ui.add_enabled_ui(!saving, |ui| widgets::dropdown(id).selected_text(selected).show_ui(ui, add).response).inner;
+        r.labelled_by(name.id).on_disabled_hover_text(tr("Saving the last change…"));
+    });
+}
+
+/// A plain note under a limit.
+fn limit_note(ui: &mut Ui, text: String) -> egui::Response {
+    let t = Tokens::get(ui.ctx());
+    ui.add(egui::Label::new(RichText::new(text).color(t.text_dim).size(theme::CAPTION).line_height(Some(theme::leading(theme::CAPTION)))).wrap())
+}
+
+/// The project's two build limits (#399, #2429), each with a way to change it through its tool:
+/// what builds billed to an API key may spend and what they were billed so far, and how long one
+/// of the builder's commands may run. Each says when the chosen builder isn't held by it.
+fn limits_card(app: &mut CraftApp, ui: &mut Ui, ws: &Workspace) {
+    let m = &ws.manifest;
+    let builder = app.resolve_builder(m.builder.as_deref()).and_then(|name| app.backends.iter().find(|b| b.name == name).cloned());
+    widgets::caption(ui, "Build limits");
+    ui.add_space(theme::space::SM);
+    // The spending limit, and what API keys were billed so far.
+    let limit = m.build_budget();
+    let shown = limit.map_or_else(|| tr("No limit"), |usd| format!("${usd:.2}"));
+    let mut pick_budget = None;
+    let saving = app.limit_jobs.contains_key(BUILD_BUDGET_TOOL);
+    limit_choice(ui, "Spending limit", "project-build-budget", shown, saving, |ui| {
+        if widgets::menu_item(ui, limit.is_none(), tr("No limit")).clicked() && limit.is_some() {
+            pick_budget = Some(None);
+        }
+        for usd in SPENDING_CHOICES {
+            let on = limit.is_some_and(|l| (l - usd).abs() < 0.005);
+            if widgets::menu_item(ui, on, format!("${usd:.2}")).clicked() && !on {
+                pick_budget = Some(Some(usd));
+            }
+        }
+    });
+    // An unreadable usage record is never shown as nothing billed, and one counted again since it
+    // was set aside is a lower bound.
+    match app.usage.get(&ws.root) {
+        Some(c) if c.unreadable => {
+            limit_note(ui, tr("What API keys were billed isn't known: the usage record can't be read."));
+        }
+        Some(c) => {
+            let r = limit_note(ui, trf("Billed to API keys so far: {amount}", &[("amount", &c.api_billed_words())]));
+            if c.saved.restarted {
+                r.on_hover_text(c.explain("Every build of this project."));
+            }
+        }
+        None => {}
+    }
+    // Only what Craft Anything's own builder is billed on a key counts (the check's own rule).
+    let not_counted = |b: &craft_anything_ai::BackendConfig| match craft_anything_ai::billing_of(b) {
+        craft_anything_ai::Billing::ApiKey => None,
+        craft_anything_ai::Billing::AgentSignIn => Some(trf(
+            "Craft Anything doesn't count {builder}'s charges against this limit: it can't see what the agent's own account is billed.",
+            &[("builder", &b.name)],
+        )),
+        craft_anything_ai::Billing::OwnServer => {
+            Some(trf("{builder} runs on a server of your own, so its builds aren't billed and don't count against this limit.", &[("builder", &b.name)]))
+        }
+        craft_anything_ai::Billing::Subscription => {
+            Some(trf("{builder} isn't billed to an API key, so its builds don't count against this limit.", &[("builder", &b.name)]))
+        }
+    };
+    if let Some(words) = builder.as_ref().and_then(not_counted) {
+        limit_note(ui, words);
+    }
+    ui.add_space(theme::space::SM);
+    // The command time limit in effect: the project's own, or the one in Settings.
+    let settings_minutes = app.settings.build.command_limit().as_secs() / 60;
+    let own = m.command_limit_minutes;
+    let in_effect = app.settings.build.command_limit_for(m).as_secs() / 60;
+    let shown = match own {
+        Some(_) => minutes_words(in_effect),
+        None => trf("{time}, from Settings", &[("time", &minutes_words(in_effect))]),
+    };
+    let mut pick_minutes = None;
+    let saving = app.limit_jobs.contains_key(COMMAND_LIMIT_TOOL);
+    limit_choice(ui, "Command time limit", "project-command-limit", shown, saving, |ui| {
+        let from_settings = trf("From Settings ({time})", &[("time", &minutes_words(settings_minutes))]);
+        if widgets::menu_item(ui, own.is_none(), from_settings).clicked() && own.is_some() {
+            pick_minutes = Some(None);
+        }
+        for minutes in COMMAND_CHOICES {
+            let on = own == Some(minutes);
+            if widgets::menu_item(ui, on, minutes_words(u64::from(minutes))).clicked() && !on {
+                pick_minutes = Some(Some(minutes));
+            }
+        }
+    });
+    if let Some(b) = builder.as_ref().filter(|b| !craft_anything_ai::cli_agents::grants::shell_limit(b).by_us()) {
+        limit_note(
+            ui,
+            trf(
+                "Craft Anything doesn't run {builder}'s commands or set their time limit, so this limit doesn't reach them. A command that runs long is named in the build's feed.",
+                &[("builder", &b.name)],
+            ),
+        );
+    }
+    if let Some(b) = builder
+        .as_ref()
+        .filter(|b| matches!(craft_anything_ai::cli_agents::grants::shell_limit(b), craft_anything_ai::cli_agents::grants::ShellLimit::SetByUs(_)))
+    {
+        limit_note(
+            ui,
+            trf("A build {builder} is already running keeps the limit it started with; a change here applies from the next build.", &[("builder", &b.name)]),
+        );
+    }
+    if let Some(limit) = pick_budget {
+        app.set_build_budget(&ws.root, limit);
+    }
+    if let Some(minutes) = pick_minutes {
+        app.set_command_limit(&ws.root, minutes);
     }
 }
 
@@ -1171,7 +1339,7 @@ fn asset_line(app: &mut CraftApp, ui: &mut Ui, ws: &Workspace) {
     ui.add_space(theme::space::SM);
     crate::engine_ui::assets_toggle(app, ui, ws.manifest.generate_assets);
     let (n, spent) = app.facts.assets;
-    if !ws.manifest.generate_assets && n == 0 {
+    if !ws.manifest.generate_assets && n == 0 && spent <= 0.0 {
         return;
     }
     ui.add_space(theme::space::SM);
@@ -1228,7 +1396,7 @@ pub fn show(app: &mut CraftApp, ui: &mut Ui) {
         // The feed gets what the prompt box leaves; the box grows with its text, so its height
         // is measured each frame and used on the next. It keeps a few lines even when a tall
         // composer needs the room, and the composer scrolls instead.
-        let comp_id = ui.id().with("project-composer-h");
+        let comp_id = ui.scope_id().with("project-composer-h");
         let text_id = comp_id.with("text-height");
         let comp_h = ui.data(|d| d.get_temp::<f32>(comp_id)).unwrap_or(110.0);
         let text_h = ui.data(|d| d.get_temp::<f32>(text_id)).unwrap_or_default();
@@ -1240,7 +1408,7 @@ pub fn show(app: &mut CraftApp, ui: &mut Ui) {
         let text_limit = room_for_feed_and_composer - min_feed - (comp_h - text_h);
         // A pinned plan's steps get what's left after everything else, so in a small window they
         // scroll instead of pushing the prompt box's controls out of sight.
-        let plan_shown = ui.data(|d| d.get_temp::<f32>(egui::Id::new(PLAN_SHOWN))).unwrap_or(PLAN_HEIGHT);
+        let plan_shown = ui.data(|d| d.get_temp::<f32>(egui::Id::unique(PLAN_SHOWN))).unwrap_or(PLAN_HEIGHT);
         let limits = Room { pane: available, text: text_limit, plan: (room_for_feed_and_composer - min_feed - (comp_h - plan_shown)).max(0.0) };
         let feed_h = (room_for_feed_and_composer - comp_h).max(min_feed);
         let rest = Vec2::new(width, feed_h);
@@ -1279,9 +1447,9 @@ pub fn show(app: &mut CraftApp, ui: &mut Ui) {
         // The layout regressions check the composer's own viewport, not only the window.
         ui.data_mut(|d| {
             d.insert_temp(text_id, r.inner);
-            d.insert_temp(egui::Id::new("project-feed-height"), feed_area.inner.inner_rect.height());
-            d.insert_temp(egui::Id::new("project-composer-clip"), r.inner_rect);
-            d.insert_temp(egui::Id::new("project-composer-content"), r.content_size.y);
+            d.insert_temp(egui::Id::unique("project-feed-height"), feed_area.inner.inner_rect.height());
+            d.insert_temp(egui::Id::unique("project-composer-clip"), r.inner_rect);
+            d.insert_temp(egui::Id::unique("project-composer-content"), r.content_size.y);
         });
     });
 }
@@ -1378,6 +1546,12 @@ fn side(app: &mut CraftApp, ui: &mut Ui, ws: &Workspace) {
             }
         }
         crate::manage::delete_row(app, ui, ws);
+    });
+    ui.add_space(theme::space::LG);
+    // What its builds may spend and how long a command may run: set once, so below the actions.
+    widgets::card(&t).inner_margin(theme::pad::ROW).show(ui, |ui| {
+        ui.set_width(ui.available_width());
+        limits_card(app, ui, ws);
     });
     ui.add_space(theme::space::LG);
 }
@@ -1524,7 +1698,7 @@ fn steps(app: &CraftApp, ui: &mut Ui, ws: &Workspace) -> bool {
             };
             // Painted, so named for screen readers: "Build: Now".
             let name = if state.is_empty() { tr(s.label()) } else { format!("{}: {state}", tr(s.label())) };
-            resp.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Label, true, &name));
+            resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Label, true, &name));
             if !state.is_empty() {
                 let ink = if now || here { t.accent_ink } else { t.text_faint };
                 let g = widgets::label_galley(ui, &state, theme::CAPTION, ink);
@@ -1678,14 +1852,24 @@ const NOW_LENGTH: usize = 90;
 
 /// "Now: Running cargo test (42s)", or what finished last between actions.
 fn now_words(app: &CraftApp, now: &ActivityNow) -> Option<String> {
+    let short = |w: String| match w.char_indices().nth(NOW_LENGTH) {
+        Some((end, _)) => format!("{}…", w.get(..end).unwrap_or_default()),
+        None => w,
+    };
     let words = |a: &Action| {
         let registry = app.engine.registry();
-        let w = a.words_with(|tool| registry.canonical(tool).and_then(|id| registry.get(id)).map(|s| s.title.to_string()));
-        match w.char_indices().nth(NOW_LENGTH) {
-            Some((end, _)) => format!("{}…", w.get(..end).unwrap_or_default()),
-            None => w,
-        }
+        short(a.words_with(|tool| registry.canonical(tool).and_then(|id| registry.get(id)).map(|s| s.title.to_string())))
     };
+    // A card waiting for the person holds the action back: it hasn't started. A request can
+    // come before its action is recorded; the card's own title says what it waits on then.
+    let open = app.state.feed.iter().find_map(|i| match i {
+        FeedItem::Ask { request, answer: None, .. } => Some(request),
+        _ => None,
+    });
+    if let Some(request) = open {
+        let what = now.current.as_ref().map_or_else(|| short(request.title.clone()), |(a, _)| words(a));
+        return Some(trf("Waiting for your answer: {what}", &[("what", &what)]));
+    }
     match (&now.current, &now.last) {
         (Some((a, took)), _) => {
             let line = trf("Now: {what} ({time})", &[("what", &words(a)), ("time", &crate::usage::duration_words(*took))]);
@@ -1723,7 +1907,7 @@ fn run_details(app: &mut CraftApp, ui: &mut Ui, status_row: bool) {
         ui,
         |ui| {
             // Each project's box keeps its own height and wrapping.
-            pop_out = crate::activity_box::inline(ui, run, egui::Id::new(("run_details", &root)));
+            pop_out = crate::activity_box::inline(ui, run, egui::Id::unique(("run_details", &root)));
             ui.horizontal(|ui| {
                 ui.label(RichText::new(tr("A command's output shows here when it finishes.")).color(t.text_faint).size(theme::CAPTION));
                 open_log = widgets::open_log_button(ui, &log);
@@ -2051,7 +2235,9 @@ fn ask_card(app: &mut CraftApp, ui: &mut Ui, r: &Request, answered: Option<&str>
                 if widgets::primary(ui, "Allow once").clicked() {
                     out = Some((r.id.clone(), Answer { allow: Some(true), ..Default::default() }, tr("Allowed once")));
                 }
-                if widgets::secondary(ui, None, "Always for this project").clicked() {
+                // An approval with no kind of action (going past a spending limit) has nothing to
+                // remember for the project, so it's only allowed once.
+                if r.action.is_some() && widgets::secondary(ui, None, "Always for this project").clicked() {
                     out = Some((r.id.clone(), Answer { allow: Some(true), always: true, ..Default::default() }, tr("Allowed for this project")));
                 }
                 if widgets::secondary(ui, None, "Don't allow").clicked() {
@@ -2152,7 +2338,7 @@ fn check_card(app: &mut CraftApp, ui: &mut Ui, ctx: &egui::Context, ws: &Workspa
         }
         claims_list(ui, c, &t);
         // Several pages: each one's likeness; clicking one shows its pictures below.
-        let picked_id = egui::Id::new(("check-page", c.round));
+        let picked_id = egui::Id::unique(("check-page", c.round));
         let mut picked: usize = ui.data(|d| d.get_temp(picked_id)).unwrap_or(0);
         if c.pages.len() > 1 {
             picked = picked.min(c.pages.len() - 1);
@@ -2244,7 +2430,7 @@ fn composer(app: &mut CraftApp, ui: &mut Ui, width: f32, t: &Tokens, last_waitin
     if let Some(steps) = plan(&app.state.feed).filter(|p| running || p.iter().any(|s| s.status != PlanStatus::Done)) {
         let began = app.open_run().filter(|_| running).map(RebuildRun::started);
         let mut fold = false;
-        let shown_id = egui::Id::new(PLAN_SHOWN);
+        let shown_id = egui::Id::unique(PLAN_SHOWN);
         let mut height = app.state.plan_height;
         ui.allocate_ui(Vec2::new(width, 0.0), |ui| {
             let shown = ui.data(|d| d.get_temp::<f32>(shown_id)).unwrap_or(PLAN_HEIGHT);
@@ -2756,6 +2942,44 @@ mod tests {
         app.settings.build.parallel = 1;
         app.runs = rebuild::RunSet::new(1).with_starter(runs.starter());
         app
+    }
+
+    /// Two quick choices could be saved in either order, so a limit's control can't be opened
+    /// again until its change is saved and shown: the last choice is the one kept.
+    #[test]
+    fn a_limits_control_waits_for_its_change_to_be_saved() {
+        use egui::accesskit::Role;
+        use egui_kittest::kittest::{NodeT, Queryable};
+        let d = tempfile::tempdir().unwrap();
+        let ws = Workspace::create(d.path(), "Notes", "Make notes", TargetRef::None).unwrap();
+        let mut app = crate::demo::app(crate::demo::engine(craft_anything_engine::Mode::Beginner, true));
+        app.open_workspace(ws.clone());
+        app.set_command_limit(&ws.root, Some(480));
+        let job = app.limit_jobs[COMMAND_LIMIT_TOOL];
+        let shown = ws.clone();
+        let mut initialized = false;
+        let mut h = egui_kittest::Harness::builder().build_ui_state(
+            move |ui, app: &mut CraftApp| {
+                if initialized {
+                    limits_card(app, ui, &shown);
+                } else {
+                    // The app's fonts and theme before the first frame that draws text.
+                    CraftApp::setup_context(ui.ctx());
+                    ui.ctx().request_repaint();
+                    initialized = true;
+                }
+            },
+            app,
+        );
+        h.run();
+        let control = |h: &egui_kittest::Harness<'_, CraftApp>, label: &str| h.get_by_role_and_label(Role::ComboBox, label).accesskit_node().is_disabled();
+        assert!(control(&h, "Command time limit"), "held while its change is saved");
+        assert!(!control(&h, "Spending limit"), "the other limit isn't");
+        let done = wait_for_job(h.state_mut(), job);
+        h.state_mut().handle_done(done);
+        h.run();
+        assert!(!control(&h, "Command time limit"), "free again once saved");
+        assert_eq!(h.state().workspace.as_ref().and_then(|w| w.manifest.command_limit_minutes), Some(480), "and the saved value is shown");
     }
 
     #[test]

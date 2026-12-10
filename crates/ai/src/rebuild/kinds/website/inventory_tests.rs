@@ -8,7 +8,9 @@ fn workspace() -> (tempfile::TempDir, Workspace) {
 }
 
 fn brief(ws: &Workspace) -> String {
-    WebsiteKind.brief_sections(&BriefCx { ws, deep: false, ghidra: false, editor: None, assets: false, image_model: None, sees_pictures: true }).join("\n")
+    WebsiteKind
+        .brief_sections(&BriefCx { ws, deep: false, ghidra: false, editor: None, assets: false, image_model: None, sees_pictures: true, sandboxed: false })
+        .join("\n")
 }
 
 fn record(ws: &Workspace, name: &str, bytes: &[u8]) -> PathBuf {
@@ -19,6 +21,8 @@ fn record(ws: &Workspace, name: &str, bytes: &[u8]) -> PathBuf {
 }
 
 fn rejected(ws: &Workspace, name: &str) {
+    // The messages show the path the system's way (`states\states.json` on Windows).
+    let name = &name.replace('/', std::path::MAIN_SEPARATOR_STR);
     let note = brief(ws);
     assert!(note.contains("can't read the website study") && note.contains(name), "the builder must see the unreadable inventory: {note}");
     assert!(note.contains("Keep the recorded files"), "the builder must know how to recover without discarding the study: {note}");

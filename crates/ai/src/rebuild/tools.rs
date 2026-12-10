@@ -162,7 +162,8 @@ pub struct StartParams {
     pub build_with: Option<String>,
     /// For a new game: the builder may generate pictures and 3D models (paid from the person's
     /// asset provider key, within the project's budget). Default false; change it later with
-    /// project_assets_allow.
+    /// project_assets_allow. Only the person turns it on: from an MCP client or a coding agent it
+    /// is ignored, and the result says so.
     #[serde(default)]
     pub generate_assets: bool,
     /// The coding agent to use (an enabled backend name), kept with a new project for its later
@@ -374,6 +375,7 @@ fn rebuild_start(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOutput, ToolErr
     if let Some(name) = p.backend.as_deref() {
         builder_backend(&cfg, Some(name))?;
     }
+    let mut assets_ignored = false;
     let (ws, message) = match &p.project {
         Some(dir) => {
             if p.build_with.is_some() {
@@ -409,7 +411,11 @@ fn rebuild_start(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOutput, ToolErr
                 (None, Some(d)) => project::Place::In(d),
                 (None, None) => project::Place::Projects,
             };
-            let ws = project::new_project(&ctx.session.settings, target, &p.request, place, p.build_with.as_deref(), p.generate_assets, p.backend.as_deref())?;
+            // Generated assets are paid from the person's keys: an MCP client or a coding agent
+            // can't turn them on for a new project (the person does, in the app or the CLI).
+            let generate_assets = p.generate_assets && !matches!(ctx.caller, craft_anything_engine::Caller::Mcp | craft_anything_engine::Caller::Agent);
+            assets_ignored = p.generate_assets && !generate_assets;
+            let ws = project::new_project(&ctx.session.settings, target, &p.request, place, p.build_with.as_deref(), generate_assets, p.backend.as_deref())?;
             if p.project_folder.is_some() || matches!(place, project::Place::At(..)) {
                 ctx.session.remember_project(&ws.root)?;
             }
@@ -453,6 +459,11 @@ fn rebuild_start(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOutput, ToolErr
     };
     if let Some(notice) = builder_notice {
         out["builder_notice"] = json!(notice);
+    }
+    if assets_ignored {
+        out["generate_assets"] = json!(false);
+        out["generate_assets_note"] =
+            json!("generate_assets was ignored: only the person can turn on generated assets. Ask them to turn it on in the app or with project_assets_allow.");
     }
     Ok(ToolOutput::Value(out))
 }
@@ -734,6 +745,51 @@ mod tests {
             "the request is the run's follow-up: {feed:?}"
         );
         let _ = e.call("rebuild_stop", json!({"project": ws.root}), ok());
+    }
+
+    /// Generated assets are paid from the person's keys: an MCP client or a coding agent starts a
+    /// new project with them off (and is told), and can't turn them on for an existing one; the
+    /// person still can.
+    #[test]
+    fn only_the_person_starts_a_project_with_generated_assets() {
+        let d = tempfile::tempdir().unwrap();
+        let mut s = craft_anything_engine::testing::session();
+        let mut ai = crate::AiConfig::default();
+        ai.upsert(crate::BackendEntry {
+            config: crate::BackendConfig {
+                name: "Local".into(),
+                kind: crate::BackendKind::OpenaiCompatible,
+                model: "qwen3:8b".into(),
+                // Nothing listens there: the run only has to start.
+                base_url: Some("http://127.0.0.1:0/v1".into()),
+                ssh_host: None,
+                enabled: true,
+            },
+            options: Default::default(),
+        });
+        s.settings.ai = ai.to_table().unwrap();
+        s.settings.save_to(&s.config_dir().join("config.toml")).unwrap();
+        let e = Engine::shared(s, specs());
+        let start = |caller, n: usize| {
+            let dir = d.path().join(n.to_string());
+            std::fs::create_dir_all(&dir).unwrap();
+            let p = json!({"request": "A snake game", "target": "-", "projects_dir": dir, "generate_assets": true, "rounds": 0, "backend": "Local"});
+            let out = e.call("rebuild_start", p, CallOptions::new(caller).with_consent(Consent::Granted)).unwrap().to_json();
+            let root = PathBuf::from(out["result"]["project"].as_str().unwrap());
+            let _ = e.call("rebuild_stop", json!({"project": root}), CallOptions::new(Caller::Cli));
+            (out, Workspace::open(&root).unwrap().manifest.generate_assets, root)
+        };
+        for (n, caller) in [Caller::Mcp, Caller::Agent].into_iter().enumerate() {
+            let (out, saved, root) = start(caller, n);
+            assert!(!saved, "{caller:?} can't turn generated assets on");
+            assert!(out["result"]["generate_assets_note"].as_str().is_some_and(|n| n.contains("ignored")), "{out}");
+            let again = json!({"project": root, "request": "add enemies", "generate_assets": true});
+            assert!(e.call("rebuild_start", again, CallOptions::new(caller).with_consent(Consent::Granted)).is_err(), "nor on a follow-up");
+            assert!(!Workspace::open(&root).unwrap().manifest.generate_assets);
+        }
+        let (out, saved, _) = start(Caller::Cli, 2);
+        assert!(saved, "the person's choice is kept: {out}");
+        assert!(out["result"].get("generate_assets_note").is_none());
     }
 
     #[test]

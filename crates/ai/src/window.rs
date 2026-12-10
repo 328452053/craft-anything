@@ -8,6 +8,7 @@
 //! the window the server has *loaded*: a model's trained maximum is no use when the server runs
 //! it with less (Ollama and LM Studio cut a prompt that doesn't fit their loaded size).
 
+use crate::requests::Count;
 use serde_json::Value;
 use std::cell::RefCell;
 use std::collections::BTreeMap;
@@ -87,14 +88,15 @@ pub fn ask(server: &Server<'_>, fetch: &dyn Fetch, on_this_network: bool) -> Opt
 }
 
 /// Ask the server with `headers` (its key, when it has one). Each address is asked once.
-pub fn read_from_server(server: &Server<'_>, headers: &[(&'static str, String)], on_this_network: bool) -> Option<Window> {
-    let fetch = HttpFetch { agent: crate::http::quick_agent(ASK_TIMEOUT), headers, seen: RefCell::new(BTreeMap::new()) };
+pub fn read_from_server(server: &Server<'_>, headers: &[(&'static str, String)], on_this_network: bool, count: Option<Count<'_>>) -> Option<Window> {
+    let fetch = HttpFetch { agent: crate::http::quick_agent(ASK_TIMEOUT), headers, count, seen: RefCell::new(BTreeMap::new()) };
     ask(server, &fetch, on_this_network)
 }
 
 struct HttpFetch<'a> {
     agent: ureq::Agent,
     headers: &'a [(&'static str, String)],
+    count: Option<Count<'a>>,
     seen: RefCell<BTreeMap<String, Option<Value>>>,
 }
 
@@ -106,7 +108,7 @@ impl Fetch for HttpFetch<'_> {
             return v.clone();
         }
         let deadline = std::time::Instant::now() + ASK_TIMEOUT;
-        let v = crate::http::get_json(&self.agent, "the model server", url, self.headers, deadline).ok();
+        let v = crate::http::get_json(&self.agent, "the model server", url, self.headers, deadline, self.count).ok();
         self.seen.borrow_mut().insert(url.to_string(), v.clone());
         v
     }

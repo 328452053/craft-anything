@@ -4,6 +4,8 @@
 
 use crate::http::{self, SseEvent};
 use crate::model::{Block, ChatModel, Delta, Msg, Speaker, Stop, StopReason, ToolDef, TurnRequest, TurnResult, Usage};
+use crate::requests::{Count, Reported, Said, Tag};
+use craft_anything_engine::ai_requests::RequestType;
 use craft_anything_evidence::{ErrorCode, ToolError};
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
@@ -92,6 +94,7 @@ pub struct OpenAi {
     /// A server on this computer or its network, asked for its window in its own ways too; any
     /// other is asked only through its model list.
     pub on_this_network: bool,
+    pub backend: Option<String>,
 }
 
 /// An answer cap smaller than this would cut a builder's file writes short: such a refusal stays one.
@@ -168,6 +171,12 @@ impl OpenAi {
         Self::compatible("Gemini", base.unwrap_or(GEMINI_BASE), Some(key), if model.is_empty() { GEMINI_DEFAULT_MODEL } else { model })
     }
 
+    /// Count its requests for the backend `name`.
+    pub fn named(mut self, name: &str) -> Self {
+        self.backend = Some(name.to_string());
+        self
+    }
+
     pub fn compatible(label: &str, base: &str, key: Option<String>, model: &str) -> Self {
         OpenAi {
             label: label.to_string(),
@@ -183,6 +192,7 @@ impl OpenAi {
             sends_effort: false,
             asks_window: false,
             on_this_network: false,
+            backend: None,
         }
     }
 
@@ -280,11 +290,16 @@ impl OpenAi {
     /// end in `/v1`, or the server answers neither: `/models` may list every model a server has
     /// downloaded or can download, and asking for another loads or downloads it (#1434).
     pub fn loaded_models(&self, timeout: std::time::Duration) -> Vec<String> {
+        self.loaded_models_as(RequestType::ModelList, timeout)
+    }
+
+    pub(crate) fn loaded_models_as(&self, request_type: RequestType, timeout: std::time::Duration) -> Vec<String> {
+        let tag = Tag::of(request_type);
         let Some(root) = self.base_url.strip_suffix("/v1") else { return Vec::new() };
         let agent = http::quick_agent(timeout);
         let get = |path: &str| {
             let deadline = std::time::Instant::now() + timeout;
-            http::get_json(&agent, &self.label, &format!("{root}{path}"), &self.headers(), deadline).ok()
+            http::get_json(&agent, &self.label, &format!("{root}{path}"), &self.headers(), deadline, Count::of(&self.backend, "", &tag)).ok()
         };
         let ids = |entries: Vec<&Value>, keys: &[&str]| {
             let mut out: Vec<String> = Vec::new();
@@ -335,9 +350,19 @@ impl OpenAi {
     }
 
     pub(crate) fn model_catalog(&self, connect: std::time::Duration, wait: std::time::Duration) -> Result<ModelCatalog, ToolError> {
+        self.catalog_as(RequestType::ModelList, connect, wait)
+    }
+
+    pub(crate) fn list_models_as(&self, request_type: RequestType, timeout: std::time::Duration) -> Result<Vec<String>, ToolError> {
+        self.catalog_as(request_type, timeout, timeout).map(|catalog| catalog.ids)
+    }
+
+    pub(crate) fn catalog_as(&self, request_type: RequestType, connect: std::time::Duration, wait: std::time::Duration) -> Result<ModelCatalog, ToolError> {
+        let tag = Tag::of(request_type);
+        let count = Count::of(&self.backend, "", &tag);
         let agent = http::agent(connect, wait, wait);
         let deadline = std::time::Instant::now() + wait;
-        let v = http::get_json(&agent, &self.label, &self.url("models"), &self.headers(), deadline).map_err(|e| self.explain_key(e))?;
+        let v = http::get_json(&agent, &self.label, &self.url("models"), &self.headers(), deadline, count).map_err(|e| self.explain_key(e))?;
         let arr = v.get("data").or_else(|| v.get("models")).and_then(Value::as_array).cloned().unwrap_or_default();
         // A catalogue may list a model only for another API (Responses, Messages): such an entry
         // would fail on a chat-completions client, so skip it when the entry says which APIs it
@@ -363,15 +388,10 @@ impl OpenAi {
 
     fn stream_once(&self, req: &TurnRequest<'_>, on_delta: &mut dyn FnMut(Delta), stop: &Stop) -> Result<TurnResult, ToolError> {
         let agent = http::stream_agent(self.stream_limit);
-        let reader = http::post_json(&agent, &self.label, &self.url("chat/completions"), &self.headers(), &self.body(req)).map_err(|e| self.explain_key(e))?;
-        let mut st = ChatStream::default();
-        http::parse_sse(reader, |ev| {
-            stop.check()?;
-            st.apply(&ev, on_delta)?;
-            Ok(!st.done)
-        })?;
-        stop.check()?;
-        let mut r = st.finish(&self.model)?;
+        let count = Count::of(&self.backend, &self.model, &req.tag).map(|c| Count { stop: Some(stop), ..c });
+        let (body, call) =
+            http::post_json(&agent, &self.label, &self.url("chat/completions"), &self.headers(), &self.body(req), count).map_err(|e| self.explain_key(e))?;
+        let mut r = http::read_reply(body, call, ChatStream::default(), &self.model, on_delta, stop)?;
         if self.react || self.auto_react {
             react_postprocess(&mut r, req.tools, self.react);
         }
@@ -396,14 +416,14 @@ impl ChatModel for OpenAi {
             Err(e) if !self.react && self.auto_react && !req.tools.is_empty() && (rejects_tools(&e) || self.no_provider_for_tools(&e)) => {
                 log::info!("{} rejected tool calling; switching to the text protocol", self.label);
                 self.react = true;
-                self.stream_once(req, on_delta, stop)
+                self.stream_once(&TurnRequest { tag: req.tag.again(), ..req.clone() }, on_delta, stop)
             }
             // With no max_tokens, OpenRouter holds the model's whole output limit against the key's
             // credit; it says what it can afford, so ask once more for an answer that long (#1213).
             Err(e) if self.openrouter && affordable(&e).is_some_and(|n| n >= MIN_AFFORDABLE_ANSWER && self.answer_cap.is_none_or(|c| n < c)) => {
                 self.answer_cap = affordable(&e);
                 log::info!("{} can afford an answer of {:?} tokens; asking for that", self.label, self.answer_cap);
-                self.stream_once(req, on_delta, stop)
+                self.stream_once(&TurnRequest { tag: req.tag.again(), ..req.clone() }, on_delta, stop)
             }
             other => other,
         }
@@ -413,12 +433,14 @@ impl ChatModel for OpenAi {
         self.model.clone()
     }
 
-    fn context_window(&self) -> Option<crate::window::Window> {
+    fn context_window(&self, tag: &Tag) -> Option<crate::window::Window> {
         if !self.asks_window {
             return None;
         }
         let server = crate::window::Server { base: &self.base_url, model: &self.model };
-        crate::window::read_from_server(&server, &self.headers(), self.on_this_network)
+        let tag = tag.new_request(RequestType::ContextSize);
+        let count = Count::of(&self.backend, &self.model, &tag);
+        crate::window::read_from_server(&server, &self.headers(), self.on_this_network, count)
     }
 }
 
@@ -542,9 +564,30 @@ pub struct ChatStream {
     text: String,
     calls: BTreeMap<u64, CallAcc>,
     pub usage: Usage,
+    said: Said,
+    /// The last prompt total the service sent, cached tokens included.
+    prompt_tokens: Option<u64>,
     pub finish: Option<String>,
     pub model: String,
     pub done: bool,
+}
+
+impl http::Reply for ChatStream {
+    fn apply(&mut self, ev: &SseEvent, on_delta: &mut dyn FnMut(Delta)) -> Result<(), ToolError> {
+        self.apply(ev, on_delta)
+    }
+
+    fn done(&self) -> bool {
+        self.done
+    }
+
+    fn reported(&self) -> Reported {
+        Reported { input: self.prompt_tokens, ..Reported::from_usage(self.usage, self.said) }
+    }
+
+    fn finish(self, fallback_model: &str) -> Result<TurnResult, ToolError> {
+        self.finish(fallback_model)
+    }
 }
 
 impl ChatStream {
@@ -570,16 +613,16 @@ impl ChatStream {
             self.model = m.to_string();
         }
         if let Some(u) = v.get("usage").filter(|u| u.is_object()) {
+            self.said.output |= u.get("completion_tokens").and_then(Value::as_u64).is_some();
             self.usage.output_tokens = u.get("completion_tokens").and_then(Value::as_u64).unwrap_or(self.usage.output_tokens);
-            let cached = u.pointer("/prompt_tokens_details/cached_tokens").and_then(Value::as_u64);
-            if let Some(c) = cached {
+            // A later usage object can leave out either count, and then the earlier one stands.
+            self.prompt_tokens = u.get("prompt_tokens").and_then(Value::as_u64).or(self.prompt_tokens);
+            if let Some(c) = u.pointer("/prompt_tokens_details/cached_tokens").and_then(Value::as_u64) {
                 self.usage.cache_read_tokens = c;
             }
             // prompt_tokens includes the cached ones; input_tokens is the rest, as Anthropic reports
             // it, so the context budget and the cost count cached tokens once (#252).
-            if let Some(p) = u.get("prompt_tokens").and_then(Value::as_u64) {
-                self.usage.input_tokens = p.saturating_sub(cached.unwrap_or(0));
-            }
+            self.usage.input_tokens = self.prompt_tokens.unwrap_or(0).saturating_sub(self.usage.cache_read_tokens);
         }
         let Some(choice) = v.get("choices").and_then(Value::as_array).and_then(|a| a.first()) else { return Ok(()) };
         let d = choice.get("delta").cloned().unwrap_or(Value::Null);
@@ -1389,6 +1432,30 @@ mod tests {
     }
 
     #[test]
+    fn a_count_that_a_later_usage_object_leaves_out_is_not_added_twice() {
+        let cache = json!({"cached_tokens": 40});
+        // The later object leaves out the cached count, then the prompt total.
+        for objects in [
+            [json!({"prompt_tokens": 100, "prompt_tokens_details": cache}), json!({"prompt_tokens": 110})],
+            [json!({"prompt_tokens": 110}), json!({"prompt_tokens_details": cache})],
+        ] {
+            let mut st = ChatStream::default();
+            for usage in &objects {
+                st.apply(&SseEvent { event: None, data: json!({"choices": [], "usage": usage}).to_string() }, &mut |_| {}).unwrap();
+            }
+            assert_eq!(http::Reply::reported(&st).input, Some(110), "{objects:?}");
+            assert_eq!((st.usage.input_tokens, st.usage.cache_read_tokens), (70, 40), "{objects:?}");
+        }
+        // With no prompt total at all, a change of the cached count makes no input tokens.
+        let mut st = ChatStream::default();
+        for cached in [40, 10] {
+            let usage = json!({"choices": [], "usage": {"prompt_tokens_details": {"cached_tokens": cached}}});
+            st.apply(&SseEvent { event: None, data: usage.to_string() }, &mut |_| {}).unwrap();
+        }
+        assert_eq!((st.usage.input_tokens, http::Reply::reported(&st).input), (0, None));
+    }
+
+    #[test]
     fn native_tool_calls_preserve_terminal_stop_reasons() {
         for (finish, expected) in [
             (Some("length"), StopReason::MaxTokens),
@@ -1424,6 +1491,18 @@ mod tests {
         let fix = err.remediation.as_deref().expect("remediation is set");
         assert!(fix.contains("loading the model"));
         assert!(fix.contains("Try again in a minute."));
+    }
+
+    #[test]
+    fn an_error_inside_a_stream_is_not_marked_as_an_http_status() {
+        let data = json!({"error": {"code": 429, "message": "slow down"}}).to_string();
+        let mut chat = ChatStream::default();
+        let err = chat.apply(&SseEvent { event: None, data }, &mut |_| {}).unwrap_err();
+        let details = err.details.as_ref().unwrap();
+        assert!(details.get(crate::http::HTTP_STATUS_KEY).is_none(), "{details}");
+        assert_eq!(crate::http::HTTP_STATUS_KEY, "http_status", "the wire name is part of the record");
+        assert_eq!(details.get("status").and_then(Value::as_u64), Some(429));
+        assert!(!crate::agent::answered_429(&err), "{err:?}");
     }
 
     /// #369: OpenRouter routes to an upstream provider per request, and one without tool calling
@@ -1464,8 +1543,8 @@ mod tests {
         use crate::model::{Effort, ToolDef, TurnRequest};
         let tools = [ToolDef { name: "look".into(), description: "d".into(), schema: json!({"type": "object"}) }];
         let messages = [Msg::user_text("hi")];
-        let with_tools = TurnRequest { system: "S", messages: &messages, tools: &tools, effort: Effort::Low, max_tokens: 100 };
-        let without = TurnRequest { system: "S", messages: &messages, tools: &[], effort: Effort::Low, max_tokens: 100 };
+        let with_tools = TurnRequest { system: "S", messages: &messages, tools: &tools, effort: Effort::Low, max_tokens: 100, tag: Default::default() };
+        let without = TurnRequest { system: "S", messages: &messages, tools: &[], effort: Effort::Low, max_tokens: 100, tag: Default::default() };
         let router = OpenAi::openrouter(None, "k".into(), "moonshotai/kimi-k3");
         assert_eq!(router.body(&with_tools)["provider"], json!({"require_parameters": true}));
         assert!(router.body(&without).get("provider").is_none(), "nothing to require without tools");
@@ -1506,7 +1585,7 @@ mod tests {
         };
         let msgs = vec![Msg::user_text("q"), assistant, results];
         let tools = vec![ToolDef { name: "t".into(), description: "d".into(), schema: json!({"type":"object"}) }];
-        let b = local.body(&TurnRequest { system: "S", messages: &msgs, tools: &tools, effort: Effort::Low, max_tokens: 100 });
+        let b = local.body(&TurnRequest { system: "S", messages: &msgs, tools: &tools, effort: Effort::Low, max_tokens: 100, tag: Default::default() });
         let m = b["messages"].as_array().unwrap();
         assert_eq!(m[0]["role"], "system");
         assert_eq!(m[2]["tool_calls"][0]["function"]["arguments"], "{\"a\":1}");
@@ -1516,7 +1595,7 @@ mod tests {
         assert_eq!(b["tool_choice"], "auto");
         let mut react = local.clone();
         react.react = true;
-        let b = react.body(&TurnRequest { system: "S", messages: &msgs, tools: &tools, effort: Effort::Low, max_tokens: 100 });
+        let b = react.body(&TurnRequest { system: "S", messages: &msgs, tools: &tools, effort: Effort::Low, max_tokens: 100, tag: Default::default() });
         assert!(b.get("tools").is_none());
         assert!(b["messages"][0]["content"].as_str().unwrap().contains("Action Input:"));
         // A call made natively before the switch is sent as the protocol's lines, never as an empty
@@ -1587,7 +1666,7 @@ mod tests {
         let mut o = OpenAi::compatible("Kimi", "http://127.0.0.1:9", Some("sk-test".into()), "kimi");
         o.react = true;
         let msgs = [user("first"), blank, user("second")];
-        let b = o.body(&TurnRequest { system: "s", messages: &msgs, tools: &[], effort: Effort::Low, max_tokens: 100 });
+        let b = o.body(&TurnRequest { system: "s", messages: &msgs, tools: &[], effort: Effort::Low, max_tokens: 100, tag: Default::default() });
         assert_eq!(b["messages"].as_array().map(Vec::len), Some(2), "system, then the joined user turn");
         let wire = b["messages"].as_array().unwrap();
         assert!(wire.iter().all(|m| m["role"] != "assistant"), "{wire:?}");
@@ -1624,7 +1703,7 @@ mod tests {
     fn dropped_empty_assistant_merges_adjacent_user_text_messages() {
         let client = OpenAi::compatible("test", "http://127.0.0.1", None, "test-model");
         let msgs = vec![Msg::user_text("First instruction"), Msg { role: Speaker::Assistant, blocks: vec![] }, Msg::user_text("Second instruction")];
-        let b = client.body(&TurnRequest { system: "S", messages: &msgs, tools: &[], effort: Effort::Low, max_tokens: 100 });
+        let b = client.body(&TurnRequest { system: "S", messages: &msgs, tools: &[], effort: Effort::Low, max_tokens: 100, tag: Default::default() });
         let m = b["messages"].as_array().unwrap();
         assert_eq!(m.len(), 2, "system + 1 merged user message expected, got: {m:?}");
         assert_eq!(m[0]["role"], "system");
@@ -1640,7 +1719,7 @@ mod tests {
             Msg { role: Speaker::Assistant, blocks: vec![Block::Text { text: "Acknowledged".into() }] },
             Msg::user_text("Second instruction"),
         ];
-        let b = client.body(&TurnRequest { system: "S", messages: &msgs, tools: &[], effort: Effort::Low, max_tokens: 100 });
+        let b = client.body(&TurnRequest { system: "S", messages: &msgs, tools: &[], effort: Effort::Low, max_tokens: 100, tag: Default::default() });
         let m = b["messages"].as_array().unwrap();
         assert_eq!(m.len(), 4, "system + user + assistant + user expected: {m:?}");
         assert_eq!(m[1]["content"], "First instruction");
@@ -1652,7 +1731,7 @@ mod tests {
     fn adjacent_user_messages_without_dropped_assistant_stay_separate() {
         let client = OpenAi::compatible("test", "http://127.0.0.1", None, "test-model");
         let msgs = vec![Msg::user_text("First instruction"), Msg::user_text("Second instruction")];
-        let b = client.body(&TurnRequest { system: "S", messages: &msgs, tools: &[], effort: Effort::Low, max_tokens: 100 });
+        let b = client.body(&TurnRequest { system: "S", messages: &msgs, tools: &[], effort: Effort::Low, max_tokens: 100, tag: Default::default() });
         let m = b["messages"].as_array().unwrap();
         assert_eq!(m.len(), 3, "system + 2 separate user messages expected: {m:?}");
         assert_eq!(m[1]["content"], "First instruction");

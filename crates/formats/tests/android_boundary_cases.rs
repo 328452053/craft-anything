@@ -32,7 +32,7 @@ fn arsc_rejects_wrong_root_chunk_type_and_short_header() {
 
 #[test]
 fn arsc_respects_max_entries_limit() {
-    let table = arsc::parse(&fx::resources_arsc(), arsc::Limits { max_entries: 1 }).unwrap();
+    let table = arsc::parse(&fx::resources_arsc(), arsc::Limits { max_entries: 1, ..arsc::Limits::default() }).unwrap();
     assert!(table.truncated);
     assert_eq!(table.entries.len(), 1);
 }

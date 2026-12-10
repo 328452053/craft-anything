@@ -600,7 +600,11 @@ pub fn inventory(p: &Places) -> Inventory {
     if let Some(cargo) = p.use_path.then(|| craft_anything_platform::which("cargo")).flatten() {
         engines.push(Installed { builder: Builder::Rust, version: String::new(), program: cargo });
     }
-    engines.sort_by(|a, b| (a.builder as u8).cmp(&(b.builder as u8)).then_with(|| version_key(&b.version).cmp(&version_key(&a.version))));
+    // Unity's own editor before a Tuanjie one of any version: a Unity project needs no switch (#2788).
+    let tuanjie = |i: &Installed| i.program.file_name().is_some_and(|n| n.eq_ignore_ascii_case("Tuanjie.exe"));
+    engines.sort_by(|a, b| {
+        (a.builder as u8).cmp(&(b.builder as u8)).then_with(|| tuanjie(a).cmp(&tuanjie(b))).then_with(|| version_key(&b.version).cmp(&version_key(&a.version)))
+    });
     engines.dedup_by(|a, b| a.program == b.program);
     let cpp_tools = cpp_tools(p, engines.iter().find(|i| i.builder == Builder::Unreal));
     let first = |paths: Vec<PathBuf>| paths.into_iter().find(|x| x.exists());
@@ -631,6 +635,8 @@ fn subdirs(dir: &Path) -> Vec<PathBuf> {
 
 fn unity_editors(p: &Places) -> Vec<Installed> {
     let mut roots: Vec<PathBuf> = p.program_files.iter().map(|pf| pf.join("Unity/Hub/Editor")).collect();
+    // Tuanjie, an editor built on Unity 2022 LTS, installs the same way from its own Hub (#2788).
+    roots.extend(p.program_files.iter().map(|pf| pf.join("Tuanjie/Hub/Editor")));
     roots.extend(p.applications.iter().map(|a| a.join("Unity/Hub/Editor")));
     roots.extend(p.home.iter().map(|h| h.join("Unity/Hub/Editor")));
     // Unity Hub's own folder: under %APPDATA% on Windows, under the home folder elsewhere.
@@ -656,7 +662,7 @@ fn unity_editors(p: &Places) -> Vec<Installed> {
             }
         }
     }
-    let exes = ["Editor/Unity.exe", "Unity.app/Contents/MacOS/Unity", "Editor/Unity"];
+    let exes = ["Editor/Unity.exe", "Unity.app/Contents/MacOS/Unity", "Editor/Unity", "Editor/Tuanjie.exe"];
     found.extend(roots.iter().flat_map(|r| subdirs(r)).filter_map(|dir| {
         let program = exes.iter().map(|e| dir.join(e)).find(|e| e.is_file())?;
         let version = dir.file_name()?.to_string_lossy().into_owned();
@@ -1248,6 +1254,21 @@ mod tests {
         touch(&pf, "Microsoft Visual Studio/2022/Community/VC/Tools/MSVC/14.40/bin/Hostx64/x64/cl.exe", b"");
         assert!(inventory(&p).ready(Builder::Unreal));
         assert!(!inv.ready(Builder::Rust), "PATH isn't searched here");
+    }
+
+    #[test]
+    fn finds_a_tuanjie_editor_without_unity() {
+        let d = tempfile::tempdir().unwrap();
+        let pf = d.path().join("pf");
+        touch(&pf, "Tuanjie/Hub/Editor/2022.3.62t18/Editor/Tuanjie.exe", b"");
+        let p = Places { program_files: vec![pf.clone()], store: d.path().join("store"), ..Default::default() };
+        let inv = inventory(&p);
+        let best = inv.best(Builder::Unity).unwrap();
+        assert_eq!(best.version, "2022.3.62t18");
+        assert!(best.program.ends_with("Editor/Tuanjie.exe"));
+        // Beside a Unity editor, Unity's is used even when Tuanjie's version reads as newer.
+        touch(&pf, "Unity/Hub/Editor/2022.3.62f1/Editor/Unity.exe", b"");
+        assert!(inventory(&p).best(Builder::Unity).unwrap().program.ends_with("Editor/Unity.exe"));
     }
 
     #[test]

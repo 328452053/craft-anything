@@ -8,9 +8,11 @@
 
 use crate::inbox::Inbox;
 use crate::tool::{Ctx, Effects, Requires, ToolOutput, ToolSpec, Toolset, parse_params, schema_of};
-use crate::tools::interaction_tools::{Verdict, ask_approval, inbox, inside, resolve, workspace_of};
-use crate::workspace::{AssetRecord, Workspace};
-use craft_anything_engines::assets::{AssetProvider, AssetProviders, AssetRequest, Catalogue, Generated, ImageModel, Shape, about_usd, comfyui, fal, usd};
+use crate::tools::interaction_tools::{Verdict, ask_approval, inbox, inside, really_inside, resolve, workspace_of};
+use crate::workspace::{AssetRecord, OWN_NAMES, Workspace, real_path};
+use craft_anything_engines::assets::{
+    AssetProvider, AssetProviders, AssetRequest, BILLED, Catalogue, Generated, ImageModel, Shape, about_usd, comfyui, fal, usd,
+};
 use craft_anything_evidence::{ErrorCode, ToolError};
 use schemars::JsonSchema;
 use serde::Deserialize;
@@ -198,11 +200,46 @@ fn save_path(ws: &Workspace, save_as: &str, ext: &str) -> Result<(PathBuf, Strin
     // Paths given from the workspace ("app/Assets/x.glb") mean the same place.
     let rel = save_as.trim().trim_start_matches("./").trim_start_matches("app/").trim_start_matches("app\\");
     let path = resolve(&app, rel).filter(|p| inside(&app, p) && *p != app).ok_or_else(|| ToolError::invalid("save_as must be a file path inside app/"))?;
+    // Windows drops a trailing dot or space, reads ':' as a data stream and NAME~1 as a short
+    // name, so such a part can reach another file by another spelling. Refused everywhere, since
+    // projects move between machines.
+    let short_name = |part: &str| part.split('~').skip(1).any(|after| after.starts_with(|c: char| c.is_ascii_digit()));
+    let parts = path.strip_prefix(&app).unwrap_or(&path).components().map(|c| c.as_os_str().to_string_lossy().into_owned()).collect::<Vec<_>>();
+    if parts.iter().any(|part| part.ends_with(['.', ' ']) || part.contains(':') || short_name(part)) {
+        return Err(ToolError::invalid(
+            "save_as must use plain names: no part may end in a dot or space, contain ':' or look like a short name such as NAME~1",
+        ));
+    }
+    // Where the file system really puts it: a link must not lead out of app/, nor app/ out of the project.
+    if !really_inside(&app, &path) || !really_inside(&ws.root, &app) {
+        return Err(ToolError::invalid("save_as leads outside app/ through a link; save it somewhere else inside app/"));
+    }
+    if is_record(ws, &path) {
+        return Err(ToolError::invalid("save_as must not be one of Craft Anything's own records; save it in a folder of the app such as Assets/"));
+    }
+    if path.is_dir() {
+        return Err(ToolError::invalid(format!("save_as names a folder; give a file path inside it ending in .{ext}")));
+    }
     if !path.extension().is_some_and(|e| e.eq_ignore_ascii_case(ext)) {
         return Err(ToolError::invalid(format!("save_as must end in .{ext}")));
     }
     let shown = path.strip_prefix(&app).unwrap_or(&path).display().to_string().replace('\\', "/");
     Ok((path, shown))
+}
+
+/// One of Craft Anything's own records (which sit beside the person's files when the app is the
+/// project folder): as [`Workspace::is_own_record`] finds them, or named in another letter case,
+/// as written or where links really take it, since macOS and Windows ignore case.
+fn is_record(ws: &Workspace, path: &Path) -> bool {
+    // Equal by lower- or upper-case mapping, so "Reference" and "attachmentſ" meet their records too.
+    let same = |a: &str, b: &str| a.to_lowercase() == b.to_lowercase() || a.to_uppercase() == b.to_uppercase();
+    let named = |root: &Path, p: &Path| {
+        p.strip_prefix(root).ok().and_then(|r| r.components().next()).is_some_and(|first| {
+            let first = first.as_os_str().to_string_lossy();
+            OWN_NAMES.iter().filter(|n| **n != "checks").any(|n| same(n, &first))
+        })
+    };
+    ws.is_own_record(path) || named(&ws.root, path) || matches!((real_path(&ws.root), real_path(path)), (Some(root), Some(p)) if named(&root, &p))
 }
 
 /// Go ahead if this stays within the budget, else ask the person (unless they said "always").
@@ -260,6 +297,30 @@ fn keep(ws: &Workspace, path: &Path, rel: &str, kind: &str, made_from: &str, g: 
     })
 }
 
+/// A generation that failed after the service made it or may have (`details.billed`): its estimate
+/// is listed with no file, so the budget counts what may have been charged. The generation's error
+/// stays the error; if the listing can't be written, it says the budget doesn't count the charge.
+fn charge_if_billed(ws: &Workspace, kind: &str, made_from: &str, estimate: f64, mut e: ToolError) -> ToolError {
+    let billed = e.details.as_ref().and_then(|d| d.get(BILLED)).and_then(Value::as_str);
+    if matches!(billed, Some("yes" | "maybe"))
+        && let Err(not_listed) = ws.record_asset(AssetRecord {
+            file: String::new(),
+            kind: kind.into(),
+            prompt: made_from.chars().take(1000).collect(),
+            cost_usd: estimate,
+            at_ms: crate::inbox::now_ms(),
+        })
+    {
+        e.message = format!(
+            "{} Its estimated cost ({}) couldn't be counted against the project's asset budget: {}",
+            e.message.trim_end(),
+            usd(estimate),
+            not_listed.message
+        );
+    }
+    e
+}
+
 fn summary(ws: &Workspace, saved: &str, cost: f64, extra: Value) -> ToolOutput {
     let spent = ws.assets_spent();
     let mut v =
@@ -296,9 +357,10 @@ fn assets_image_generate(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOutput,
     let req = AssetRequest::Image { model, prompt, shape };
     let provider = j.providers.for_request(&req)?;
     let key = j.key(provider.as_ref())?;
-    within_budget(ctx, &j.inbox, &mut j.ws, provider.estimate(&req)?)?;
+    let estimate = provider.estimate(&req)?;
+    within_budget(ctx, &j.inbox, &mut j.ws, estimate)?;
     ctx.report(None, "Making a picture…");
-    let g = provider.generate(&key, &req)?;
+    let g = provider.generate(&key, &req).map_err(|e| charge_if_billed(&j.ws, "image", prompt, estimate, e))?;
     keep(&j.ws, &path, &rel, "image", prompt, &g)?;
     Ok(summary(&j.ws, &rel, g.cost_usd, json!({})))
 }
@@ -321,7 +383,8 @@ fn assets_model_generate(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOutput,
     let model_req = AssetRequest::Model3d { model, image_url: "", textured, faces };
     let provider = j.providers.for_request(&model_req)?;
     let key = j.key(provider.as_ref())?;
-    let mut estimate = provider.estimate(&model_req)?;
+    let model_estimate = provider.estimate(&model_req)?;
+    let mut estimate = model_estimate;
     // From a prompt, a picture is made first: with the picture model chosen in Settings.
     let mut picture_maker = None;
     if from_prompt {
@@ -330,10 +393,14 @@ fn assets_model_generate(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOutput,
         let picture_req = AssetRequest::Image { model: image_model, prompt: &p.prompt, shape: Shape::Square };
         let picture_provider = j.providers.for_request(&picture_req)?;
         let picture_key = j.key(picture_provider.as_ref())?;
-        estimate += picture_provider.estimate(&picture_req)?;
-        picture_maker = Some((image_model, picture_provider, picture_key));
+        let picture_estimate = picture_provider.estimate(&picture_req)?;
+        estimate += picture_estimate;
+        picture_maker = Some((image_model, picture_provider, picture_key, picture_estimate));
     }
     let source = if from_prompt { None } else { Some(image_source(&j.ws, image)?) };
+    // Where the picture goes is checked before it is paid for, not after.
+    let picture_place =
+        if from_prompt { Some(save_path(&j.ws, &format!("{}.png", rel.trim_end_matches(".glb").trim_end_matches(".GLB")), "png")?) } else { None };
     within_budget(ctx, &j.inbox, &mut j.ws, estimate)?;
     let mut cost = 0.0;
     let mut picture = Value::Null;
@@ -341,14 +408,17 @@ fn assets_model_generate(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOutput,
         Some(src) => (src, format!("from {image}")),
         None => {
             let prompt = prompt_ok(&p.prompt).map_err(|_| ToolError::invalid("give a prompt (what to make) or an image to make it from"))?;
-            let (image_model, picture_provider, picture_key) = picture_maker.ok_or_else(|| ToolError::internal("no picture model was chosen"))?;
+            let (image_model, picture_provider, picture_key, picture_estimate) =
+                picture_maker.ok_or_else(|| ToolError::internal("no picture model was chosen"))?;
             ctx.report(None, "Making a picture of it first…");
             // Image-to-3D works best from one whole object on a plain background.
             let described = format!(
                 "{prompt}. One whole object, centred and fully in view, on a plain light-grey background, soft even lighting, three-quarter view, no text."
             );
-            let g = picture_provider.generate(&picture_key, &AssetRequest::Image { model: image_model, prompt: &described, shape: Shape::Square })?;
-            let (pic_path, pic_rel) = save_path(&j.ws, &format!("{}.png", rel.trim_end_matches(".glb").trim_end_matches(".GLB")), "png")?;
+            let g = picture_provider
+                .generate(&picture_key, &AssetRequest::Image { model: image_model, prompt: &described, shape: Shape::Square })
+                .map_err(|e| charge_if_billed(&j.ws, "image", prompt, picture_estimate, e))?;
+            let (pic_path, pic_rel) = picture_place.ok_or_else(|| ToolError::internal("no place was chosen for the picture"))?;
             keep(&j.ws, &pic_path, &pic_rel, "image", prompt, &g)?;
             cost += g.cost_usd;
             picture = Value::String(pic_rel);
@@ -356,7 +426,9 @@ fn assets_model_generate(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOutput,
         }
     };
     ctx.report(None, "Turning it into a 3D model (a minute or two)…");
-    let g = provider.generate(&key, &AssetRequest::Model3d { model, image_url: &url, textured, faces }).map_err(|e| model_failed_after_picture(e, &picture))?;
+    let g = provider
+        .generate(&key, &AssetRequest::Model3d { model, image_url: &url, textured, faces })
+        .map_err(|e| model_failed_after_picture(charge_if_billed(&j.ws, "model", &made_from, model_estimate, e), &picture))?;
     keep(&j.ws, &path, &rel, "model", &made_from, &g)?;
     cost += g.cost_usd;
     Ok(summary(&j.ws, &rel, cost, json!({"picture": picture, "textured": textured, "faces": faces})))
@@ -369,7 +441,7 @@ fn image_source(ws: &Workspace, image: &str) -> Result<String, ToolError> {
         return Ok(image.to_string());
     }
     let path = resolve(&ws.root, image)
-        .filter(|p| inside(&ws.root, p))
+        .filter(|p| inside(&ws.root, p) && really_inside(&ws.root, p))
         .ok_or_else(|| ToolError::invalid("image must be a web address or a picture inside the project"))?;
     let media = match path.extension().and_then(|e| e.to_str()).map(str::to_ascii_lowercase).as_deref() {
         Some("png") => "image/png",
@@ -411,6 +483,42 @@ mod tests {
         assert!(save_path(&w, "../../evil.glb", "glb").is_err(), "nothing outside app/");
         assert!(image_source(&w, "../../../secret.png").is_err(), "pictures come from the project or the web");
         assert_eq!(image_source(&w, "https://v3.fal.media/x.png").unwrap(), "https://v3.fal.media/x.png");
+    }
+
+    /// The builder's path is untrusted: another spelling of a name (as Windows reads it), a
+    /// record in another letter case or an existing folder is refused; plain new paths still work.
+    #[test]
+    fn no_other_spelling_record_or_folder() {
+        let (_d, w) = ws();
+        for alias in ["Assets./sky.png", "Assets /sky.png", "sky.png:hidden.png", "REFERE~1/sky.png"] {
+            assert!(save_path(&w, alias, "png").is_err(), "{alias}");
+        }
+        std::fs::create_dir_all(w.app_dir().join("Assets/sky.png")).unwrap();
+        assert!(save_path(&w, "Assets/sky.png", "png").is_err(), "an existing folder isn't a file");
+        for plain in ["Assets/new/deeper/sky~a.png", "Assets/v1.2/sky.png"] {
+            assert!(save_path(&w, plain, "png").is_ok(), "{plain}");
+        }
+        // The app is the project folder: Craft Anything's records sit beside it.
+        let d = tempfile::tempdir().unwrap();
+        std::fs::write(d.path().join("index.html"), "<p>hi</p>").unwrap();
+        let w = Workspace::create_at(d.path(), "Site", "x", TargetRef::None, Some(crate::workspace::ExistingFiles::Edit)).unwrap();
+        for record in ["Reference/x.png", "attachmentſ/x.png"] {
+            assert!(save_path(&w, record, "png").is_err(), "{record}");
+        }
+        assert!(save_path(&w, "images/x.png", "png").is_ok(), "the person's own folders are fine");
+    }
+
+    /// A link inside the project can't take a save out of app/ or a picture read out of the project.
+    #[cfg(unix)]
+    #[test]
+    fn links_out_are_refused() {
+        let (_d, w) = ws();
+        let outside = tempfile::tempdir().unwrap();
+        std::fs::write(outside.path().join("secret.png"), b"\x89PNG").unwrap();
+        std::fs::create_dir_all(w.app_dir()).unwrap();
+        std::os::unix::fs::symlink(outside.path(), w.app_dir().join("out")).unwrap();
+        assert!(save_path(&w, "out/x.png", "png").is_err(), "a link in app/ that leads out");
+        assert!(image_source(&w, "app/out/secret.png").is_err(), "a picture through a link out of the project");
     }
 
     #[test]
@@ -528,6 +636,73 @@ mod tests {
         assert!(w.app_dir().join("Assets/crate.png").exists(), "the picture is still saved");
         assert!(!w.app_dir().join("Assets/crate.glb").exists(), "the model wasn't saved");
         assert_eq!(w.assets().len(), 1, "only the picture was paid for");
+    }
+
+    /// Fails every generation as fal does after the request may have reached it (`maybe`) or after
+    /// the file was made and couldn't be fetched (`yes`).
+    struct Billed(&'static str);
+
+    impl craft_anything_engines::assets::AssetProvider for Billed {
+        fn id(&self) -> &'static str {
+            "fal"
+        }
+        fn name(&self) -> &'static str {
+            "billed"
+        }
+        fn generate(&self, _key: &str, _req: &AssetRequest) -> Result<Generated, ToolError> {
+            Err(ToolError::new(ErrorCode::TimedOut, "fal.ai didn't answer in time. The generation may already be running and billed.")
+                .with_details(json!({BILLED: self.0})))
+        }
+    }
+
+    /// A generation fal may have charged for counts against the budget though nothing was saved,
+    /// so the builder can't keep spending past it on failures; a failure before anything was sent
+    /// (a rate limit, above) still costs nothing.
+    #[test]
+    fn a_generation_that_may_have_been_billed_counts_against_the_budget() {
+        for (how, call, params) in [
+            ("maybe", "assets_image_generate", json!({"prompt": "a sky", "save_as": "Assets/sky.png"})),
+            ("yes", "assets_image_generate", json!({"prompt": "a sky", "save_as": "Assets/sky.png"})),
+            ("maybe", "assets_model_generate", json!({"prompt": "a crate", "save_as": "Assets/crate.glb"})),
+        ] {
+            let (_d, w) = ws();
+            let mut providers = AssetProviders::built_in();
+            providers.register(std::sync::Arc::new(Billed(how)));
+            let mut session = crate::testing::session();
+            session.settings.assets.image_model = Some("flux-schnell".into());
+            let e = crate::Engine::new(session);
+            e.session().ext.insert(std::sync::Arc::new(InboxDir(w.inbox_dir())));
+            e.session().ext.insert(std::sync::Arc::new(AssetKeys([("fal".to_string(), "k-1".to_string())].into())));
+            e.session().ext.insert(std::sync::Arc::new(providers));
+            let err = e.call(call, params, crate::CallOptions::new(crate::Caller::Mcp)).err().unwrap();
+            assert_eq!(err.code, ErrorCode::TimedOut, "the error is passed on as it came: {err:?}");
+            assert!(w.assets_spent() > 0.0, "{how} {call}: the estimate is counted");
+            assert!(w.assets().iter().all(|a| a.file.is_empty()), "nothing was saved, so no file is named");
+            assert!(!w.app_dir().join("Assets").exists() || std::fs::read_dir(w.app_dir().join("Assets")).unwrap().next().is_none());
+        }
+    }
+
+    /// A charge that can't be written to the asset list is still reported, with the provider's error
+    /// kept as the error, so nobody is told the budget covers it.
+    #[test]
+    fn a_charge_that_cannot_be_listed_says_so() {
+        let (_d, w) = ws();
+        // A folder where the list goes makes every write fail.
+        std::fs::create_dir_all(w.root.join("assets.json")).unwrap();
+        let mut providers = AssetProviders::built_in();
+        providers.register(std::sync::Arc::new(Billed("yes")));
+        let mut session = crate::testing::session();
+        session.settings.assets.image_model = Some("flux-schnell".into());
+        let e = crate::Engine::new(session);
+        e.session().ext.insert(std::sync::Arc::new(InboxDir(w.inbox_dir())));
+        e.session().ext.insert(std::sync::Arc::new(AssetKeys([("fal".to_string(), "k-1".to_string())].into())));
+        e.session().ext.insert(std::sync::Arc::new(providers));
+        let err = e
+            .call("assets_image_generate", json!({"prompt": "a sky", "save_as": "Assets/sky.png"}), crate::CallOptions::new(crate::Caller::Mcp))
+            .err()
+            .unwrap();
+        assert_eq!(err.code, ErrorCode::TimedOut, "the provider's error is kept: {err:?}");
+        assert!(err.message.contains("couldn't be counted against the project's asset budget"), "{err:?}");
     }
 
     /// A rate limit before any picture is saved keeps the normal retry guidance.

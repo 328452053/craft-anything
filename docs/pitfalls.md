@@ -357,6 +357,13 @@ browser outlived the CLI (the job isn't killed when closed) and held the shell's
 the command hung and old browsers piled up. Start programs that hand off with `.hands_off()`, and
 after a live run check that the command returned and nothing it started is still running.
 
+**A started program held our caller's pipe whatever its stdio was.** On Windows, std starts every
+child with handle inheritance on and no handle list, so the child inherits every inheritable
+handle we hold, including the output pipes our caller gave us, even when its own stdio is null or a
+log file; `project_play` left a game running and the CLI's command didn't return until it closed
+(#207). The CLI and the desktop app clear the inherit flag on their standard handles at start
+(`win_handles`); std still gives a child meant to share our output its own copy.
+
 **A live browser test that died on a line about crashpad.** On Ubuntu with
 `kernel.apparmor_restrict_unprivileged_userns=1`, a Chromium that has no AppArmor profile (Playwright's
 copy, Chrome for Testing) can't build its sandbox and exits at once; the only stderr line we kept was a
@@ -514,6 +521,15 @@ upstream #10687). Our `[patch]` of wgpu-hal probes the compiler (`vendor/wgpu-ha
 The advice on a lost device named `CRAFT_ANYTHING_RENDERER`, which only Windows reads: check that
 advice names only settings the platform actually reads. Not run on the reporter's Mac.
 
+**Indirect-call validation compute shaders failing on older Intel Macs.** `egui-wgpu` uses
+`wgpu::InstanceFlags::from_build_config()`, which turns on `VALIDATION_INDIRECT_CALL` even in
+release builds. `wgpu-core` then compiles internal indirect-validation compute pipelines at device
+creation; on older Intel Macs the Metal compiler aborts with `Compiler encountered an internal
+error` and loses the device before the window opens (#2752). Turn off wgpu features the app never
+uses rather than paying for them at device creation (`egui-wgpu` only draws indexed triangles), and
+apply `.with_env()` afterwards so `WGPU_VALIDATION_INDIRECT_CALL=1` still opts back in. Not run on
+the reporter's Mac.
+
 **A Mac app that couldn't find Claude Code, and offered a GitHub key instead.** An app opened from
 the Dock gets the system's short `PATH`, not the shell's, so `claude` in `~/.local/bin` wasn't
 found; "Built by" then fell back to "Claude Code on github.com-work", an `~/.ssh/config` alias
@@ -581,6 +597,16 @@ reads files itself (`pending`, `secrets`, `layers`, `locks`, `tools --check`…)
 at the wrong tree (the cargo commands `ci` runs use the folder they're started in). Give every
 worktree its own `CARGO_TARGET_DIR`, and rebuild `xtask` (or delete it from `target/`) after
 sharing one.
+
+**A window moved from outside waits for its program.** A helper lowered each new window of a
+check's program to the bottom, and the window still sat on top for half a second: `SetWindowPos`
+on another program's window waits for that program's UI thread, which was busy starting its
+graphics device while the window already showed. The PowerShell steps around it hid this at first
+(`Get-Process` takes half a second the first time; the console reader's `ReadLineAsync` blocks in
+Windows PowerShell). Time a helper against the real program with a timeline, not a start-to-end
+check; queue moves of another program's window (`SWP_ASYNCWINDOWPOS`) and act on a window whose
+program answers (the person's) when it can't wait; keep a helper's work in compiled code once it's
+ready.
 
 **A helper stopped only by a destructor.** The keep-awake helper was stopped when its guard was
 dropped; closing the desktop app during a build ended the process without dropping it, and the
@@ -905,6 +931,16 @@ ones for another target out so their libraries aren't taken for installed. `targ
 the empty string (macOS, for one), and `target_abi` names the ABI (`""` on most targets, `eabihf`
 or `eabi` on embedded ones, `macabi` for Mac Catalyst); read both as known keys so an ABI-gated
 library counts.
+
+**A Cargo binary layout the program picker didn't read.** The picker knew `[[bin]]` and
+`src/main.rs` but not Cargo's `src/bin/*.rs` or `src/bin/*/main.rs` discovery. With a shared
+target directory the unnamed fallback only looks inside the app, so a `src/bin`-only app had no
+program to start. Read the layout Cargo does, and stop at `autobins = false`; a manifest field
+that turns discovery off must turn it off in the picker too, while an explicit `[[bin]]` still
+counts. A bounded `src/bin` read must report when it stopped early or an entry failed: when none
+of the names it read has a build, the project's own target folder may hold the program whose name
+it didn't read. A workspace member glob or member manifest must report a failed read too: an
+unread member list leaves the names incomplete, so the own-target fallback still applies.
 
 **More than one way to build the engine.** The CLI's `commands` listing built its own engine
 from default settings, so it missed the plugins (and the person's settings) every other command
@@ -1249,6 +1285,14 @@ spaces, a link swapped before a `cd`, ordinary separator deletes, a shell name a
 unexpanded `$VAR`/`%VAR%` target, a `CDPATH` assignment, an attached `&`, a grouped command, a
 relative delete after each mover, and each spelling of `cd` and of the delete command.
 
+**A lexical check on an untrusted path.** The asset tools checked a builder's `save_as` (and a
+picture to read) only with `resolve` and `inside`, which compare text: a link inside app/ led out
+of it, `Reference/x.png` reached the project's `reference/` on macOS and Windows, and Windows reads
+`reference./`, `x.png:stream` and `REFERE~1` as other spellings of a name. For a path a builder or
+agent gives, also compare real paths (`real_path`, `really_inside`), compare Craft Anything's own
+names ignoring case, and refuse parts that end in a dot or space, contain `:` or look like a short
+name, on every system.
+
 **A filter written for one kind of text, run on another.** The stand-in's secret scan was written for
 API answers, then also ran on recorded scripts: `this.token=t` became `[dropped]` and the scripts
 broke, and "Basic Membership" lost a word. It also tested whole tokens, so a secret inside a URL or
@@ -1300,8 +1344,32 @@ any session lock is held (`AiHub::ensure_session_id`), and test a restart keeps 
 
 ## Agent tooling
 
+**A tool that loosens what the person allows took any caller's word.** `project_approvals_set`
+refused an agent's loosening, but `project_inbox_answer`, `project_assets_budget` and
+`project_assets_allow` didn't, and a CLI a builder ran honoured `--allow-run`: a builder could
+approve its own publish, spend past its budget or run code without the person. A tool that
+changes what the person allows must check `ctx.caller` and let `Mcp` and `Agent` only tighten
+it; a CLI flag that grants consent must do nothing under `CRAFT_ANYTHING_AGENT`. Test both
+callers and the person.
+
 **Shared CLI efforts reached Claude unchanged.** Keep CLI-only levels available for agents, but
 normalize at the provider boundary; test serialized requests for known and unknown model families.
+
+**A coding agent's own CLI could leave its run's Clean room.** The app gave an agent's tool server
+the run's mode, but `CRAFT_ANYTHING_AGENT` only said "an agent", so the agent could run
+`craft-anything-cli --deep` itself (or `mcp --deep`) and read the original. A mode the person
+chose must travel with everything the agent can start: the variable carries the run's mode, the
+CLI decides it in one place (`cli_run_mode`), and an unknown value takes the strict side. Test
+the flag before and after the tool name, `mcp`, and an older app's value. This holds only for a
+CLI that reads the variable: an agent on another computer may find an older CLI there (releases
+up to 0.5.0 don't read it), and that one still takes `--deep`.
+
+**Two worktrees sharing one `CARGO_TARGET_DIR` gave a false compile error.** Both checkouts build
+the same crates under the same names, so the one that built last leaves its copy, and the other
+sees it as fresh: an import that exists in the source was "unresolved". Give each worktree its own
+target folder, or touch the crate's `lib.rs` after switching. A piped test run can also wait
+forever on Windows when the test leaves a helper process holding the pipe: send the output to a
+file and read that.
 
 **A sender could exceed its MCP receiver's target limit.** Bound the handoff to the receiver's
 accepted count and retain the active target; test the boundary, truncation order and remote mode.

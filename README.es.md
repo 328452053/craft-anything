@@ -261,7 +261,6 @@ solo lo saca de la lista.
 >   solo contra sustitutos.
 > - **Publicado:** hay releases públicos con instaladores para Windows, macOS, Linux y FreeBSD en la
 >   [página de Releases](https://github.com/storytold/craft-anything/releases); siguen siendo alfa.
-> - **Siguiente:** el plan gestionado.
 >
 > [docs/STATUS.md](docs/STATUS.md) tiene el detalle y cómo se comprobó cada parte,
 > [docs/tool-status.md](docs/tool-status.md) la lista herramienta por herramienta, y

@@ -251,7 +251,6 @@ in altre cartelle; rimuoverne uno lo toglie soltanto dall'elenco.
 >   dell'engine testati soltanto con stand-in.
 > - **Rilasciato:** sulla [pagina delle release](https://github.com/storytold/craft-anything/releases) sono
 >   pubblicate versioni con installer per Windows, macOS, Linux e FreeBSD; sono ancora alpha.
-> - **In arrivo:** il managed tier.
 >
 > [docs/STATUS.md](docs/STATUS.md) descrive i dettagli e come è stata verificata ogni parte,
 > [docs/tool-status.md](docs/tool-status.md) contiene la checklist per ciascun tool e

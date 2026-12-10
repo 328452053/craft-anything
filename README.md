@@ -249,7 +249,6 @@ only takes it off the list.
 > - **Released:** public releases with installers for Windows, macOS, Linux and FreeBSD are
 >   published on the [Releases page](https://github.com/storytold/craft-anything/releases); they are
 >   still alpha.
-> - **Next:** the managed tier.
 >
 > [docs/STATUS.md](docs/STATUS.md) has the detail and how each part was checked,
 > [docs/tool-status.md](docs/tool-status.md) the tool-by-tool checklist, and
@@ -287,14 +286,28 @@ Installers and executables are code-signed. The portable zip keeps its settings 
 | Build | File | Notes |
 |---|---|---|
 | App, universal (Apple silicon + Intel) | `craft-anything-<ver>-macos-universal.dmg` | Signed and notarized |
-| Command-line tool, universal | `craft-anything-cli-<ver>-macos-universal.zip` | Signed and notarized; see below if macOS blocks it |
+| Command-line tool, universal | `craft-anything-cli-<ver>-macos-universal.zip` | Signed and notarized; needs an online check, so prefer the copy inside the app (below) |
 
 Versions after 0.2.0 include the command-line tool in the app, so builds don't need the separate
-zip. You only need it to use the command line without the app.
+zip. To use the command line, link to the copy inside the app. It is covered by the app's own
+notarization, so macOS opens it without an online check:
 
-A browser download of the zip can stop with "Apple could not verify craft-anything-cli" (a lone
-program can't carry its notarization with it, so macOS has to look it up online). A download from
-the terminal isn't checked this way, so use this instead:
+```sh
+mkdir -p ~/.local/bin
+ln -sf "/Applications/Craft Anything.app/Contents/MacOS/craft-anything-cli" ~/.local/bin/craft-anything-cli
+~/.local/bin/craft-anything-cli --version
+```
+
+This expects the app in `/Applications`; if yours is somewhere else, put that path in
+the command (write your home folder as `$HOME`, as in `"$HOME/Applications/Craft Anything.app/…"`:
+`~` isn't expanded inside quotes). `ln -sf` replaces a `craft-anything-cli` already at `~/.local/bin`, such as one from the
+zip. The link stops working if you move or rename the app; run the command again with the new
+place.
+
+You only need the separate zip to use the command line without the app. A browser download of the
+zip can stop with "Apple could not verify craft-anything-cli" (a lone program can't carry its
+notarization with it, so macOS has to look it up online). A download from the terminal isn't
+checked this way, so use this instead:
 
 ```sh
 ver=0.2.0   # change this to the version you want
@@ -339,7 +352,7 @@ run the file; report it with the output and the release tag.
 | Format | x86_64 | aarch64 (ARM64) | Notes |
 |---|---|---|---|
 | AppImage | `craft-anything-<ver>-linux-x86_64.AppImage` | `craft-anything-<ver>-linux-aarch64.AppImage` | Runs anywhere; updates itself with [AppImageUpdate](https://github.com/AppImageCommunity/AppImageUpdate) (`.zsync` files) |
-| Flatpak | `craft-anything-<ver>-linux-x86_64.flatpak` | `craft-anything-<ver>-linux-aarch64.flatpak` | Sandboxed, so it can't start a browser on your computer, which studying websites needs (use another package for that); `flatpak install --user <file>` |
+| Flatpak | `craft-anything-<ver>-linux-x86_64.flatpak` | `craft-anything-<ver>-linux-aarch64.flatpak` | Sandboxed, so it can't start a browser on your computer, which studying websites needs, or use your computer's compilers and toolchains (Rust, a C compiler, Unity or Unreal), which building needs: use another package for those; `flatpak install --user <file>` |
 | Debian/Ubuntu | `craft-anything-<ver>-linux-x86_64.deb` | `craft-anything-<ver>-linux-aarch64.deb` | |
 | Fedora/RHEL/openSUSE | `craft-anything-<ver>-linux-x86_64.rpm` | `craft-anything-<ver>-linux-aarch64.rpm` | |
 | Tarball | `craft-anything-<ver>-linux-x86_64.tar.gz` | `craft-anything-<ver>-linux-aarch64.tar.gz` | Unpack anywhere |
@@ -351,6 +364,9 @@ The AppImage carries the CLI too: run `<AppImage> --cli <command>` (for example
 `craft-anything-cli` and run that.
 
 ### FreeBSD
+
+The current minimum supported FreeBSD version is 15.1. Current prebuilt archives
+are built against FreeBSD 15.1-STABLE; older FreeBSD versions are not supported.
 
 | Build | File |
 |---|---|

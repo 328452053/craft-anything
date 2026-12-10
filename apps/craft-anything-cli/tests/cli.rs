@@ -220,6 +220,92 @@ fn the_cli_inside_an_agent_cant_loosen_a_projects_approvals() {
     assert_eq!(saved(), Some(Approval::Allow));
 }
 
+/// A coding agent's own CLI takes the mode the app started its run in: `--deep` (before or after
+/// the tool name, or to `mcp`) and the person's saved Deep mode don't take a Clean room run out of
+/// Clean room, nor does an older app's `1`; in a Deep run `--deep` works.
+#[test]
+fn the_cli_inside_an_agent_stays_in_its_runs_clean_room() {
+    let cfg = tempfile::tempdir().unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("sample.bin");
+    std::fs::write(&file, b"\x7fELF not really").unwrap();
+    let file = file.to_str().unwrap();
+    let run = |agent: &str, args: &[&str], stdin: &[u8]| {
+        Process::new(env!("CARGO_BIN_EXE_craft-anything-cli"))
+            .args(args)
+            .env("CRAFT_ANYTHING_CONFIG_DIR", cfg.path())
+            .env(craft_anything_engine::AGENT_ENV, agent)
+            .stdin_bytes(stdin.to_vec())
+            .timeout(Duration::from_secs(60))
+            .run()
+            .unwrap()
+    };
+    let refused = |out: &Output| {
+        let v: Value = serde_json::from_slice(&out.stdout).unwrap_or_default();
+        !out.success && v["error"]["details"]["reason"] == "clean_room"
+    };
+    let mode = |agent: &str, args: &[&str]| {
+        let v: Value = serde_json::from_slice(&run(agent, args, b"").stdout).unwrap();
+        v["analysis_mode"].as_str().unwrap_or_default().to_string()
+    };
+    let mcp_open = |agent: &str| {
+        let input = [
+            json!({"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18","capabilities":{},"clientInfo":{"name":"test","version":"1"}}}),
+            json!({"jsonrpc":"2.0","method":"notifications/initialized"}),
+            json!({"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"core_target_open","arguments":{"path": file}}}),
+        ]
+        .iter()
+        .map(|message| format!("{message}\n"))
+        .collect::<String>();
+        let out = run(agent, &["mcp", "--deep"], input.as_bytes());
+        let messages: Vec<Value> = out.stdout_text().lines().filter_map(|line| serde_json::from_str(line).ok()).collect();
+        let answer = messages.iter().find(|m| m["id"] == 2).unwrap_or_else(|| panic!("{agent:?}: no answer: {}", out.stderr_text()));
+        answer["result"]["content"][0]["text"].as_str().unwrap_or_default().contains("clean_room")
+    };
+    // The person's saved Deep mode doesn't apply to a Clean room run either.
+    std::fs::write(cfg.path().join("config.toml"), "deep_mode = true\n").unwrap();
+    for agent in ["clean-room", "1"] {
+        let before = run(agent, &["--deep", "core-target-open", file], b"");
+        assert!(refused(&before), "{agent:?}: {}", before.stdout_text());
+        assert!(before.stderr_text().contains("--deep is ignored"), "{agent:?}: {}", before.stderr_text());
+        assert!(refused(&run(agent, &["core-target-open", file, "--deep"], b"")), "{agent:?}: after the tool name");
+        assert!(refused(&run(agent, &["core-target-open", file], b"")), "{agent:?}: from the saved settings");
+        assert_eq!(mode(agent, &["capabilities", "--deep"]), "clean-room", "{agent:?}");
+        assert!(mcp_open(agent), "{agent:?}: mcp --deep");
+    }
+    // A Deep run's agent gets Deep, as the app's `mcp --deep` for it does.
+    std::fs::remove_file(cfg.path().join("config.toml")).unwrap();
+    assert!(run("deep", &["--deep", "core-target-open", file], b"").success);
+    assert!(run("deep", &["core-target-open", file, "--deep"], b"").success);
+    assert_eq!(mode("deep", &["capabilities"]), "deep", "the run's mode, not the saved settings");
+    assert_eq!(mode("deep", &["capabilities", "--clean-room"]), "clean-room");
+    assert!(!mcp_open("deep"), "mcp --deep in a Deep run");
+}
+
+/// `--allow-run` is the person's OK: a builder running our CLI with it still needs consent for a
+/// tool that runs code, and is told the flag was ignored; the person's own run gets past consent.
+#[test]
+fn allow_run_does_nothing_for_the_cli_inside_an_agent() {
+    let cfg = tempfile::tempdir().unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let project = dir.path().to_str().unwrap();
+    for args in [["--allow-run", "project-play", "--project", project], ["project-play", "--project", project, "--allow-run"]] {
+        let run = |agent: bool| {
+            let p = Process::new(env!("CARGO_BIN_EXE_craft-anything-cli")).args(args).env("CRAFT_ANYTHING_CONFIG_DIR", cfg.path());
+            let p = if agent { p.env(craft_anything_engine::AGENT_ENV, "1") } else { p.env_remove(craft_anything_engine::AGENT_ENV) };
+            p.timeout(Duration::from_secs(60)).run().unwrap()
+        };
+        let code = |out: &Output| serde_json::from_slice::<Value>(&out.stdout).unwrap()["error"]["code"].clone();
+        let agent = run(true);
+        assert_eq!(code(&agent), "consent_required", "{args:?}: {}", agent.stdout_text());
+        assert!(agent.stderr_text().contains("--allow-run"), "{args:?}: the agent is told why: {}", agent.stderr_text());
+        // The person's run passes consent and fails later: the folder holds no project.
+        let person = run(false);
+        assert!(!person.success);
+        assert_ne!(code(&person), "consent_required", "{args:?}: {}", person.stdout_text());
+    }
+}
+
 #[test]
 fn target_tools_open_then_close_and_project_journal() {
     let cfg = tempfile::tempdir().unwrap();

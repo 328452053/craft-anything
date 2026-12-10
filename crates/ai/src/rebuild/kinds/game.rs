@@ -165,7 +165,8 @@ impl TargetKind for GameKind {
     fn follow_up_sections(&self, cx: &BriefCx) -> Vec<String> {
         if cx.assets && cx.ws.manifest.generate_assets {
             vec![assets_note(cx.ws, cx.image_model)]
-        } else if !cx.ws.assets().is_empty() {
+        } else if cx.ws.assets().iter().any(|a| !a.file.is_empty()) {
+            // A charge for a failed generation is listed with no file: only saved ones are kept.
             vec![ASSETS_NOW_OFF.to_string()]
         } else {
             Vec::new()

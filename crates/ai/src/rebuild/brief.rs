@@ -27,7 +27,7 @@ pub(super) fn steps(deep: bool) -> String {
     format!(
         "How to work: you lead the investigation and the craft-anything tools answer your questions with evidence.
 1) Study the evidence, overview first (the README and summaries before the details). Where it leaves a gap that matters to the result, ask a focused follow-up with the craft-anything tools instead of guessing: {follow_up} Don't repeat a call that already answered. Record each question the evidence doesn't answer yet with core_unknown_add (the question, what would settle it as probes, and how much it matters as severity), and when a later look answers it, close it with core_unknown_edit (status resolved, the resolution and the evidence ids that settle it); until then say in it what you did instead (an estimate, a placeholder or a question for the person). Missing evidence is never proof, so mark what you estimated.
-2) Make a short checklist with TodoWrite: 3-7 steps in plain words the person can follow (no file names or jargon), each with a short activeForm such as \"Drawing the map\"; the person watches it live, so keep it updated as you go.
+2) Make a short checklist with your native checklist or plan tool (TodoWrite when available). If you have no native checklist tool, use Craft Anything's build_checklist tool. Use 3-7 steps in plain words the person can follow (no file names or jargon). If the tool supports activeForm, use a short phrase such as \"Drawing the map\"; the person watches the checklist live, so keep it updated as you go.
 3) Build it in app/ and fix errors until the build succeeds.
 4) Test it against the original with rebuild_check: it runs the same checks Craft Anything runs after your turn and lists what differs and what couldn't be compared. Fix the results it says another builder turn can resolve, then build and check again. When it says another builder turn cannot resolve a comparison, stop retrying that comparison, keep it unverified and state the limit in your reply.
 5) Before you reply, go through your checklist and core_unknowns_show once more: settle what one more look can settle, and say what's left in your summary."
@@ -113,6 +113,10 @@ fn program_from_outside(sees: bool) -> String {
 /// Explain saved-profile use without treating it as proof of authentication (#1178).
 pub(super) const SIGNED_IN_NOTE: &str = "The capture used the person's saved sign-in profile and no password page was detected. That does not prove the site accepted the session: a public page or passwordless sign-in step may still be signed out. Use the captured evidence and the person's request, not profile use alone, to decide which pages to rebuild. If the intended signed-in view is unclear, ask the person with core_person_ask before building; this also applies when you cannot see the pictures. Don't make a sign-in page the thing you build unless their request asks for one.";
 
+/// In the Flatpak a missing compiler can't be installed from inside, so the builder says so rather
+/// than working around it (#2783).
+const FLATPAK_NOTE: &str = "Craft Anything is running as a Flatpak here, and its sandbox can't run the computer's compilers and toolchains, and nothing you install outside app/ reaches it. If the build needs one that isn't there (a C compiler or linker, Rust, Go, .NET, Java, Node.js, Unity or Unreal), don't try to install it or work around it: stop and tell the person in plain words that the Flatpak can't build this, and that the AppImage, .deb, .rpm or tarball version of Craft Anything can.";
+
 /// The first message to the builder: the request, the evidence, the kind's goal and stack steps,
 /// the shared rules, then the kind's own sections. `extra`: what the person also said.
 pub(super) fn brief(kind: &dyn TargetKind, cx: &BriefCx, extra: Option<&str>) -> String {
@@ -166,6 +170,9 @@ pub(super) fn brief(kind: &dyn TargetKind, cx: &BriefCx, extra: Option<&str>) ->
     }
     if let Some(note) = start_files_note(m) {
         s.push_str(&format!("\n\n{note}"));
+    }
+    if cx.sandboxed {
+        s.push_str(&format!("\n\n{FLATPAK_NOTE}"));
     }
     if let Some(e) = extra.filter(|e| e.trim() != m.request.trim()) {
         s.push_str(&format!("\n\nThe person also said: \"{e}\""));
@@ -455,5 +462,7 @@ fn next_check(api_loop: bool) -> &'static str {
 pub(super) fn follow_up(message: &str, kind: &dyn TargetKind, api_loop: bool) -> String {
     let build = kind.rebuild_words();
     let check = next_check(api_loop);
-    format!("The person asks: \"{message}\"\n\nMake the change in app/, then {build}, fix any errors. {check} Reply with 1-3 plain sentences on what changed.")
+    format!(
+        "The person asks: \"{message}\"\n\nIf the message only asks a question, answer it without changing files. Otherwise, make the requested change in app/, then {build}, fix any errors. {check} Reply with 1-3 plain sentences answering the question or saying what changed."
+    )
 }

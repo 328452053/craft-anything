@@ -531,10 +531,16 @@ fn non_native_triage(t: &Target) -> (String, Vec<&'static str>, Vec<(&'static st
             vec!["core"],
             vec![(super::text_tools::TEXT_READ_TOOL, "read it as text, a page at a time"), ("native_bytes_find", "search it for a word or bytes")],
         ),
+        // A compressed stream, a file system image or a firmware dump is one kind too few for its
+        // own target kind, but the firmware scan reads all of them (squashfs, xz, bzip2, gzip, cpio…).
         _ => (
             format!("{n} isn't a format we recognise yet."),
-            vec!["core"],
-            vec![("native_bytes_show", "look at the raw bytes"), ("core_target_open", "reopen with format=raw-binary if it is machine code")],
+            vec!["core", "formats"],
+            vec![
+                ("native_bytes_show", "look at the raw bytes"),
+                ("firmware_regions_list", "find compressed parts, archives or file systems packed inside"),
+                ("core_target_open", "reopen with format=raw-binary if it is machine code"),
+            ],
         ),
     }
 }
@@ -938,6 +944,13 @@ mod tests {
         let r = call(&blob, "core_target_triage", json!({}));
         assert!(r["summary"].as_str().unwrap().contains("isn't a format we recognise yet"));
         assert_eq!(r["result"]["next_steps"][0]["tool"], "native_bytes_show");
+        // A file system image has no target kind of its own: triage points at the firmware scan,
+        // which does find it.
+        let image = engine_with("rootfs.img", &tk::firmware::squashfs_image());
+        let r = call(&image, "core_target_triage", json!({}));
+        assert!(r["result"]["next_steps"].as_array().unwrap().iter().any(|s| s["tool"] == "firmware_regions_list"), "{r}");
+        let regions = call(&image, "firmware_regions_list", json!({}));
+        assert!(regions["result"]["regions"].as_array().unwrap().iter().any(|r| r["kind"] == "squashfs"), "{regions}");
     }
 
     #[test]

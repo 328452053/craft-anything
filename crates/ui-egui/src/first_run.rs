@@ -96,7 +96,7 @@ fn show_footer(app: &mut CraftApp, ui: &mut Ui, footer: egui::Rect, step: FirstR
     let rect = egui::Rect::from_center_size(center, galley.size());
     ui.painter().galley_with_override_text_color(rect.min, galley, t.text_dim);
     ui.interact(rect, ui.make_persistent_id("first-run-progress"), egui::Sense::hover())
-        .widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Label, true, &label));
+        .widget_info(|| egui::WidgetInfo::labeled(egui::Role::Label, true, &label));
 }
 
 fn welcome(app: &mut CraftApp, ui: &mut Ui) {
@@ -324,7 +324,7 @@ fn brain_card(app: &mut CraftApp, ui: &mut Ui, d: &Detected) {
 
 #[cfg(test)]
 fn provider_icon_rect_id(name: &str) -> egui::Id {
-    egui::Id::new(("first-run-provider-icon", name))
+    egui::Id::unique(("first-run-provider-icon", name))
 }
 
 fn option_row(ui: &mut Ui, icon: &str, title: &str, sub: &str, on: bool) -> egui::Response {
@@ -344,7 +344,7 @@ fn option_row(ui: &mut Ui, icon: &str, title: &str, sub: &str, on: bool) -> egui
         icons::paint(ui, egui::Rect::from_center_size(egui::pos2(rect.right() - 26.0, rect.center().y), Vec2::splat(20.0)), "check", theme::icon::LG, t.accent);
     }
     widgets::focus_ring(ui, &resp, rect);
-    resp.widget_info(|| egui::WidgetInfo::selected(egui::WidgetType::SelectableLabel, true, on, tr(title)));
+    resp.widget_info(|| egui::WidgetInfo::selected(egui::Role::Button, true, on, tr(title)));
     resp.on_hover_cursor(egui::CursorIcon::PointingHand)
 }
 

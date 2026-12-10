@@ -5,6 +5,10 @@
 //! what it cost. Audio would be one more [`AssetRequest`] variant and table.
 
 pub mod comfyui;
+/// Set in a failed generation's error details when the service may have charged for it anyway:
+/// `"yes"` (it made the file, which then couldn't be fetched) or `"maybe"` (the request may have
+/// reached it before failing), so the caller can count the cost.
+pub const BILLED: &str = "billed";
 pub mod fal;
 
 use craft_anything_evidence::{ErrorCode, ToolError};

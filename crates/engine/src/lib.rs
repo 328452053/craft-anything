@@ -5,6 +5,7 @@
 //! records the evidence it returns, and turns any escaped panic into an error.
 #![deny(clippy::unwrap_used, clippy::expect_used, clippy::panic, clippy::unimplemented, clippy::todo, clippy::unreachable)]
 
+pub mod ai_requests;
 pub mod clean_room;
 
 /// Tools an agent app may be told to approve on its own side (Codex's `approval_mode`), because
@@ -46,7 +47,7 @@ pub use registry::Registry;
 pub use session::Session;
 pub use settings::{Mode, Settings};
 pub use target::{Target, TargetKind};
-pub use tool::{AGENT_ENV, Caller, CancelToken, Ctx, Effects, Progress, Requires, ToolOutput, ToolSpec, Toolset};
+pub use tool::{AGENT_ENV, Caller, CancelToken, CliRunMode, Ctx, Effects, Progress, Requires, ToolOutput, ToolSpec, Toolset, agent_env_value, cli_run_mode};
 
 use craft_anything_evidence::{ErrorCode, ToolError};
 use craft_anything_platform::sync::{Mutex, MutexGuard};
@@ -121,6 +122,9 @@ pub struct Engine {
     /// the session, with the project root it belongs to. Taken in whenever the session is next
     /// locked (see [`Engine::settle`]). Locked only briefly, and never while waiting for the session.
     pending: Mutex<Vec<(Option<std::path::PathBuf>, craft_anything_evidence::Evidence)>>,
+    /// The project root the session showed the last time it was locked. Read when the session is busy
+    /// (see [`Engine::shown_project_root`]).
+    shown_root: Mutex<Option<std::path::PathBuf>>,
     /// The engine this one works beside ([`Engine::for_a_run`]).
     app: Option<std::sync::Weak<Engine>>,
     /// The asset keys this engine and the runs beside it spend from, once a run loaded them. Kept
@@ -149,6 +153,7 @@ impl Engine {
             registry: Registry::with_all_tools(),
             session: Mutex::new(session),
             pending: Mutex::new(Vec::new()),
+            shown_root: Mutex::new(None),
             app: None,
             asset_keys: AssetKeysCell::default(),
         }
@@ -174,6 +179,7 @@ impl Engine {
                 registry: Registry::new(tools).with_runtime(runtime),
                 session: Mutex::new(session),
                 pending: Mutex::new(Vec::new()),
+                shown_root: Mutex::new(None),
                 app: None,
                 asset_keys: AssetKeysCell::default(),
             }
@@ -191,7 +197,14 @@ impl Engine {
         std::sync::Arc::new_cyclic(|me| {
             let mut session = session;
             session.ext.insert(std::sync::Arc::new(EngineRef(me.clone())));
-            Engine { registry, session: Mutex::new(session), pending: Mutex::new(Vec::new()), app: Some(std::sync::Arc::downgrade(self)), asset_keys }
+            Engine {
+                registry,
+                session: Mutex::new(session),
+                pending: Mutex::new(Vec::new()),
+                shown_root: Mutex::new(None),
+                app: Some(std::sync::Arc::downgrade(self)),
+                asset_keys,
+            }
         })
     }
 
@@ -233,6 +246,16 @@ impl Engine {
         session
     }
 
+    /// The root of the project open now, without waiting for a tool that holds the session (a long
+    /// job can hold it for minutes). When the session is busy, this is the root it showed the last
+    /// time it was locked. A project switched during one hold shows only at the next lock.
+    pub fn shown_project_root(&self) -> Option<std::path::PathBuf> {
+        match self.try_session() {
+            Some(session) => session.project_root(),
+            None => self.shown_root.lock().unwrap_or_else(PoisonError::into_inner).clone(),
+        }
+    }
+
     /// Try to lock without blocking (the UI uses this so a long tool never freezes a frame).
     #[track_caller]
     pub fn try_session(&self) -> Option<MutexGuard<'_, Session>> {
@@ -250,7 +273,8 @@ impl Engine {
     /// project's store, so it's dropped from memory here, not recorded in the wrong ledger.
     fn settle(&self, session: &mut Session) {
         let pending = std::mem::take(&mut *self.pending.lock().unwrap_or_else(PoisonError::into_inner));
-        let open = session.project.as_ref().map(|p| p.root.clone());
+        let open = session.project_root();
+        *self.shown_root.lock().unwrap_or_else(PoisonError::into_inner) = open.clone();
         for (root, ev) in pending {
             if root == open
                 && let Err(e) = session.record(ev)
@@ -496,6 +520,7 @@ mod tests {
             registry: Registry::new(specs),
             session: Mutex::new(session),
             pending: Mutex::new(Vec::new()),
+            shown_root: Mutex::new(None),
             app: None,
             asset_keys: AssetKeysCell::default(),
         })
@@ -600,6 +625,23 @@ mod tests {
             .flat_map(|d| journal::read_day(root, d))
             .filter(|entry| entry.to_string().contains(tools::site_sign_in::SIGN_IN_TOOL))
             .count()
+    }
+
+    #[test]
+    fn the_project_root_is_read_without_waiting_for_a_busy_session() {
+        let dir = tempfile::tempdir().unwrap();
+        let a = project::Project::create(&dir.path().join("a"), "A", project::Purpose::default()).unwrap();
+        let e = std::sync::Arc::new(Engine::new(crate::testing::session()));
+        e.session().project = Some(a.clone());
+        let held = e.session();
+        let (tx, rx) = std::sync::mpsc::channel();
+        let other = e.clone();
+        std::thread::spawn(move || {
+            let _ = tx.send(other.shown_project_root());
+        });
+        let got = rx.recv_timeout(std::time::Duration::from_secs(5));
+        drop(held);
+        assert_eq!(got.expect("the read waited for the session").as_deref(), Some(a.root.as_path()));
     }
 
     /// Review of #1459: another project opened while the window is open doesn't get the sign-in's record.

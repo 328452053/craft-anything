@@ -314,6 +314,27 @@ impl Inbox {
         Ok(id)
     }
 
+    /// The kind of a request still in the inbox, or `None` once it has ended (taken by the build,
+    /// or withdrawn): answering it then says why. A request that can't be read is an error.
+    pub fn request_kind(&self, id: &str) -> Result<Option<RequestKind>, ToolError> {
+        let path = self.path(id, "request")?;
+        if self.request_withdrawn(id)? {
+            return Ok(None);
+        }
+        let bytes = match craft_anything_platform::fs::read_file_capped(&path, MAX_REQUEST_BYTES) {
+            Ok(bytes) => bytes,
+            // Ended between the two looks.
+            Err(error) if error.code == ErrorCode::NotFound && matches!(self.request_withdrawn(id), Ok(true)) => return Ok(None),
+            Err(error) => return Err(error),
+        };
+        // Withdrawn between the two looks: a withdrawal leaves the file empty.
+        if bytes.is_empty() {
+            return Ok(None);
+        }
+        let request: Request = serde_json::from_slice(&bytes).map_err(|_| ToolError::new(ErrorCode::GarbledOutput, "This question could not be read."))?;
+        Ok(Some(request.kind))
+    }
+
     /// Requests without an answer yet, oldest first. Unreadable files are skipped.
     pub fn pending(&self) -> Vec<Request> {
         let Ok(rd) = std::fs::read_dir(&self.dir) else { return Vec::new() };

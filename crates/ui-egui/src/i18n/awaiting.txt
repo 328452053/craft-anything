@@ -149,3 +149,59 @@ Ghidra {version}: {path}, from {source}.
 Some searches didn't finish, so something may be missing: {searches}.
 coding agents other than OpenCode
 the server at {address}
+Show AI requests
+{backend} · {n} req/min
+AI without a name
+AI requests
+Requests from this window to API backends. Other apps and other Craft Anything processes aren't included.
+request spacing: at most {n} per minute
+No request is finished yet.
+Model reply
+Summary
+Model list
+Context size lookup
+Connection test
+retry
+{n} s
+unknown
+none
+Held {held} · first data {data} · first text {text} · total {total}
+Success
+Stopped
+HTTP 429: the service refused the request. The cause can be your request rate or high demand.
+{result} (HTTP {status})
+Error
+Tokens: {input} in, {output} out
+Retry time from the service: {n} s
+held {n} s
+429, retry in {n} s
+retry in {n} s
+no reply {n} s
+{backend}: HTTP 429. Craft Anything will send the request again.
+{backend}: Craft Anything will send the request again.
+{backend}: new HTTP 429 refusal of the request sent at {time}
+Export the observed API as OpenAPI
+Waiting for your answer: {what}
+Automatic (recommended)
+Takes effect the next time Craft Anything starts. Change this only if the window flickers, stays blank or keeps the processor busy while idle.
+{renderer} couldn't open the window, so it draws as Automatic would until you choose another one and start Craft Anything again.
+Your choice of {renderer} was set aside at this start: Craft Anything couldn't save a note beside its settings, which it needs in case the window doesn't open.
+The window couldn't open with {renderer}, the renderer chosen in Settings, so Craft Anything draws it as Automatic would until you choose another one in Settings › General and start Craft Anything again.
+Your choice of {renderer} in Settings was set aside at this start: Craft Anything couldn't save a note beside its settings, which it needs in case the window doesn't open. The window draws as Automatic would until that note can be saved.
+Set a project's build spending limit
+Build limits
+Craft Anything doesn't run {builder}'s commands or set their time limit, so this limit doesn't reach them. A command that runs long is named in the build's feed.
+From Settings ({time})
+No limit
+Set a project's command time limit
+Stop at a limit
+What API keys were billed isn't known: the usage record can't be read.
+{n} h
+{n} min
+{time}, from Settings
+Billed to API keys so far: {amount}
+Craft Anything doesn't count {builder}'s charges against this limit: it can't see what the agent's own account is billed.
+Saving the last change…
+{builder} isn't billed to an API key, so its builds don't count against this limit.
+{builder} runs on a server of your own, so its builds aren't billed and don't count against this limit.
+A build {builder} is already running keeps the limit it started with; a change here applies from the next build.

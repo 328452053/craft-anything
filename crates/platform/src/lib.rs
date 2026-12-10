@@ -6,6 +6,7 @@
 //! and the whole process group (Unix) or Job Object (Windows) is killed on timeout, cancel or drop.
 #![deny(clippy::unwrap_used, clippy::expect_used, clippy::panic, clippy::unimplemented, clippy::todo, clippy::unreachable)]
 
+mod behind;
 pub mod cancel;
 pub mod capture;
 pub mod display;
@@ -17,6 +18,8 @@ pub mod standin_server;
 pub mod sync;
 pub mod text;
 pub mod which;
+#[cfg(windows)]
+pub mod win_handles;
 pub mod window;
 
 pub use capture::{Capture, Event, EventKind, Sig, Spec as CaptureSpec};

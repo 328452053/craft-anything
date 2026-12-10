@@ -247,7 +247,6 @@ onu yalnızca listeden çıkarır.
 >   uygulamalar ve oyunlar için davranış kontrolleri, yalnızca yedek hedeflere karşı test edilmiş birkaç motor aracı.
 > - **Yayınlandı:** Windows, macOS, Linux ve FreeBSD için kurulum dosyalı genel sürümler
 >   [Releases sayfasında](https://github.com/storytold/craft-anything/releases) yayınlandı; hâlâ alfa aşamasındalar.
-> - **Sırada:** yönetilen (managed) katman.
 >
 > Ayrıntılar ve her parçanın nasıl kontrol edildiği [docs/STATUS.md](docs/STATUS.md),
 > araç araç kontrol listesi [docs/tool-status.md](docs/tool-status.md) ve

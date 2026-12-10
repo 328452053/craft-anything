@@ -1463,7 +1463,7 @@ fn hex_blob_bytes(quoted: &str) -> Option<Vec<u8>> {
 }
 
 /// A literal DEFAULT as SQLite reads it into a column of this affinity: `NULL`, booleans, quoted
-/// or bare words, `X'…'`, numbers (with optional digit separators), hex integers and one
+/// or bare words, `X'…'`, numbers (with optional digit separators), hex integers and a
 /// parenthesized literal; anything else (an expression, a keyword) stays unknown. A TEXT column
 /// reads a number as text; a NUMERIC or REAL column reads
 /// text that is a number as that number (a REAL column then turns a whole number into a REAL, as
@@ -1860,30 +1860,43 @@ fn hex_integer(token: &str) -> Option<i64> {
     if negative { n.checked_neg() } else { Some(n) }
 }
 
-/// A single literal wrapped in one pair of parentheses, such as `(5)` or `('text')`. A
-/// parenthesized expression (`(5 + 1)`, `(lower('A'))`) stays unknown, as do nested parentheses.
+/// A single literal wrapped in one or more pairs of parentheses, such as `(5)`, `('text')` or
+/// `((5))`. A parenthesized expression (`(5 + 1)`, `(lower('A'))`) stays unknown.
 fn parenthesized_literal(tokens: &[&str], affinity: Affinity) -> Option<CellValue> {
+    let mut start = 1;
+    let mut end = matching_parenthesis(tokens)?;
+    // SQLite reads any number of redundant parentheses around a constant as that constant, so
+    // unwrap each pair that encloses the whole value: `((5))` and `(((('x'))))` are those
+    // literals, while `((5) + 1)` is still an expression. Each pair removed is two tokens, so
+    // this is one pass over the tokens.
+    while start < end && tokens.get(start) == Some(&"(") && tokens.get(end.checked_sub(1)?) == Some(&")") {
+        start = start.saturating_add(1);
+        end = end.saturating_sub(1);
+    }
+    let inside = tokens.get(start..end)?;
+    match inside {
+        [one] => literal_value(&[*one], affinity, false),
+        [sign, _] if matches!(*sign, "+" | "-") || (*sign).eq_ignore_ascii_case("X") => literal_value(inside, affinity, false),
+        _ => None,
+    }
+}
+
+/// The index of the `)` that closes the `(` at the start of `tokens`.
+fn matching_parenthesis(tokens: &[&str]) -> Option<usize> {
     let mut depth = 0usize;
-    let mut close = None;
     for (i, token) in tokens.iter().enumerate() {
         match *token {
             "(" => depth = depth.saturating_add(1),
             ")" => {
                 depth = depth.saturating_sub(1);
                 if depth == 0 {
-                    close = Some(i);
-                    break;
+                    return Some(i);
                 }
             }
             _ => {}
         }
     }
-    let inside = tokens.get(1..close?)?;
-    match inside {
-        [one] => literal_value(&[*one], affinity, false),
-        [sign, _] if matches!(*sign, "+" | "-") || (*sign).eq_ignore_ascii_case("X") => literal_value(inside, affinity, false),
-        _ => None,
-    }
+    None
 }
 
 /// Split on top-level commas (ignoring commas inside parentheses, quotes and comments).
@@ -2271,6 +2284,7 @@ mod tests {
             ("x DEFAULT (NULL)", CellValue::Null),
             ("x INT DEFAULT (42)", CellValue::Int(42)),
             ("x INT DEFAULT (5) NOT NULL", CellValue::Int(5)),
+            ("x INT DEFAULT ((5))", CellValue::Int(5)),
             ("x INT DEFAULT (-2)", CellValue::Int(-2)),
             ("x TEXT DEFAULT ('hi')", text_value(b"hi")),
             ("x BLOB DEFAULT (X'00ff')", blob_value(&[0, 255], 2)),
@@ -2281,7 +2295,6 @@ mod tests {
             "x TEXT DEFAULT CURRENT_TIMESTAMP",
             "x DEFAULT (lower('A'))",
             "x DEFAULT (5+1)",
-            "x DEFAULT ((5))",
             "x INT DEFAULT 0x",
             "x INT DEFAULT 0x10000000000000000",
             "x INT DEFAULT 0x_F",
@@ -3104,6 +3117,29 @@ mod tests {
             ("x BLOB DEFAULT (5.0)", CellValue::Real(5.0)),
         ] {
             short_record_case(declaration, vec![value], false);
+        }
+    }
+
+    /// SQLite reads redundant parentheses around a constant as that constant: `((5))` is 5, and
+    /// every further pair reads the same as one, while a parenthesized expression stays unknown.
+    #[test]
+    fn redundant_parentheses_around_a_default_literal_read_as_the_literal() {
+        for (declaration, value) in [
+            ("x DEFAULT (5)", CellValue::Int(5)),
+            ("x TEXT DEFAULT ('hi')", text("hi")),
+            ("x BLOB DEFAULT (X'00ff')", blob_value(&[0, 255], 2)),
+            ("x REAL DEFAULT (-1.5)", CellValue::Real(-1.5)),
+            ("x DEFAULT (NULL)", CellValue::Null),
+        ] {
+            let (head, single) = declaration.split_once("DEFAULT ").expect("a DEFAULT clause");
+            let literal = single.trim().strip_prefix('(').and_then(|inner| inner.strip_suffix(')')).expect("one pair");
+            for depth in [2usize, 3, 10] {
+                let nested = format!("{head}DEFAULT {}{literal}{}", "(".repeat(depth), ")".repeat(depth));
+                short_record_case(&nested, vec![value.clone()], false);
+            }
+        }
+        for declaration in ["x DEFAULT ((5+1))", "x DEFAULT ((lower('A')))", "x DEFAULT (((5) + 1))", "x INT DEFAULT ((0x10000000000000000))"] {
+            short_record_case(declaration, vec![CellValue::Null], true);
         }
     }
 
