@@ -262,8 +262,9 @@ mod limit_or_none {
 /// person's ceiling ([`BuildSettings::command_limit`]) is lower (#2429).
 pub const COMMAND_DEFAULT_LIMIT: Duration = Duration::from_secs(20 * 60);
 
-/// The minutes [`BuildSettings::command_limit_minutes`] may be: 1 minute to 8 hours.
-const COMMAND_LIMIT_MINUTES: std::ops::RangeInclusive<u32> = 1..=480;
+/// The minutes [`BuildSettings::command_limit_minutes`], or a project's own, may be: 1 minute to 8
+/// hours.
+pub const COMMAND_LIMIT_MINUTES: std::ops::RangeInclusive<u32> = 1..=480;
 
 impl Default for BuildSettings {
     fn default() -> Self {
@@ -298,15 +299,20 @@ impl BuildSettings {
     /// The ceiling for one of the builder's own shell commands: `command_limit_minutes`, held to
     /// 1 minute to 8 hours.
     pub fn command_limit(&self) -> Duration {
-        let minutes = self.command_limit_minutes.clamp(*COMMAND_LIMIT_MINUTES.start(), *COMMAND_LIMIT_MINUTES.end());
-        Duration::from_secs(u64::from(minutes) * 60)
+        command_ceiling(self.command_limit_minutes)
     }
 
-    /// How long a builder's shell command that names no limit runs: [`COMMAND_DEFAULT_LIMIT`], or
-    /// the ceiling if that is lower.
-    pub fn command_default_limit(&self) -> Duration {
-        self.command_limit().min(COMMAND_DEFAULT_LIMIT)
+    /// The ceiling for one of the builder's own shell commands in `project`: its own minutes when
+    /// it set them, else [`BuildSettings::command_limit`]; held to 1 minute to 8 hours either way.
+    /// Every place that runs or sets up a builder's shell takes its ceiling from here.
+    pub fn command_limit_for(&self, project: &crate::workspace::Manifest) -> Duration {
+        project.command_limit_minutes.map_or_else(|| self.command_limit(), command_ceiling)
     }
+}
+
+/// `minutes` held to [`COMMAND_LIMIT_MINUTES`], as a time.
+fn command_ceiling(minutes: u32) -> Duration {
+    Duration::from_secs(u64::from(minutes.clamp(*COMMAND_LIMIT_MINUTES.start(), *COMMAND_LIMIT_MINUTES.end())) * 60)
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -553,6 +559,17 @@ impl Settings {
 
     pub fn path() -> PathBuf {
         config_dir().join("config.toml")
+    }
+
+    /// The settings saved in `dir`'s config.toml now, as the next session started there would
+    /// read them, without changing anything (a broken file isn't set aside): the defaults when
+    /// there is none. `None` when it is there but can't be read or understood.
+    pub fn saved_in(dir: &Path) -> Option<Settings> {
+        match std::fs::read(dir.join("config.toml")) {
+            Ok(bytes) => std::str::from_utf8(&bytes).ok().and_then(|text| read_settings(text).ok()),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound && link_without_target(&dir.join("config.toml")).is_none() => Some(Settings::default()),
+            Err(_) => None,
+        }
     }
 
     /// Defaults standing in for a config.toml that is there but wasn't loaded; never saved over it.

@@ -937,7 +937,7 @@ impl Worker {
     fn agent_spec(&self, ws: &Workspace, entry: &crate::BackendEntry, opts: &RunOptions) -> Result<CliSpec, ToolError> {
         let (deep, config_dir, targets, command_limit) = {
             let session = self.engine.session();
-            (!session.clean_room(), session.config_dir(), session.shared_targets(), session.settings.build.command_limit())
+            (!session.clean_room(), session.config_dir(), session.shared_targets(), session.settings.build.command_limit_for(&ws.manifest))
         };
         refuse_deep_session_reuse_in_clean_room(ws, &entry.config.model, &entry.options.args, deep)?;
         Ok(CliSpec {

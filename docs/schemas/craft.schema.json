@@ -95,6 +95,15 @@
         "$ref": "#/$defs/CheckResult"
       }
     },
+    "command_limit_minutes": {
+      "description": "The most minutes one of the builder's own shell commands may run in this project; none:\nthe ceiling in Settings (`build.command_limit_minutes`). The person's, like the spending\nlimit: read it through [`crate::settings::BuildSettings::command_limit_for`].",
+      "type": [
+        "integer",
+        "null"
+      ],
+      "format": "uint32",
+      "minimum": 0
+    },
     "created_ms": {
       "type": "integer",
       "format": "uint64",

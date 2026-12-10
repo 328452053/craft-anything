@@ -1572,6 +1572,33 @@ fn builds(app: &mut CraftApp, ui: &mut Ui) {
     row(ui, "Builds at once", "How many projects may build at the same time. More wait their turn.", |ui| {
         changed |= number(ui, &mut b.parallel, 1..=8, "", "");
     });
+    row(
+        ui,
+        "Command time limit",
+        "A builder's command that asks for no time limit stops after 20 minutes, or this limit if it is lower; it may ask for up to this, at most 8 hours (480 minutes). New and existing projects use it unless the project sets its own.",
+        |ui| {
+            let minutes = format!(" {}", tr("min"));
+            changed |= number(ui, &mut b.command_limit_minutes, craft_anything_engine::settings::COMMAND_LIMIT_MINUTES, "", &minutes);
+        },
+    );
+    row(
+        ui,
+        "Spending limit for new projects",
+        "A build stops and asks once API keys were billed this much for it. Only builds billed to an API key count. Each project keeps its own once created.",
+        |ui| {
+            let mut on = b.spending_limit_usd.is_some();
+            if widgets::toggle(ui, &mut on, "Stop at a limit").changed() {
+                b.spending_limit_usd = on.then_some(craft_anything_engine::workspace::BUILD_BUDGET_USD);
+                changed = true;
+            }
+            match &mut b.spending_limit_usd {
+                Some(v) => changed |= number(ui, v, 0.0..=10_000.0, "$", ""),
+                None => {
+                    ui.label(RichText::new(tr("No limit")).color(Tokens::get(ui.ctx()).text_dim));
+                }
+            }
+        },
+    );
     ui.add_space(theme::space::SM);
     if let Some(bytes) = app.pinned_copy_bytes {
         row(ui, "Pinned builds", "Size", |ui| {

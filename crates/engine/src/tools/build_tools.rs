@@ -535,8 +535,11 @@ fn build_command_run(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOutput, Too
     // The same value the approval was asked under: Unknown never comes from here.
     let (program, flag) = if shell == CommandShell::Cmd { ("cmd", "/C") } else { ("sh", "-c") };
     let cancel = ctx.cancel.clone();
-    let ceiling = ctx.session.settings.build.command_limit();
-    let limit = command_limit(p.timeout_secs, &ctx.session.settings.build);
+    // Read again: the person may have lowered the project's limit while the command waited for
+    // approval. A project that can't be read now doesn't run it.
+    let now = Workspace::open(&ws.root)?;
+    let ceiling = ctx.session.settings.build.command_limit_for(&now.manifest);
+    let limit = command_limit(p.timeout_secs, ceiling);
     ctx.report(None, format!("Running {}", p.command.chars().take(120).collect::<String>()));
     let out = Process::new(program)
         .args([flag, p.command.as_str()])
@@ -579,9 +582,9 @@ fn build_command_run(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOutput, Too
 }
 
 /// How long a build command may run: what it asked for, held to the person's ceiling, else the
-/// default limit (#2429).
-fn command_limit(asked: Option<u64>, build: &crate::settings::BuildSettings) -> Duration {
-    asked.map_or_else(|| build.command_default_limit(), |secs| Duration::from_secs(secs.max(1)).min(build.command_limit()))
+/// default limit, or the ceiling if that is lower (#2429).
+fn command_limit(asked: Option<u64>, ceiling: Duration) -> Duration {
+    asked.map_or_else(|| ceiling.min(crate::settings::COMMAND_DEFAULT_LIMIT), |secs| Duration::from_secs(secs.max(1)).min(ceiling))
 }
 
 /// A command stopped at its time limit (the process's `wall` deadline) tells the builder how long
@@ -954,13 +957,13 @@ mod tests {
     /// a lower ceiling lowers the default too, and a higher one lets a command ask for more.
     #[test]
     fn a_build_command_is_held_to_the_persons_ceiling() {
-        let ceiling = |command_limit_minutes| crate::settings::BuildSettings { command_limit_minutes, ..Default::default() };
+        let ceiling = |command_limit_minutes| crate::settings::BuildSettings { command_limit_minutes, ..Default::default() }.command_limit();
         let low = ceiling(5);
-        assert_eq!(command_limit(Some(100_000), &low), low.command_limit(), "asking for more than the ceiling gets the ceiling");
-        assert!(command_limit(None, &low) <= low.command_limit());
+        assert_eq!(command_limit(Some(100_000), low), low, "asking for more than the ceiling gets the ceiling");
+        assert!(command_limit(None, low) <= low);
         let four_hours = Some(4 * 3600);
-        assert!(command_limit(None, &ceiling(480)) < command_limit(four_hours, &ceiling(480)), "a command may ask for longer than the default");
-        assert!(command_limit(four_hours, &ceiling(480)) > command_limit(four_hours, &ceiling(120)), "a higher ceiling lets it ask for more");
+        assert!(command_limit(None, ceiling(480)) < command_limit(four_hours, ceiling(480)), "a command may ask for longer than the default");
+        assert!(command_limit(four_hours, ceiling(480)) > command_limit(four_hours, ceiling(120)), "a higher ceiling lets it ask for more");
     }
 
     /// A command stopped at its limit tells the builder how much longer it may ask for, and that
@@ -977,6 +980,23 @@ mod tests {
         // Any other failure keeps its own advice.
         let other = ToolError::new(ErrorCode::TimedOut, "idle").with_details(json!({"deadline": "idle"}));
         assert_eq!(explain_time_limit(other, Duration::from_secs(1), Duration::from_secs(60)).remediation, None);
+    }
+
+    /// #2429: a project's own command limit, lower than the one in Settings, is the ceiling its
+    /// builder's commands get; a project without one gets the Settings value.
+    #[test]
+    fn a_projects_own_command_limit_is_its_builders_ceiling() {
+        let (_d, ws, e) = building();
+        e.session().settings.build.command_limit_minutes = 480;
+        let wait = if cfg!(windows) { "ping -n 6 127.0.0.1 > nul" } else { "sleep 5" };
+        let ceiling = |e: &Engine| {
+            let err = call(e, "build_command_run", json!({"command": wait, "timeout_secs": 1})).unwrap_err();
+            err.remediation.unwrap_or_default()
+        };
+        assert!(ceiling(&e).contains("timeout_secs up to 28800"), "no project value: the Settings one");
+        Workspace::open(&ws.root).unwrap().set_person(|m| m.command_limit_minutes = Some(1)).unwrap();
+        let fix = ceiling(&e);
+        assert!(fix.contains("timeout_secs up to 60 (1 minute)"), "the project's lower one: {fix}");
     }
 
     #[test]

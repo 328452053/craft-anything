@@ -3576,6 +3576,31 @@ pub(crate) fn check_worker(ws: &Workspace, deep: bool) -> Worker {
     }
 }
 
+/// #2429: a coding agent's builder gets the project's own command limit when it set one lower than
+/// Settings, and the Settings one when it set none.
+#[test]
+fn a_coding_agents_builder_gets_the_projects_command_limit() {
+    let d = tempfile::tempdir().unwrap();
+    let mut ws = Workspace::create(d.path(), "x", "A thing", craft_anything_engine::workspace::TargetRef::None).unwrap();
+    let entry = crate::BackendEntry {
+        config: crate::BackendConfig {
+            name: "Claude".into(),
+            kind: crate::BackendKind::AgentCli,
+            model: "claude-code".into(),
+            base_url: None,
+            ssh_host: None,
+            enabled: true,
+        },
+        options: Default::default(),
+    };
+    let w = check_worker(&ws, false);
+    let settings = w.engine.session().settings.build.command_limit();
+    assert_eq!(w.agent_spec(&ws, &entry, &RunOptions::default()).unwrap().command_limit, settings, "none of its own: the Settings one");
+    ws.manifest.command_limit_minutes = Some(5);
+    let own = w.agent_spec(&ws, &entry, &RunOptions::default()).unwrap().command_limit;
+    assert!(own < settings, "its own lower one: {own:?} against {settings:?}");
+}
+
 #[cfg(unix)]
 #[test]
 fn console_study_keeps_two_real_observations_for_each_input() {

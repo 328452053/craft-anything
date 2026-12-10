@@ -816,6 +816,35 @@ fn a_game_project_shows_its_asset_spending_and_can_raise_the_budget() {
     h.get_by_label("1 · $0.51 of $10.00");
 }
 
+/// #399, #2429: the project page shows both build limits and changes each through its tool, so
+/// what the app does is what a headless caller can do.
+#[test]
+fn a_project_page_changes_its_build_limits_through_their_tools() {
+    use craft_anything_engine::workspace::{TargetRef, Workspace};
+    use egui::accesskit::Role;
+    let d = tempfile::tempdir().unwrap();
+    let ws = Workspace::create(d.path(), "Snake", "A snake game", TargetRef::None).unwrap();
+    let root = ws.root.clone();
+    // Tall enough that the limits, under the project's actions, are in view with their lists.
+    let mut h = harness_sized(egui::vec2(1280.0, 1400.0), move || {
+        let mut a = demo::app(demo::engine(Mode::Beginner, true));
+        a.open_workspace(ws);
+        a
+    });
+    h.run_steps(2);
+    let saved = |root: &std::path::Path| Workspace::open(root).unwrap().manifest;
+    h.get_by_role_and_label(Role::ComboBox, "Spending limit").click();
+    h.run_steps(2);
+    h.get_by_label("$25.00").click();
+    assert!(wait(&mut h, |a| a.workspace.as_ref().is_some_and(|w| w.manifest.build_budget() == Some(25.0))));
+    assert_eq!(saved(&root).build_budget(), Some(25.0));
+    h.get_by_role_and_label(Role::ComboBox, "Command time limit").click();
+    h.run_steps(2);
+    h.get_by_label("30 min").click();
+    assert!(wait(&mut h, |a| a.workspace.as_ref().is_some_and(|w| w.manifest.command_limit_minutes.is_some())));
+    assert_eq!(saved(&root).command_limit_minutes, Some(30));
+}
+
 #[test]
 fn an_engine_download_shows_in_the_title_bar_on_every_screen() {
     use craft_anything_engines::game::Builder;

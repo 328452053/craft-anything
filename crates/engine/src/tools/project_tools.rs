@@ -203,6 +203,17 @@ pub fn specs() -> Vec<ToolSpec> {
             run: project_build_budget,
         },
         ToolSpec {
+            id: COMMAND_LIMIT_TOOL,
+            title: "Set a project's command time limit",
+            summary: "Set the most minutes (1 to 480) one of the builder's own shell commands may run in a project, go back to the limit in Settings with from_settings, or read it with neither. A command that names no limit stops after 20 minutes, or at this limit if it is lower. Only the person raises it: an agent's call may only read or lower the limit in effect.",
+            beginner: "Changes how long one of a project's build commands may run.",
+            toolset: Toolset::Projects,
+            effects: Effects::WRITES_FILESYSTEM,
+            requires: Requires::Nothing,
+            input_schema: schema_of::<CommandLimitParams>,
+            run: project_command_limit,
+        },
+        ToolSpec {
             id: "project_assets_allow",
             title: "Let a project generate assets",
             summary: "Turn on or off whether the builder may generate pictures and 3D models for a project (paid per asset from its asset budget, and only with an asset provider's key), or read it with no value. Off until the person turns it on: an agent's call may only read it or turn it off.",
@@ -402,6 +413,22 @@ pub struct BuildBudgetParams {
 /// person how to raise it.
 pub const BUILD_BUDGET_TOOL: &str = "project_build_budget";
 
+#[derive(Debug, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct CommandLimitParams {
+    /// The project's folder.
+    pub project: PathBuf,
+    /// The project's own limit in minutes (1 to 480); leave out to only read it.
+    #[serde(default)]
+    pub minutes: Option<u32>,
+    /// Drop the project's own limit and use the one in Settings again.
+    #[serde(default)]
+    pub from_settings: bool,
+}
+
+/// The tool that reads and sets a project's own ceiling for the builder's shell commands.
+pub const COMMAND_LIMIT_TOOL: &str = "project_command_limit";
+
 /// An AI caller: an MCP client, or a CLI a coding agent Craft Anything started runs. What the
 /// person allows (approvals, asset spending) is theirs to loosen; such a caller may only tighten it.
 fn agent(ctx: &Ctx<'_>) -> bool {
@@ -449,7 +476,7 @@ fn project_build_budget(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOutput, 
             };
             if agent && raises {
                 return Err(ToolError::new(ErrorCode::NoPermission, "An agent can't raise or remove what this project's builds may spend.")
-                    .with_remediation("Ask the person to change it with the CLI. An agent may lower it."));
+                    .with_remediation("Ask the person to change it in the app (the project's page) or with the CLI. An agent may lower it."));
             }
             m.build_budget_usd = next;
             Ok(())
@@ -461,6 +488,58 @@ fn project_build_budget(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOutput, 
         "budget_usd": ws.manifest.build_budget(),
         "api_billed_usd": usage.clone().known().map(|u| u.api_billed_usd),
         "usage_unreadable": usage.is_unreadable(),
+    })))
+}
+
+fn project_command_limit(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOutput, ToolError> {
+    let p: CommandLimitParams = parse_params(params)?;
+    let mut ws = open(&p.project)?;
+    let range = crate::settings::COMMAND_LIMIT_MINUTES;
+    let next = match (p.minutes, p.from_settings) {
+        (Some(_), true) => return Err(ToolError::invalid("Give minutes or from_settings, not both.")),
+        (Some(m), false) if !range.contains(&m) => return Err(ToolError::invalid(format!("minutes must be between {} and {}.", range.start(), range.end()))),
+        (Some(m), false) => Some(Some(m)),
+        (None, true) => Some(None),
+        (None, false) => None,
+    };
+    let build = ctx.session.settings.build.clone();
+    if let Some(next) = next {
+        // An agent's session may have loaded Settings long ago, so its change is held against the
+        // Settings saved now too: the ceiling before is the lower of the two readings, the one
+        // after the higher, and a change that could raise it either way is refused.
+        let saved = if agent(ctx) {
+            let saved = crate::settings::Settings::saved_in(&ctx.session.config_dir()).ok_or_else(|| {
+                ToolError::new(ErrorCode::NoPermission, "The saved settings can't be read, so an agent's change to this limit can't be checked.")
+                    .with_remediation("Ask the person to change it in the app (the project's page) or with the CLI.")
+            })?;
+            Some(saved.build)
+        } else {
+            None
+        };
+        ws.try_set_person(|m| {
+            let readings = |m: &crate::workspace::Manifest| {
+                let session = build.command_limit_for(m);
+                saved.as_ref().map_or((session, session), |s| {
+                    let on_disk = s.command_limit_for(m);
+                    (session.min(on_disk), session.max(on_disk))
+                })
+            };
+            // Going back to Settings raises the ceiling when the project's own was lower.
+            let (before, _) = readings(m);
+            m.command_limit_minutes = next;
+            let (_, after) = readings(m);
+            if saved.is_some() && after > before {
+                return Err(ToolError::new(ErrorCode::NoPermission, "An agent can't raise how long this project's build commands may run.")
+                    .with_remediation("Ask the person to change it in the app (the project's page) or with the CLI. An agent may lower it."));
+            }
+            Ok(())
+        })?;
+    }
+    let minutes = |d: std::time::Duration| d.as_secs() / 60;
+    Ok(ToolOutput::Value(json!({
+        "minutes": ws.manifest.command_limit_minutes,
+        "settings_minutes": minutes(build.command_limit()),
+        "in_effect_minutes": minutes(build.command_limit_for(&ws.manifest)),
     })))
 }
 
@@ -1098,6 +1177,76 @@ mod tests {
         let read = call(Caller::Cli, json!({"project": project, "no_limit": true})).unwrap();
         assert_eq!((saved(), read["budget_usd"].clone()), (None, Value::Null), "the person removes it");
         assert!(call(Caller::Cli, json!({"project": project, "budget_usd": 5.0, "no_limit": true})).is_err(), "not both");
+    }
+
+    /// #2429: the person raises, lowers and clears a project's own command limit; an agent may
+    /// read and lower the limit in effect, never raise it, also not by going back to a higher
+    /// Settings value.
+    #[test]
+    fn only_the_person_raises_a_projects_command_limit() {
+        let d = tempfile::tempdir().unwrap();
+        let ws = Workspace::create(d.path(), "Game", "A game", TargetRef::None).unwrap();
+        let e = Engine::new(crate::testing::session());
+        e.session().settings.build.command_limit_minutes = 120;
+        let call = |caller, p: Value| e.call(COMMAND_LIMIT_TOOL, p, CallOptions::new(caller)).map(|o| o.to_json()["result"].clone());
+        let saved = || Workspace::open(&ws.root).unwrap().manifest.command_limit_minutes;
+        let project = json!(ws.root);
+        call(Caller::Cli, json!({"project": project, "minutes": 30})).unwrap();
+        call(Caller::Cli, json!({"project": project, "minutes": 240})).unwrap();
+        assert!(saved() > Some(30), "the person raises it");
+        let lowered = call(Caller::Cli, json!({"project": project, "minutes": 60})).unwrap();
+        assert!(lowered["in_effect_minutes"].as_u64() < lowered["settings_minutes"].as_u64(), "and lowers it below Settings: {lowered}");
+        for caller in [Caller::Mcp, Caller::Agent] {
+            let before = saved();
+            for p in [json!({"project": project, "minutes": 90}), json!({"project": project, "from_settings": true})] {
+                let refused = call(caller, p.clone()).unwrap_err();
+                assert_eq!(refused.code, ErrorCode::NoPermission, "{caller:?} {p}: {refused:?}");
+                assert_eq!(saved(), before, "{caller:?} {p}: unchanged");
+            }
+            assert!(call(caller, json!({"project": project, "minutes": 10})).is_ok());
+            assert!(saved() < before, "{caller:?} may lower it");
+            assert!(call(caller, json!({"project": project})).is_ok(), "{caller:?} may read it");
+            call(Caller::Cli, json!({"project": project, "minutes": 60})).unwrap();
+        }
+        let back = call(Caller::Cli, json!({"project": project, "from_settings": true})).unwrap();
+        assert_eq!((saved(), &back["in_effect_minutes"]), (None, &back["settings_minutes"]), "the person goes back to Settings");
+        call(Caller::Cli, json!({"project": project, "minutes": 480})).unwrap();
+        assert!(call(Caller::Agent, json!({"project": project, "from_settings": true})).is_ok(), "going back to a lower Settings value lowers it");
+        assert!(call(Caller::Cli, json!({"project": project, "minutes": 0})).is_err(), "at least a minute");
+        assert!(call(Caller::Cli, json!({"project": project, "minutes": 5, "from_settings": true})).is_err(), "not both");
+    }
+
+    /// The Settings a long-lived agent session loaded may be out of date: its change to a
+    /// project's command limit is held against the Settings saved now as well, either way round,
+    /// and refused when those can't be read.
+    #[test]
+    fn stale_settings_dont_let_an_agent_raise_a_projects_command_limit() {
+        let d = tempfile::tempdir().unwrap();
+        let ws = Workspace::create(d.path(), "Game", "A game", TargetRef::None).unwrap();
+        let e = Engine::new(crate::testing::session());
+        let config = e.session().config_dir().join("config.toml");
+        let save = |minutes: u32| std::fs::write(&config, format!("[build]\ncommand_limit_minutes = {minutes}\n")).unwrap();
+        let call = |caller, p: Value| e.call(COMMAND_LIMIT_TOOL, p, CallOptions::new(caller)).map(|o| o.to_json()["result"].clone());
+        let saved = || Workspace::open(&ws.root).unwrap().manifest.command_limit_minutes;
+        let project = json!(ws.root);
+        let refused = |r: Result<Value, ToolError>| r.is_err_and(|e| e.code == ErrorCode::NoPermission);
+        // Loaded at 10, since saved at 120: going back to Settings would give a new run 120.
+        e.session().settings.build.command_limit_minutes = 10;
+        save(120);
+        call(Caller::Cli, json!({"project": project, "minutes": 30})).unwrap();
+        assert!(refused(call(Caller::Agent, json!({"project": project, "from_settings": true}))));
+        assert_eq!(saved(), Some(30), "kept");
+        // Loaded at 120, since saved at 10: 60 would raise a new run's ceiling from 10.
+        e.session().settings.build.command_limit_minutes = 120;
+        save(10);
+        call(Caller::Cli, json!({"project": project, "from_settings": true})).unwrap();
+        assert!(refused(call(Caller::Agent, json!({"project": project, "minutes": 60}))));
+        assert_eq!(saved(), None, "kept");
+        assert!(call(Caller::Agent, json!({"project": project, "minutes": 5})).is_ok(), "lower than both may be set");
+        // Saved settings that can't be read can't be checked.
+        std::fs::write(&config, "not = [toml").unwrap();
+        assert!(refused(call(Caller::Agent, json!({"project": project, "minutes": 1}))));
+        assert!(call(Caller::Cli, json!({"project": project, "minutes": 1})).is_ok(), "the person still can");
     }
 
     #[test]

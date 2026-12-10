@@ -621,8 +621,14 @@ Every round spends the person's money or quota. One that can't do anything shoul
       8 hours). A command that times out tells the builder how long it ran, that it may ask for
       up to the ceiling if the work is real, and that a search of the whole disk, a watcher or a
       server never ends
-- [ ] The rest of the command limit: `grants.rs` records, for each agent, whether its shell is
-      limited by us, by itself, or not at all; a per-project value; the Settings › Builds field
+- [x] The rest of the command limit: `grants.rs` records, for each agent, who limits its shell
+      (`ShellLimit`: our own loop runs every command; Claude Code reads the `BASH_*` variables a
+      builder run sets, which a test checks against the run's environment; no agent here has
+      evidence of a limit of its own, so the rest say we don't limit them). A project may set its
+      own ceiling (`command_limit_minutes`, craft.json version 9; none uses Settings), read and set
+      with `project_command_limit` (an agent may only lower the ceiling in effect), and
+      `BuildSettings::command_limit_for` gives both `build_command_run` and the builder's
+      `agent_spec` their ceiling. Settings › Builds has "Command time limit"
 - [ ] **Choosing the limits** (both limits, a default each changes for people already using
       the app):
       the first-run screens get a Limits step after "Who builds" (the spending limit only for an
@@ -633,8 +639,11 @@ Every round spends the person's money or quota. One that can't do anything shoul
       Auto mode a feed line names them instead. An existing project gets a one-time card on its
       first build after the update: whatever pays for the builder, it says the command ceiling is
       now 2 hours and where to raise it; for an API-key builder it also offers the spending limit
-      (**$10**, **Another amount**, **No limit**). Both limits show on the project page. English
-      strings only
+      (**$10**, **Another amount**, **No limit**). English strings only
+- [x] Both limits show on the project page ("Build limits": the spending limit with what API keys
+      were billed, and the command time limit in effect, each changed through its tool, with a
+      note when the chosen builder isn't billed to an API key or its commands aren't limited by
+      us) and in Settings › Builds ("Command time limit", "Spending limit for new projects")
 - [x] Notes on changes people will notice: a `docs/changes/` fragment per behaviour change (what
       changed, why, how to change it back), `cargo xtask changes` to gather them into a "Changes
       you'll notice" section at the top of a release's notes, and a check that fails a PR

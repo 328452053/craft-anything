@@ -715,6 +715,9 @@ pub struct CraftApp {
     roles_floor: u64,
     /// A website sign-in window open from Make (one at a time; Start waits for it).
     pub signing_in: Option<u64>,
+    /// A change to the open project's build limits still being saved, by its tool: its control
+    /// waits for it, so the last choice is the one saved (two jobs could finish in either order).
+    pub(crate) limit_jobs: std::collections::HashMap<&'static str, u64>,
     /// The site Make last asked about (its sign-in key) and whether a sign-in is saved for it:
     /// read from disk once, not every frame, and read again after any job or chat tool ends.
     sign_in_known: Option<(String, bool)>,
@@ -850,6 +853,7 @@ impl CraftApp {
             saving: None,
             creating: None,
             signing_in: None,
+            limit_jobs: std::collections::HashMap::new(),
             sign_in_known: None,
             chat_jobs: Vec::new(),
             asking: Default::default(),
@@ -1332,7 +1336,13 @@ impl CraftApp {
             ("project_play", Ok(v)) if !v["closed_at_once"].is_null() => self.toast(pins::quit_at_once(&v), true),
             ("project_play", Ok(_)) => self.toast(tr("Starting… it opens in its own window."), false),
             ("project_play", Err(e)) => self.toast(format!("{} {}", tr("Couldn't start it."), e.for_people()), true),
-            ("project_assets_budget" | "project_assets_allow", Ok(_)) => self.assets_changed(),
+            (
+                "project_assets_budget"
+                | "project_assets_allow"
+                | craft_anything_engine::tools::project_tools::BUILD_BUDGET_TOOL
+                | craft_anything_engine::tools::project_tools::COMMAND_LIMIT_TOOL,
+                Ok(_),
+            ) => self.assets_changed(),
             (craft_anything_engine::tools::project_tools::USAGE_RESET_TOOL, r) => self.usage_reset(r),
             ("rebuild_question_ask", r) => self.question_done(r),
             ("project_build_finish", Ok(v)) => {
@@ -2039,6 +2049,7 @@ impl CraftApp {
         if self.creating == Some(job) {
             self.creating = None;
         }
+        self.limit_jobs.retain(|_, id| *id != job);
         if self.signing_in == Some(job) {
             self.signing_in = None;
         }
