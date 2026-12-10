@@ -4640,8 +4640,12 @@ Owner: open · Status: in progress
 
 ### R4.1 A macOS CLI that opens
 Owner: maintainers · Status: todo
-- [ ] **decision** A standalone macOS CLI that can carry its ticket, such as a stapled `.pkg`; that
-      needs a Developer ID Installer certificate in the release secrets
+- [x] **decision** A standalone macOS CLI that can carry its ticket, such as a stapled `.pkg`; that
+      needs a Developer ID Installer certificate in the release secrets. Decided: the copy inside
+      the app is the supported macOS command-line tool (the README gives the link to make first,
+      the zip second). A stapled `.pkg` waits for the whole suite, in craft-common-actions
+- [ ] An "Install the command-line tool" action (CLI and app, a registered tool) that makes the
+      link to the copy inside the app in a `bin` folder the person can write to
 
 ---
 
