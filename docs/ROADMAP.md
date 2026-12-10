@@ -517,12 +517,14 @@ Every round spends the person's money or quota. One that can't do anything shoul
       builds don't count against it (their estimates still show in the usage line). It stays
       separate from the asset budget. Nobody's limit changes unseen: see "Choosing the limits"
       below. R2.12's limits per asset type (from #503) now go ahead on this basis
-- [ ] The spending limit: `build_budget_usd` on the project (a manifest version step), a ToolSpec
-      to read and set it (an agent may only lower it, as with the asset budget), and a check
-      before each turn against what API keys were billed. At the limit, a card asks to raise it
-      or stop; under Auto mode the build stops and says why. With a limit set, a turn whose price
-      can't be known, or a key-billed turn that reported no use, stops and asks: it never counts
-      as money left
+- [x] The spending limit: `build_budget_usd` on the project (craft.json version 8; existing
+      projects keep no limit, new ones take `build.spending_limit_usd`, $10 by default), read and
+      set with `project_build_budget` (an agent may only read or lower it; removing it is a raise),
+      and checked before each builder turn against what API keys were billed. At the limit an
+      approval card asks to raise it or stop; under Auto mode the build stops and says why. With
+      a limit set, a key-billed turn with no price or no usage, or an unreadable usage.json,
+      stops and asks: it never counts as money left. Only our own loop on a paid service is
+      key-billed here; a coding agent's cost is an estimate, held by the next line
 - [ ] Hold the limit in each backend: the built-in API loop reserves each request's worst case
       (estimated input plus `max_tokens`, compaction and retries included) in a per-project
       ledger under a file lock (builds run in their own process, #1972), and settles it against

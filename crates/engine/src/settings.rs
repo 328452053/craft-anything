@@ -167,9 +167,48 @@ pub struct BuildSettings {
     /// when the original has them too. Off by default: then only what the build makes worse
     /// than the original is flagged.
     pub a11y_floor: bool,
+    /// The spending limit a new project's builds start with (US dollars): what builds billed to an
+    /// API key may spend before the build stops and asks. `"none"` starts new projects with no
+    /// limit. Each project keeps its own once created; read it through
+    /// [`BuildSettings::spending_limit`].
+    #[serde(with = "limit_or_none")]
+    pub spending_limit_usd: Option<f64>,
     /// The most minutes one of the builder's own shell commands may run when it asks for longer
     /// (#2429). Read through [`BuildSettings::command_limit`], which holds it to 1 minute to 8 hours.
     pub command_limit_minutes: u32,
+}
+
+/// An amount of dollars, or no limit. TOML has no null, so no limit is kept as the word `"none"`
+/// (a missing key is the default limit); null is read as no limit too, for a JSON caller.
+mod limit_or_none {
+    use serde::{Deserialize, Deserializer, Serializer};
+
+    #[derive(Deserialize)]
+    #[serde(untagged)]
+    enum Stored {
+        Amount(f64),
+        Word(String),
+        Nothing(()),
+    }
+
+    /// A damaged amount (negative, or not a number) is saved as the default limit: JSON has no
+    /// NaN, and the null it would become reads as no limit.
+    pub fn serialize<S: Serializer>(limit: &Option<f64>, s: S) -> Result<S::Ok, S::Error> {
+        match limit {
+            Some(amount) if amount.is_finite() && *amount >= 0.0 => s.serialize_f64(*amount),
+            Some(_) => s.serialize_f64(crate::workspace::BUILD_BUDGET_USD),
+            None => s.serialize_str("none"),
+        }
+    }
+
+    pub fn deserialize<'de, D: Deserializer<'de>>(d: D) -> Result<Option<f64>, D::Error> {
+        match Stored::deserialize(d)? {
+            Stored::Amount(amount) => Ok(Some(amount)),
+            Stored::Word(w) if w.trim().eq_ignore_ascii_case("none") => Ok(None),
+            Stored::Word(w) => Err(serde::de::Error::custom(format!("{w:?} isn't an amount of dollars or \"none\""))),
+            Stored::Nothing(()) => Ok(None),
+        }
+    }
 }
 
 /// How long one of the builder's own shell commands runs when it names no limit, unless the
@@ -189,6 +228,7 @@ impl Default for BuildSettings {
             picture_good_enough: None,
             parallel: 2,
             a11y_floor: false,
+            spending_limit_usd: Some(crate::workspace::BUILD_BUDGET_USD),
             command_limit_minutes: 120,
         }
     }
@@ -200,6 +240,12 @@ impl BuildSettings {
     pub fn widths(&self) -> Vec<u32> {
         let w: Vec<u32> = self.web_widths.iter().copied().filter(|w| (320..=3840).contains(w)).take(4).collect();
         if w.is_empty() { BuildSettings::default().web_widths } else { w }
+    }
+
+    /// The spending limit for a new project; none: no limit. An amount that isn't a sensible
+    /// number (negative, or too large to be one) gives the built-in default, never no limit.
+    pub fn spending_limit(&self) -> Option<f64> {
+        self.spending_limit_usd.map(|l| if l.is_finite() && l >= 0.0 { l } else { crate::workspace::BUILD_BUDGET_USD })
     }
 
     /// The ceiling for one of the builder's own shell commands: `command_limit_minutes`, held to
@@ -1345,6 +1391,28 @@ default = "Claude Code"
         assert_eq!(Settings::load_from(&path), s);
         let odd: Settings = toml::from_str("[assets]\nbudget_usd = -3.0\n").unwrap();
         assert_eq!(odd.assets.budget(), 5.0, "a negative budget isn't used");
+    }
+
+    /// #399: new projects' build spending limit is on unless the person turned it off, and "no
+    /// limit" survives a save, though TOML has no null.
+    #[test]
+    fn the_build_spending_limit_is_on_by_default_and_no_limit_is_kept() {
+        let old: Settings = toml::from_str("mode = \"experienced\"\n").unwrap();
+        assert!(old.build.spending_limit().is_some(), "a config from before the setting gets a limit");
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.toml");
+        let off = crate::tools::setup_tools::with_setting(&Settings::default(), "build.spending_limit_usd", serde_json::Value::Null).unwrap();
+        off.save_to(&path).unwrap();
+        assert_eq!(Settings::load_from(&path).build.spending_limit(), None, "no limit is kept");
+        let raised = crate::tools::setup_tools::with_setting(&off, "build.spending_limit_usd", serde_json::json!(25)).unwrap();
+        raised.save_to(&path).unwrap();
+        assert_eq!(Settings::load_from(&path).build.spending_limit(), Some(25.0));
+        let odd: Settings = toml::from_str("[build]\nspending_limit_usd = -3.0\n").unwrap();
+        assert!(odd.build.spending_limit().is_some_and(|l| l >= 0.0), "a damaged amount is never no limit");
+        // Changing any setting goes through JSON, which has no NaN: a damaged amount stays a limit.
+        let nan: Settings = toml::from_str("[build]\nspending_limit_usd = nan\n").unwrap();
+        let changed = crate::tools::setup_tools::with_setting(&nan, "auto_mode", serde_json::json!(false)).unwrap();
+        assert!(changed.build.spending_limit().is_some_and(|l| l >= 0.0), "{:?}", changed.build.spending_limit_usd);
     }
 
     #[test]

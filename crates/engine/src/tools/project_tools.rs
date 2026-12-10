@@ -192,6 +192,17 @@ pub fn specs() -> Vec<ToolSpec> {
             run: project_assets_budget,
         },
         ToolSpec {
+            id: BUILD_BUDGET_TOOL,
+            title: "Set a project's build spending limit",
+            summary: "Set what a project's builds billed to an API key may spend (US dollars) before the build stops and asks, remove the limit with no_limit, or read it with neither. Shows what API keys have been billed for its builds so far. Subscription and local-model builds don't count against it. Only the person raises or removes it: an agent's call may only read or lower it.",
+            beginner: "Changes how much a project's builds may spend on an API key.",
+            toolset: Toolset::Projects,
+            effects: Effects::WRITES_FILESYSTEM,
+            requires: Requires::Nothing,
+            input_schema: schema_of::<BuildBudgetParams>,
+            run: project_build_budget,
+        },
+        ToolSpec {
             id: "project_assets_allow",
             title: "Let a project generate assets",
             summary: "Turn on or off whether the builder may generate pictures and 3D models for a project (paid per asset from its asset budget, and only with an asset provider's key), or read it with no value. Off until the person turns it on: an agent's call may only read it or turn it off.",
@@ -374,6 +385,23 @@ pub struct BudgetParams {
     pub budget_usd: Option<f64>,
 }
 
+#[derive(Debug, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct BuildBudgetParams {
+    /// The project's folder.
+    pub project: PathBuf,
+    /// The new limit in US dollars (0 to 10 000); leave out to only read it.
+    #[serde(default)]
+    pub budget_usd: Option<f64>,
+    /// Remove the limit: builds may spend without stopping to ask.
+    #[serde(default)]
+    pub no_limit: bool,
+}
+
+/// The tool that reads and sets a project's build spending limit, named where a stop tells the
+/// person how to raise it.
+pub const BUILD_BUDGET_TOOL: &str = "project_build_budget";
+
 /// An AI caller: an MCP client, or a CLI a coding agent Craft Anything started runs. What the
 /// person allows (approvals, asset spending) is theirs to loosen; such a caller may only tighten it.
 fn agent(ctx: &Ctx<'_>) -> bool {
@@ -398,6 +426,42 @@ fn project_assets_budget(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOutput,
         })?;
     }
     Ok(ToolOutput::Value(json!({"budget_usd": ws.manifest.asset_budget_usd, "spent_usd": ws.assets_spent()})))
+}
+
+fn project_build_budget(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOutput, ToolError> {
+    let p: BuildBudgetParams = parse_params(params)?;
+    let mut ws = open(&p.project)?;
+    let next = match (p.budget_usd, p.no_limit) {
+        (Some(_), true) => return Err(ToolError::invalid("Give budget_usd or no_limit, not both.")),
+        (Some(b), false) if !b.is_finite() || !(0.0..=10_000.0).contains(&b) => return Err(ToolError::invalid("budget_usd must be between 0 and 10000.")),
+        (Some(b), false) => Some(Some(b)),
+        (None, true) => Some(None),
+        (None, false) => None,
+    };
+    if let Some(next) = next {
+        let agent = agent(ctx);
+        ws.try_set_person(|m| {
+            // No limit is the most a project may spend, so removing it raises it.
+            let raises = match (m.build_budget(), next) {
+                (None, _) => false,
+                (Some(_), None) => true,
+                (Some(now), Some(b)) => b > now,
+            };
+            if agent && raises {
+                return Err(ToolError::new(ErrorCode::NoPermission, "An agent can't raise or remove what this project's builds may spend.")
+                    .with_remediation("Ask the person to change it with the CLI. An agent may lower it."));
+            }
+            m.build_budget_usd = next;
+            Ok(())
+        })?;
+    }
+    // An unreadable usage.json is never shown as nothing billed.
+    let usage = ws.usage();
+    Ok(ToolOutput::Value(json!({
+        "budget_usd": ws.manifest.build_budget(),
+        "api_billed_usd": usage.clone().known().map(|u| u.api_billed_usd),
+        "usage_unreadable": usage.is_unreadable(),
+    })))
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
@@ -1003,6 +1067,37 @@ mod tests {
             assert!(call(caller, "project_assets_allow", json!({"project": ws.root, "allow": false})).is_ok());
             assert!(!saved().generate_assets, "{caller:?} may turn it off");
         }
+    }
+
+    /// #399: the person raises, lowers and removes a project's build spending limit; an agent may
+    /// read and lower it, never raise or remove it (no limit is the most a build may spend).
+    #[test]
+    fn only_the_person_raises_or_removes_the_build_spending_limit() {
+        let d = tempfile::tempdir().unwrap();
+        let ws = Workspace::create(d.path(), "Game", "A game", TargetRef::None).unwrap();
+        let e = Engine::new(crate::testing::session());
+        let call = |caller, p: Value| e.call(BUILD_BUDGET_TOOL, p, CallOptions::new(caller)).map(|o| o.to_json()["result"].clone());
+        let saved = || Workspace::open(&ws.root).unwrap().manifest.build_budget();
+        let project = json!(ws.root);
+        call(Caller::Cli, json!({"project": project, "budget_usd": 10.0})).unwrap();
+        call(Caller::Cli, json!({"project": project, "budget_usd": 20.0})).unwrap();
+        assert!(saved() > Some(10.0), "the person raises it");
+        assert_eq!(call(Caller::Cli, json!({"project": project, "budget_usd": 5.0})).unwrap()["budget_usd"], 5.0, "and lowers it");
+        for caller in [Caller::Mcp, Caller::Agent] {
+            let before = saved();
+            for p in [json!({"project": project, "budget_usd": 50.0}), json!({"project": project, "no_limit": true})] {
+                let refused = call(caller, p.clone()).unwrap_err();
+                assert_eq!(refused.code, ErrorCode::NoPermission, "{caller:?} {p}: {refused:?}");
+                assert_eq!(saved(), before, "{caller:?} {p}: unchanged");
+            }
+            assert!(call(caller, json!({"project": project, "budget_usd": 2.0})).is_ok());
+            assert!(saved() < before, "{caller:?} may lower it");
+            assert!(call(caller, json!({"project": project})).is_ok(), "{caller:?} may read it");
+            call(Caller::Cli, json!({"project": project, "budget_usd": 5.0})).unwrap();
+        }
+        let read = call(Caller::Cli, json!({"project": project, "no_limit": true})).unwrap();
+        assert_eq!((saved(), read["budget_usd"].clone()), (None, Value::Null), "the person removes it");
+        assert!(call(Caller::Cli, json!({"project": project, "budget_usd": 5.0, "no_limit": true})).is_err(), "not both");
     }
 
     #[test]

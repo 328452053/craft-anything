@@ -66,6 +66,14 @@
       "description": "The builder finished its turn and the run's checks haven't reported on it yet, so a run\nthat picks this up only needs to check: nothing is left to build.",
       "type": "boolean"
     },
+    "build_budget_usd": {
+      "description": "What builds billed to an API key may spend in this project before the build stops and asks\n(US dollars); none: no limit. Subscription and local-model builds don't count against it.\nThe person's, like the asset budget: read it through [`Manifest::build_budget`].",
+      "type": [
+        "number",
+        "null"
+      ],
+      "format": "double"
+    },
     "builder": {
       "description": "The AI the person chose to build this project (a backend's name); none: the default\nbuilder. The person's, like the budget.",
       "type": [

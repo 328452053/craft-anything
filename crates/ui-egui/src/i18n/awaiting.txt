@@ -182,3 +182,4 @@ no reply {n} s
 {backend}: new HTTP 429 refusal of the request sent at {time}
 Export the observed API as OpenAPI
 Waiting for your answer: {what}
+Set a project's build spending limit
