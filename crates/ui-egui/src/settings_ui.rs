@@ -210,7 +210,7 @@ fn one_control_with_subtitle(ui: &mut Ui, title: &str, sub: &str, add: impl FnOn
     });
 }
 
-fn row(ui: &mut Ui, title: &str, sub: &str, add: impl FnOnce(&mut Ui)) {
+pub(crate) fn row(ui: &mut Ui, title: &str, sub: &str, add: impl FnOnce(&mut Ui)) {
     row_with_subtitle(ui, title, &tr(sub), add);
 }
 
@@ -1526,7 +1526,7 @@ fn server_form_body(app: &mut CraftApp, ui: &mut Ui) {
 /// A number field; true when it changed.
 /// A number box drawn like the other controls: control height and font, and one width, so a
 /// column of them lines up.
-fn number<T: egui::emath::Numeric>(ui: &mut Ui, value: &mut T, range: std::ops::RangeInclusive<T>, prefix: &str, suffix: &str) -> bool {
+pub(crate) fn number<T: egui::emath::Numeric>(ui: &mut Ui, value: &mut T, range: std::ops::RangeInclusive<T>, prefix: &str, suffix: &str) -> bool {
     let h = widgets::control_height();
     ui.scope(|ui| {
         ui.style_mut().text_styles.insert(egui::TextStyle::Button, theme::medium(widgets::CONTROL_TEXT));

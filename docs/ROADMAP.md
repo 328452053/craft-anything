@@ -632,9 +632,13 @@ Every round spends the person's money or quota. One that can't do anything shoul
       with `project_command_limit` (an agent may only lower the ceiling in effect), and
       `BuildSettings::command_limit_for` gives both `build_command_run` and the builder's
       `agent_spec` their ceiling. Settings › Builds has "Command time limit"
-- [ ] **Choosing the limits** (both limits, a default each changes for people already using
-      the app): the first-run screens get a Limits step after "Who builds" (the spending limit
-      only for an API-key builder), which sets the Settings defaults. English strings only
+- [x] **Choosing the limits** (both limits, a default each changes for people already using
+      the app): the first-run screens have a Limits step after "Who builds" ("Limits on builds",
+      `first_run::limits`) with Settings › Builds' "Command time limit" and, only when the builder
+      is billed to an API key, "Spending limit for new projects"; for another builder it says its
+      builds aren't counted against one, and for one whose commands we don't run, that the time
+      limit doesn't reach them. What it sets is the Settings default (`settings_set` sets the same
+      keys); "No AI for now" skips it. English strings only
 - [x] The limits cards, asked like the spending card (a question in the project's inbox, so the
       app, `rebuild` in the CLI and `project_inbox_answer` over MCP all answer it; 30 minutes
       with no answer stops the build before it starts, and the next build asks again).
@@ -660,7 +664,8 @@ Every round spends the person's money or quota. One that can't do anything shoul
       `cargo xtask changes --check <base>`, which `cargo xtask ci` runs on pull requests; it
       compares `impl Default` fields, `default*` functions, `#[default]` variants,
       `#[serde(default)]` and the constants they use
-- [ ] Both limits ship with a `docs/changes/` note
+- [x] Both limits ship with a `docs/changes/` note (`r5.3-one-command-limit.md`,
+      `r5.3-build-spending-limit.md`, and `r5.3-limit-cards.md` for the cards)
 - [ ] Watch a real long build step (a Claude Code subagent's `find /` on Windows, as in #2429) and
       check the note appears once, names the command, and stops after Pause
 

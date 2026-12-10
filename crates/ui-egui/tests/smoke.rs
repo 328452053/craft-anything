@@ -109,6 +109,51 @@ fn first_run_walks_through_four_screens() {
     h.get_by_label("Just look inside");
 }
 
+/// R5.3: the builds' limits are asked right after Who builds, by keyboard too, are shown as
+/// chosen when the step is visited again, and become the Settings defaults the app saves.
+#[test]
+fn first_run_limits_step_sets_the_settings_defaults() {
+    use egui::accesskit::Role;
+    let mut h = harness(|| demo::app(demo::engine(Mode::Beginner, false)));
+    h.run_steps(3);
+    h.get_by_label("I'm new to this").click();
+    h.run_steps(3);
+    h.get_by_label("Continue").click();
+    h.run_steps(3);
+    assert_eq!(h.state().state.first_run, FirstRunStep::Limits);
+    let before = h.state().settings.build.clone();
+    assert!(before.spending_limit_usd.is_some(), "the demo's builder is billed to an API key, and new projects start with a limit");
+
+    // Typed into the field, as a keyboard user does (Up and Down move egui's focus instead).
+    h.get_by_role_and_label(Role::SpinButton, "Command time limit").focus();
+    h.run_steps(2);
+    h.key_press_modifiers(egui::Modifiers::COMMAND, egui::Key::A);
+    h.event(egui::Event::Text("45".into()));
+    h.key_press(egui::Key::Enter);
+    h.run_steps(2);
+    h.get_by_role_and_label(Role::CheckBox, "Stop at a limit").click();
+    h.run_steps(2);
+    let chosen = h.state().settings.build.command_limit_minutes;
+    assert!(chosen < before.command_limit_minutes, "the command limit was lowered by keyboard");
+
+    h.get_by_label("Continue").click();
+    h.run_steps(3);
+    assert_eq!(h.state().state.first_run, FirstRunStep::Purpose);
+    h.get_by_label("Back").click();
+    h.run_steps(3);
+    assert_eq!(h.state().state.first_run, FirstRunStep::Limits);
+    h.get_by_label("No limit");
+    h.get_by_label("Continue").click();
+    h.run_steps(3);
+    h.get_by_label("Continue").click();
+    h.run_steps(3);
+    h.get_by_label("Let's go").click();
+    assert!(wait(&mut h, |a| a
+        .engine
+        .try_session()
+        .is_some_and(|s| s.settings.first_run_done && s.settings.build.command_limit_minutes == chosen && s.settings.build.spending_limit_usd.is_none())));
+}
+
 /// A model server on another computer can be added from the first run's AI step, without
 /// leaving for Settings.
 #[test]

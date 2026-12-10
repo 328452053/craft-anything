@@ -111,6 +111,7 @@ const ACTIONS: &[Action] = &[
     // ---- Settings ----------------------------------------------------------------------------
     a("set_mode",            "Beginner or Experienced",                        Tool(&["settings_set"])),
     a("finish_first_run",    "finish the welcome steps",                       Tool(&["settings_set"])),
+    a("First run › Limits",  "the command time limit and new projects' spending limit, as Settings defaults", Tool(&["settings_set"])),
     a("Settings › Language", "the app's language",                             Tool(&["settings_set"])),
     a("Settings › Projects folder", "where new projects go",                   Tool(&["settings_set"])),
     a("Settings › Ghidra folder and Java", "where Ghidra and Java are",        Tool(&["settings_set"])),

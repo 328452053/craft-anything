@@ -106,12 +106,15 @@ impl Default for MakeDraft {
 
 pub use craft_anything_ai::rebuild::feed::{FeedItem, PlanStatus, PlanStep, UserItem};
 
-/// The first-run steps. Never more than four.
+/// The first-run steps. Never more than five.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub enum FirstRunStep {
     #[default]
     Welcome,
     Brain,
+    /// The builds' limits (R5.3): the command time limit, and the spending limit for a builder
+    /// billed to an API key.
+    Limits,
     Purpose,
     Done,
 }
@@ -121,8 +124,9 @@ impl FirstRunStep {
         match self {
             FirstRunStep::Welcome => 0,
             FirstRunStep::Brain => 1,
-            FirstRunStep::Purpose => 2,
-            FirstRunStep::Done => 3,
+            FirstRunStep::Limits => 2,
+            FirstRunStep::Purpose => 3,
+            FirstRunStep::Done => 4,
         }
     }
 }
