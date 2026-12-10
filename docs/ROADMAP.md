@@ -248,9 +248,12 @@ only when it's green and a maintainer has fully reviewed it, code as well as wor
       read as relative; drive-relative `D:foo` and root-relative `\foo` paths, and junctions, are
       also uncovered by the Linux tests. Treat them as outside and test them with a live `cmd /C`
       and PowerShell
-- [ ] **decision** First-time contributors' CI: GitHub holds their runs for approval, so their PRs
-      show no `gate` run (#490 and #413 were among them). Approve each push, or
-      change the repository's approval setting
+- [x] **decision** First-time contributors' CI: GitHub holds their runs for approval, so their PRs
+      show no `gate` run (#490 and #413 were among them). Decided: the approval setting stays on,
+      because a held run can't spend runner time or reach anything on a stranger's first push. A
+      maintainer reads the change and approves each push; a PR with no `gate` run is usually
+      waiting for that, not failing (its Actions page says so; a `[skip ci]` commit also gives
+      no run)
 - [ ] #193 changes the language list that #486 (merged) changed too: it needs a rebase. #468 looks
       redundant with #500: ask its author
 - [x] **decision** Wide PRs with no roadmap line: #416 (project goals) and #503 (asset providers).
