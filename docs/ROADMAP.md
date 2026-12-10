@@ -601,12 +601,15 @@ Every round spends the person's money or quota. One that can't do anything shoul
       Claude Code's ceiling drops from 8 hours to 2, which is announced (see "Choosing the
       limits" below). Agents whose shell we don't run get the feed notice only, and the app says
       so
-- [ ] The command limit: the ceiling feeds `build_command_run`'s clamp (default 10 min becomes
-      20) and Claude Code's `BASH_DEFAULT_TIMEOUT_MS` / `BASH_MAX_TIMEOUT_MS`. A command that
-      times out tells the builder how long it ran, that it may ask for up to the ceiling if the
-      work is real, and that a search of the whole disk, a watcher or a server never ends.
-      `grants.rs` records, for each agent, whether its shell is limited by us, by itself, or not
-      at all
+- [x] The command limit: a ceiling in Settings (`build.command_limit_minutes`, default 120, held
+      to 1-480; set by key with `settings_set`) feeds `build_command_run`'s clamp (default 10 min
+      becomes 20, or the ceiling if lower) and Claude Code's `BASH_DEFAULT_TIMEOUT_MS` /
+      `BASH_MAX_TIMEOUT_MS` (8 hours becomes the ceiling; the background-subagent wait keeps its
+      8 hours). A command that times out tells the builder how long it ran, that it may ask for
+      up to the ceiling if the work is real, and that a search of the whole disk, a watcher or a
+      server never ends
+- [ ] The rest of the command limit: `grants.rs` records, for each agent, whether its shell is
+      limited by us, by itself, or not at all; a per-project value; the Settings › Builds field
 - [ ] **Choosing the limits** (both limits, a default each changes for people already using
       the app):
       the first-run screens get a Limits step after "Who builds" (the spending limit only for an
