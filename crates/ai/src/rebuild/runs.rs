@@ -305,6 +305,7 @@ mod tests {
         let d = tempfile::tempdir().unwrap();
         let a = Workspace::create(d.path(), "A", "A game", TargetRef::None).unwrap();
         let b = Workspace::create(d.path(), "B", "A game", TargetRef::None).unwrap();
+        std::fs::remove_dir_all(b.inbox_dir()).unwrap();
         std::fs::write(b.inbox_dir(), b"not a folder").unwrap();
         let hub = hub();
         let mut set = RunSet::new(1).with_starter(StandIns::new().starter());

@@ -9,7 +9,7 @@
 //!   reference/           pictures of the original the person added (the look to match)
 //!   app/                 the generated project (its own git repository)
 //!   checks/              comparisons of the build against the target, one folder per round
-//!   inbox/               questions and approvals waiting for the person
+//!   inbox/               the save lock, questions and approvals waiting for the person
 //!   build-activity.log   what the runs did, line by line (with .old.log, the one before it)
 //! ```
 //!
@@ -32,6 +32,15 @@ use std::sync::PoisonError;
 pub mod progress;
 
 pub const MANIFEST: &str = "craft.json";
+
+/// The lock every writer of [`MANIFEST`] holds from its read to its write, so a save from another
+/// process can't land between them and be lost. It lives inside the project's reserved inbox, not
+/// at the root, so a file the person already has named `craft.lock` is never opened or changed.
+pub const MANIFEST_LOCK: &str = "inbox/craft.lock";
+/// How long a save waits for [`MANIFEST_LOCK`] before saying the project is busy.
+const MANIFEST_LOCK_WAIT: std::time::Duration = std::time::Duration::from_secs(2);
+/// How often a waiting save asks for [`MANIFEST_LOCK`] again.
+const MANIFEST_LOCK_POLL: std::time::Duration = std::time::Duration::from_millis(5);
 
 /// Folders a copy of a project leaves out: what a build makes again, which can be gigabytes.
 const REBUILT: &[&str] = &["node_modules", "target", ".godot", "Library", "Temp", ".venv", "__pycache__", ".next", ".turbo"];
@@ -942,6 +951,32 @@ pub struct Workspace {
     pub manifest: Manifest,
 }
 
+/// Take [`MANIFEST_LOCK`], waiting a moment for another save. The returned file holds the lock;
+/// dropping it releases it. Every caller keeps it from reading the manifest to writing it.
+fn lock_manifest(root: &Path) -> Result<std::fs::File, ToolError> {
+    crate::inbox::ensure_dir(root)?;
+    let path = root.join(MANIFEST_LOCK);
+    let file = craft_anything_platform::fs::open_lock_file(&path, true)?;
+    let started = std::time::Instant::now();
+    loop {
+        match file.try_lock() {
+            Ok(()) => return Ok(file),
+            Err(std::fs::TryLockError::WouldBlock) if started.elapsed() < MANIFEST_LOCK_WAIT => std::thread::sleep(MANIFEST_LOCK_POLL),
+            Err(std::fs::TryLockError::WouldBlock) => {
+                return Err(ToolError::new(ErrorCode::TimedOut, "Another writer is saving this project.")
+                    .with_remediation("Try again in a moment. Your change wasn't saved."));
+            }
+            Err(std::fs::TryLockError::Error(error)) => return Err(ToolError::io(path.display(), error)),
+        }
+    }
+}
+
+/// The refusal for a `craft.json` this build must not change.
+fn newer_manifest_error(newer: u32, name: &str) -> ToolError {
+    ToolError::unsupported(format!("{name} was made by a newer Craft Anything (craft.json version {newer}), so this one doesn't change it."))
+        .with_remediation("Update Craft Anything to keep working on this project. Nothing was written.")
+}
+
 /// The absolute form of a project path, for a child that changes into the project folder. An
 /// already-absolute path is kept; one that can't be made absolute is returned unchanged.
 pub fn absolute(path: &Path) -> PathBuf {
@@ -1236,24 +1271,31 @@ impl Workspace {
 
     /// Save the manifest. The fields the person owns (see [`Workspace::set_person`]) are kept as
     /// they are on disk, so a writer holding an older copy (a run that started before the person
-    /// raised the budget) can't undo their change.
+    /// raised the budget) can't undo their change. The read and the write happen under
+    /// [`MANIFEST_LOCK`], so no save from another process can land between them and be lost.
     pub fn save(&self) -> Result<(), ToolError> {
+        self.refuse_read_only()?;
+        let _lock = lock_manifest(&self.root)?;
         let mut m = self.manifest.clone();
         if let Ok(disk) = Workspace::open(&self.root) {
             m.take_person_fields(&disk.manifest);
         }
-        self.write_manifest(&m)
+        self.write_manifest_locked(&m)
     }
 
     /// Change the fields the person owns (the asset budget, whether assets are generated, the
     /// actions always allowed): start from what's on disk, apply `f` and save. This is the only
-    /// way they change.
+    /// way they change. The read, `f` and the write happen under [`MANIFEST_LOCK`], so what `f`
+    /// decides on is still what's saved when another process is saving too. `f` must not save the
+    /// manifest itself: the lock is already held.
     pub fn set_person(&mut self, f: impl FnOnce(&mut Manifest)) -> Result<(), ToolError> {
+        self.refuse_read_only()?;
+        let _lock = lock_manifest(&self.root)?;
         if let Ok(disk) = Workspace::open(&self.root) {
             self.manifest.take_person_fields(&disk.manifest);
         }
         f(&mut self.manifest);
-        self.write_manifest(&self.manifest)
+        self.write_manifest_locked(&self.manifest)
     }
 
     /// As [`Workspace::set_person`], but `f` sees the person's fields as saved now and may refuse
@@ -1261,20 +1303,31 @@ impl Workspace {
     /// earlier read: the person may have saved since. A project file that can't be read now is an
     /// error here, so `f` never decides on this copy's older values.
     pub fn try_set_person(&mut self, f: impl FnOnce(&mut Manifest) -> Result<(), ToolError>) -> Result<(), ToolError> {
+        self.refuse_read_only()?;
+        let _lock = lock_manifest(&self.root)?;
         let disk = Workspace::open(&self.root)?;
         self.manifest.take_person_fields(&disk.manifest);
         f(&mut self.manifest)?;
-        self.write_manifest(&self.manifest)
+        self.write_manifest_locked(&self.manifest)
     }
 
-    fn write_manifest(&self, m: &Manifest) -> Result<(), ToolError> {
+    /// The version of the copy read here and the one on disk: saving is refused when either is
+    /// newer than this build understands. This is checked again under [`MANIFEST_LOCK`]; checking
+    /// first keeps a project already known to be read-only from gaining a lock file.
+    fn refuse_read_only(&self) -> Result<(), ToolError> {
         let newer = self.manifest.version.max(self.version_on_disk());
         if newer > MANIFEST_VERSION {
-            return Err(ToolError::unsupported(format!(
-                "{} was made by a newer Craft Anything (craft.json version {newer}), so this one doesn't change it.",
-                self.manifest.name
-            ))
-            .with_remediation("Update Craft Anything to keep working on this project. Nothing was written."));
+            return Err(newer_manifest_error(newer, &self.manifest.name));
+        }
+        Ok(())
+    }
+
+    /// Write `m`, the caller holding [`MANIFEST_LOCK`], so the version read here is still the one
+    /// on disk when the write lands.
+    fn write_manifest_locked(&self, m: &Manifest) -> Result<(), ToolError> {
+        let newer = m.version.max(self.version_on_disk());
+        if newer > MANIFEST_VERSION {
+            return Err(newer_manifest_error(newer, &self.manifest.name));
         }
         let bytes = serde_json::to_vec_pretty(m).map_err(|e| ToolError::internal(e.to_string()))?;
         write_atomic(&self.root.join(MANIFEST), &bytes)
@@ -2521,6 +2574,100 @@ mod tests {
         assert!(u.priced);
     }
 
+    /// A run's save holds the project lock from its reread to its write: a person's save can't
+    /// land between them, and the person's newer value survives. A save that can't get the lock
+    /// reports busy instead of waiting forever (see the test below).
+    #[test]
+    fn a_save_waits_for_the_project_lock_and_keeps_the_persons_newer_value() {
+        use std::sync::mpsc;
+        use std::time::Duration;
+        let dir = tempfile::tempdir().unwrap();
+        let mut run = Workspace::create(dir.path(), "game", "A snake game", TargetRef::None).unwrap();
+        let root = run.root.clone();
+        run.manifest.status = Status::Building;
+        run.manifest.note = "Building".into();
+        // Another process is saving the person's change and holds the lock. Its write below stands
+        // in for a real `set_person`, which does the same read and write inside this lock.
+        let held = craft_anything_platform::fs::open_lock_file(&root.join(MANIFEST_LOCK), true).unwrap();
+        held.try_lock().unwrap();
+        let (started_tx, started) = mpsc::channel();
+        let (done, finished) = mpsc::channel();
+        let thread_root = root.clone();
+        let saving = std::thread::spawn(move || {
+            started_tx.send(()).unwrap();
+            let outcome = run.save();
+            let _ = done.send(outcome.map(|()| Workspace::open(&thread_root).unwrap().manifest));
+        });
+        started.recv().unwrap();
+        assert!(finished.recv_timeout(Duration::from_millis(150)).is_err(), "the save must wait for the lock");
+        // The person's save writes a lower budget before it lets the lock go.
+        let mut person = Workspace::open(&root).unwrap().manifest;
+        person.asset_budget_usd = 3.0;
+        write_atomic(&root.join(MANIFEST), &serde_json::to_vec_pretty(&person).unwrap()).unwrap();
+        drop(held);
+        let saved = finished.recv_timeout(Duration::from_secs(10)).unwrap().unwrap();
+        saving.join().unwrap();
+        assert_eq!(saved.asset_budget_usd, 3.0, "the person's newer budget is kept");
+        assert_eq!((saved.status, saved.note.as_str()), (Status::Building, "Building"), "the run's own fields are saved");
+    }
+
+    /// The check an agent's asset-budget change makes runs in the same lock as the save: a
+    /// person's lower budget written while the agent saves can't be raised by the agent's older
+    /// read. This is the interleaving review of #2773 found.
+    #[test]
+    fn an_agent_budget_change_waits_and_checks_the_persons_newest_value() {
+        use std::sync::mpsc;
+        use std::time::Duration;
+        let dir = tempfile::tempdir().unwrap();
+        let mut agent = Workspace::create(dir.path(), "game", "A snake game", TargetRef::None).unwrap();
+        let root = agent.root.clone();
+        // The person's save is the bare write below, inside the held lock; a real `set_person`
+        // takes the same lock across its read and write.
+        let held = craft_anything_platform::fs::open_lock_file(&root.join(MANIFEST_LOCK), true).unwrap();
+        held.try_lock().unwrap();
+        let (read_tx, read) = mpsc::channel();
+        let (go, proceed) = mpsc::channel();
+        let lowering = std::thread::spawn(move || {
+            agent.try_set_person(|m| {
+                let _ = read_tx.send(m.asset_budget_usd);
+                let _ = proceed.recv_timeout(Duration::from_secs(5));
+                // The rule `project_assets_budget` applies to an agent.
+                if 5.0 > m.asset_budget_usd {
+                    return Err(ToolError::new(ErrorCode::NoPermission, "an agent can't raise it"));
+                }
+                m.asset_budget_usd = 5.0;
+                Ok(())
+            })
+        });
+        let saw = read.recv_timeout(Duration::from_millis(150));
+        // The person saves a lower budget while the agent waits to check.
+        let mut person = Workspace::open(&root).unwrap().manifest;
+        person.asset_budget_usd = 3.0;
+        write_atomic(&root.join(MANIFEST), &serde_json::to_vec_pretty(&person).unwrap()).unwrap();
+        drop(held);
+        let _ = go.send(());
+        let outcome = lowering.join().unwrap();
+        assert!(saw.is_err(), "the manifest must not be read before the lock is taken: {saw:?}");
+        assert_eq!(outcome.unwrap_err().code, ErrorCode::NoPermission);
+        assert_eq!(Workspace::open(&root).unwrap().manifest.asset_budget_usd, 3.0, "the raise is refused, not saved");
+    }
+
+    /// A save that can't take the lock in time says the project is busy and writes nothing.
+    #[test]
+    fn a_save_that_cannot_get_the_project_lock_reports_busy() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut ws = Workspace::create(dir.path(), "game", "A snake game", TargetRef::None).unwrap();
+        let before = std::fs::read(ws.root.join(MANIFEST)).unwrap();
+        let held = craft_anything_platform::fs::open_lock_file(&ws.root.join(MANIFEST_LOCK), true).unwrap();
+        held.try_lock().unwrap();
+        let refused = ws.set_person(|m| m.asset_budget_usd = 42.0).unwrap_err();
+        assert_eq!(refused.code, ErrorCode::TimedOut);
+        assert_eq!(std::fs::read(ws.root.join(MANIFEST)).unwrap(), before, "nothing is written");
+        drop(held);
+        ws.set_person(|m| m.asset_budget_usd = 42.0).unwrap();
+        assert_eq!(Workspace::open(&ws.root).unwrap().manifest.asset_budget_usd, 42.0);
+    }
+
     #[test]
     fn a_run_holding_an_old_copy_keeps_the_persons_changes() {
         let dir = tempfile::tempdir().unwrap();
@@ -2987,6 +3134,22 @@ mod tests {
         assert_eq!(Workspace::open(&made.root).unwrap().manifest.limits_to_tell, None);
     }
 
+    /// A new project's first save keeps what `create_with` filled in and takes the lock, which
+    /// creates the inbox inside the new project.
+    #[test]
+    fn a_new_projects_first_save_keeps_its_fields_under_the_lock() {
+        let d = tempfile::tempdir().unwrap();
+        let ws = Workspace::create_with(d.path(), "New", "x", TargetRef::None, |m| {
+            m.stack = "Godot".into();
+            m.asset_budget_usd = 7.5;
+        })
+        .unwrap();
+        assert_eq!((ws.manifest.stack.as_str(), ws.manifest.asset_budget_usd), ("Godot", 7.5));
+        assert!(ws.root.join(MANIFEST_LOCK).is_file(), "the first save leaves its lock in the inbox");
+        let disk = Workspace::open(&ws.root).unwrap().manifest;
+        assert_eq!((disk.stack.as_str(), disk.asset_budget_usd, disk.version), ("Godot", 7.5, MANIFEST_VERSION));
+    }
+
     #[test]
     fn a_version_1_manifest_reads_as_a_usual_project_and_new_fields_are_saved_only_when_set() {
         let v1 = br#"{"version":1,"name":"Old","request":"x","target":{"kind":"none"},"created_ms":1,"updated_ms":1}"#;
@@ -3005,10 +3168,10 @@ mod tests {
         let d = tempfile::tempdir().unwrap();
         std::fs::write(d.path().join("index.html"), "<p>hi</p>").unwrap();
         let ws = Workspace::create_at(d.path(), "Site", "x", TargetRef::None, Some(ExistingFiles::Edit)).unwrap();
-        for own in ["craft.json", "feed.json", crate::feed::FEED_LOCK, "inbox/a.json", "reference/picture-1.png", "investigation.cany/x"] {
+        for own in ["craft.json", MANIFEST_LOCK, "feed.json", crate::feed::FEED_LOCK, "inbox/a.json", "reference/picture-1.png", "investigation.cany/x"] {
             assert!(ws.is_own_record(&ws.root.join(own)), "{own}");
         }
-        for theirs in ["index.html", "src/main.rs", "checks/round-1/notes.md", "craft.json.bak", "feed.lock"] {
+        for theirs in ["index.html", "src/main.rs", "checks/round-1/notes.md", "craft.json.bak", "feed.lock", "craft.lock"] {
             assert!(!ws.is_own_record(&ws.root.join(theirs)), "{theirs}");
         }
         if cfg!(windows) {
@@ -3208,6 +3371,64 @@ mod tests {
         assert_eq!(std::fs::read(mine.join("feed.lock")).unwrap(), personal_lock, "ordinary deletion preserves the app's root lock");
         assert!(!mine.join(MANIFEST).exists() && !mine.join("inbox").exists() && !mine.join(AGENT_SESSION_FILE).exists());
         assert!(!mine.join(crate::feed::FEED_LOCK).exists(), "an ordinary delete removes the owned lock record");
+    }
+
+    /// A `craft.lock` a person already had at the project root is their app file, not our lock:
+    /// saving uses the inbox lock, and duplicating and deleting a project leave their file or
+    /// folder (and its permissions) alone.
+    #[test]
+    fn a_legacy_root_craft_lock_is_the_persons_file() {
+        fn file(root: &Path) {
+            std::fs::write(root.join("craft.lock"), b"the person's file").unwrap();
+        }
+        fn directory(root: &Path) {
+            std::fs::create_dir(root.join("craft.lock")).unwrap();
+            std::fs::write(root.join("craft.lock/keep.txt"), b"keep").unwrap();
+        }
+        fn check_file(root: &Path) {
+            assert_eq!(std::fs::read(root.join("craft.lock")).unwrap(), b"the person's file");
+        }
+        fn check_directory(root: &Path) {
+            assert_eq!(std::fs::read(root.join("craft.lock/keep.txt")).unwrap(), b"keep");
+        }
+        let d = tempfile::tempdir().unwrap();
+        type Shape = (&'static str, fn(&Path), fn(&Path));
+        let shapes: [Shape; 2] = [("file", file, check_file), ("folder", directory, check_directory)];
+        for (name, make, check) in shapes {
+            let root = d.path().join(name);
+            std::fs::create_dir_all(&root).unwrap();
+            std::fs::write(root.join("index.html"), "<p>hi</p>").unwrap();
+            make(&root);
+            let mut ws = Workspace::create_at(&root, name, "x", TargetRef::None, Some(ExistingFiles::Edit)).unwrap();
+            #[cfg(unix)]
+            let before = std::fs::metadata(root.join("craft.lock")).unwrap();
+            ws.set_person(|m| m.asset_budget_usd = 42.0).unwrap();
+            ws.save().unwrap();
+            #[cfg(unix)]
+            let after = std::fs::metadata(root.join("craft.lock")).unwrap();
+            check(&root);
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                assert_eq!(before.permissions().mode() & 0o777, after.permissions().mode() & 0o777, "{name}: permissions unchanged");
+                assert_eq!(
+                    std::fs::metadata(ws.root.join(MANIFEST_LOCK)).unwrap().permissions().mode() & 0o777,
+                    0o600,
+                    "{name}: the lock is owner-only on Unix"
+                );
+            }
+            assert!(ws.root.join(MANIFEST_LOCK).is_file(), "{name}: the save lock is in the inbox");
+            assert!(!ws.is_own_record(&root.join("craft.lock")), "{name}: the root file is the person's");
+
+            let copy = ws.duplicate(&format!("{name} copy")).unwrap();
+            check(&copy.app_dir());
+            assert!(copy.root.join(MANIFEST_LOCK).is_file(), "{name}: the copy has its own lock");
+            check(&root);
+
+            ws.delete().unwrap();
+            check(&root);
+            assert!(!root.join(MANIFEST).exists() && !root.join("inbox").exists(), "{name}: the records are gone");
+        }
     }
 
     #[test]

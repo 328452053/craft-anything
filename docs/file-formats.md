@@ -169,8 +169,27 @@ Projection notices are translated by the UI before literal question and reply va
 inserted; CLI and MCP keep their English wording. They are not written back into the conversation. UI reply writes also run on a
 worker; a failed submission keeps the typed draft.
 
-Every feed save holds the permanent owner-only regular `<project>/inbox/feed.lock`, rereads the
-latest feed, and keeps receipt-bound replies saved by other request writers. Lock ordering is
+Every save of `<project>/craft.json` holds `<project>/inbox/craft.lock` from its reread of the
+file to its write, so no other save that takes the lock can land between them. The lock is
+owner-only on Unix; on Windows it inherits the permissions of the inbox it lives in. A save that
+cannot take the lock within two seconds reports that another writer is saving the project and
+writes nothing. The lock is a leaf: no feed or request lock is taken while it is held. It lives
+inside the project's already-reserved `inbox/`, not at the root, so a save never opens or locks a
+file the person already has named `craft.lock` (a copy still carries it as app content); an
+existing project gets the inbox and the lock on its next save. A file system that cannot lock
+files fails the save with its file-system error, as the feed lock does, so a project on such a
+drive can't be saved at all; that is a recorded choice, not a fallback to an unlocked write.
+Saving does not remove the lock file; copies exclude the inbox and
+ordinary deletion removes it with the other records, while a root-level `craft.lock` stays the
+person's file. Stable lock identity is guaranteed during normal saves only; coordinating
+concurrent project deletion, recreation and copying with these identities remains the separate
+project-lifecycle change.
+
+Every feed save holds the permanent regular `<project>/inbox/feed.lock` (owner-only on Unix; on
+Windows it inherits the inbox's permissions), rereads the latest feed, and keeps receipt-bound
+replies and error notices (a failed "always" save) that other writers saved. A live run doesn't
+reload those error notices; they appear when the conversation is next read (live refresh is a
+separate UI change). Lock ordering is
 request then feed; saving never takes a request lock. Competing submitters or feed writers
 report a busy error after two seconds. An absent inbox is created only under an existing
 project root, without creating ancestors; a linked or non-directory inbox is refused. Saving
