@@ -44,6 +44,7 @@ mod check;
 pub mod feed;
 mod kept_check;
 pub mod kinds;
+pub mod limits;
 mod locate;
 mod long_step;
 pub mod notes;
@@ -689,6 +690,10 @@ const LEAVING_REFRESH_WAIT: Duration = Duration::from_secs(2);
 const SPENDING_WAIT: Duration = Duration::from_secs(30 * 60);
 /// Cards about the spending limit one builder turn may show before the build stops.
 const SPENDING_CARDS: usize = 2;
+/// How long a card about the project's build limits waits for the person before the build stops,
+/// and how many times it is shown again after Change before the build stops without starting.
+const LIMITS_WAIT: Duration = Duration::from_secs(30 * 60);
+const LIMITS_CARDS: usize = 3;
 
 /// How often one turn is tried again at a rate limit before the build stops (#2379). Each try of a
 /// coding agent can cost tokens, so it ends even when the service never says the limit can't lift.
@@ -1037,6 +1042,7 @@ impl Worker {
             missing_program_stop(&ws.manifest.stack, |p| craft_anything_platform::which(p).is_some(), craft_anything_platform::in_flatpak())?;
         }
         self.spend.key_billed = spending::key_billed(&entry.config);
+        self.tell_limits(ws, &entry.config)?;
         let api_resumed = api.as_ref().is_some_and(crate::agent::ApiConversation::resumed);
         let kept = KeptHistory { in_mode: kept_without_api.in_mode || api_resumed, elsewhere: kept_without_api.elsewhere };
         let carrying_on = is_carrying_on(opts, kept.in_mode);
@@ -1549,6 +1555,149 @@ impl Worker {
         let answer = self.inbox.try_wait(&id, SPENDING_WAIT, &|| stop.is_cancelled())?;
         self.stop.check()?;
         Ok(answer.is_some_and(|a| a.allow == Some(true)))
+    }
+
+    /// R5.3: what the project still has to be told about its build limits, before the build does
+    /// anything else ([`limits`]): a card that waits for the person, or a line in the feed. A card
+    /// nobody answers in time, or never answered with what it asks for, stops the build without
+    /// starting it, and the project still owes it. So does a project file that can't be read when
+    /// the answer is saved: the run's own copy may be older than a limit the person set meanwhile.
+    fn tell_limits(&mut self, ws: &mut Workspace, config: &crate::BackendConfig) -> Result<(), ToolError> {
+        /// The card shown next.
+        enum Asking {
+            /// The card `limits::telling` gives.
+            First,
+            /// After Change: set them on the project's page, then Start.
+            AfterChange,
+            /// How much, after "Another amount"; with what was typed before when it wasn't an amount.
+            Amount(Option<String>),
+        }
+        // As saved now: a card answered in another run, or by the person meanwhile, isn't asked again.
+        let owed = Workspace::open(&ws.root).map_or(ws.manifest.limits_to_tell, |now| now.manifest.limits_to_tell);
+        let Some(owed) = owed else { return Ok(()) };
+        let commands_by_us = crate::cli_agents::grants::shell_limit(config).by_us();
+        let told = |ws: &mut Workspace| {
+            ws.try_set_person(|m| {
+                m.limits_to_tell = None;
+                Ok(())
+            })
+        };
+        let mut asking = Asking::First;
+        for _ in 0..LIMITS_CARDS {
+            let (facts, auto_mode, ask_new) = self.limit_facts(ws, commands_by_us);
+            let card = match &asking {
+                Asking::First => match limits::telling(owed, &facts, auto_mode, ask_new) {
+                    limits::Telling::Line(text) => {
+                        self.emit(RunEvent::Agent(AgentEvent::Status { text }));
+                        return told(ws);
+                    }
+                    limits::Telling::Card(card) => card,
+                },
+                Asking::AfterChange => limits::after_change_card(),
+                Asking::Amount(refused) => limits::amount_card(refused.as_deref()),
+            };
+            self.emit(RunEvent::Agent(AgentEvent::Status { text: "Waiting for your answer about this project's build limits…".into() }));
+            let Some(answer) = self.ask_card(&card)? else { return Err(limits::not_started(owed, true)) };
+            let reply = match &asking {
+                Asking::First => limits::reply(owed, &facts, &answer),
+                Asking::AfterChange => limits::reply_after_change(&answer),
+                Asking::Amount(_) => limits::reply_amount(&answer),
+            };
+            match reply {
+                limits::Reply::Start { every } => {
+                    if every {
+                        self.stop_asking_new_projects();
+                    }
+                    told(ws)?;
+                    // What starts is always shown: the limits as saved now, after any change.
+                    let (facts, ..) = self.limit_facts(ws, commands_by_us);
+                    self.emit(RunEvent::Agent(AgentEvent::Status { text: limits::starting_line(&facts) }));
+                    return Ok(());
+                }
+                limits::Reply::Change => {
+                    self.emit(RunEvent::Agent(AgentEvent::Status { text: limits::CHANGE_LINE.into() }));
+                    asking = Asking::AfterChange;
+                }
+                limits::Reply::Told => return told(ws),
+                limits::Reply::Spending(limit) => return self.set_offered_spending(ws, limit),
+                // Only "No limit" leaves none: anything that isn't an amount is asked about again.
+                limits::Reply::AskAmount => {
+                    let typed = answer.choice.or(answer.text).filter(|_| matches!(asking, Asking::Amount(_)));
+                    asking = Asking::Amount(typed);
+                }
+            }
+        }
+        Err(limits::not_started(owed, false))
+    }
+
+    /// What the limits cards say, as saved now, and whether Auto mode is on and a new project's
+    /// card is shown. Reads the session once (see [`Worker::agent_spec`]).
+    fn limit_facts(&self, ws: &Workspace, commands_by_us: bool) -> (limits::Facts, bool, bool) {
+        let now = Workspace::open(&ws.root).map_or_else(|_| ws.manifest.clone(), |w| w.manifest);
+        let s = self.engine.session();
+        let build = &s.settings.build;
+        let facts = limits::Facts {
+            key_billed: self.spend.key_billed,
+            commands_by_us,
+            spending: now.build_budget(),
+            offer: build.spending_limit().unwrap_or(craft_anything_engine::workspace::BUILD_BUDGET_USD),
+            command_minutes: build.command_limit_for(&now).as_secs() / 60,
+            command_from_settings: now.command_limit_minutes.is_none(),
+        };
+        (facts, s.settings.auto_mode, build.limits_before_first_build)
+    }
+
+    /// Post `card` as a question in the project's inbox and wait for its answer; none when nobody
+    /// answered in time.
+    fn ask_card(&mut self, card: &limits::Card) -> Result<Option<Answer>, ToolError> {
+        let kind = craft_anything_engine::inbox::RequestKind::Question;
+        let id = self.inbox.post(kind, &card.title, &card.detail, card.choices.clone(), card.allow_text, None)?;
+        self.relay_inbox();
+        let stop = self.stop.clone();
+        let answer = self.inbox.try_wait(&id, LIMITS_WAIT, &|| stop.is_cancelled())?;
+        self.stop.check()?;
+        Ok(answer)
+    }
+
+    /// "Start, and use these for every new project": new projects' first builds don't show the
+    /// card any more. Saved into config.toml as it is on disk now, not from this run's copy of the
+    /// settings, which may be older than a change made since. A save that fails is said, and the
+    /// build goes on.
+    fn stop_asking_new_projects(&self) {
+        let path = {
+            let mut s = self.engine.session();
+            s.settings.build.limits_before_first_build = false;
+            s.config_dir().join("config.toml")
+        };
+        let mut saved = craft_anything_engine::Settings::load_from(&path);
+        saved.build.limits_before_first_build = false;
+        if let Err(e) = saved.save_to(&path) {
+            self.emit(RunEvent::Agent(AgentEvent::Status {
+                text: format!(
+                    "Couldn't save that new projects start without this card ({}). Turn off \"Show the limits before a new project's first build\" in Settings › Builds instead.",
+                    e.message
+                ),
+            }));
+        }
+    }
+
+    /// The spending limit picked on the changed-limits card, which is offered only to a project
+    /// with none. One the person set while the card waited is theirs, and stays; a project file
+    /// that can't be read now stops the build with nothing written.
+    fn set_offered_spending(&mut self, ws: &mut Workspace, limit: Option<f64>) -> Result<(), ToolError> {
+        ws.try_set_person(|m| {
+            if m.build_budget_usd.is_none() {
+                m.build_budget_usd = limit;
+            }
+            m.limits_to_tell = None;
+            Ok(())
+        })?;
+        let text = match ws.manifest.build_budget() {
+            Some(limit) => format!("This project's spending limit is {}.", spending::usd(limit)),
+            None => "This project has no spending limit.".to_string(),
+        };
+        self.emit(RunEvent::Agent(AgentEvent::Status { text }));
+        Ok(())
     }
 
     /// Keep the session the agent reported, with the mode it ran in; a lost one leaves neither.

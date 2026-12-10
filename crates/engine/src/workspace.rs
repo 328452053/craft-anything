@@ -85,7 +85,7 @@ pub const GHIDRA_STOPPED: &str = "ghidra-stopped";
 pub const GHIDRA_STOP_LOCK: &str = "ghidra-stop.lock";
 
 /// The current `craft.json` format version. Bumping it means appending a step to [`MANIFEST_STEPS`].
-pub const MANIFEST_VERSION: u32 = 9;
+pub const MANIFEST_VERSION: u32 = 10;
 
 /// The steps that bring an older `craft.json` forward; step `i` goes from version `i` to `i + 1`.
 const MANIFEST_STEPS: &[versioned::Step<Value>] = &[
@@ -98,6 +98,7 @@ const MANIFEST_STEPS: &[versioned::Step<Value>] = &[
     manifest_v6_to_v7,
     manifest_v7_to_v8,
     manifest_v8_to_v9,
+    manifest_v9_to_v10,
 ];
 const _: () = assert!(MANIFEST_STEPS.len() == MANIFEST_VERSION as usize, "one step per craft.json version");
 
@@ -172,6 +173,18 @@ fn manifest_v8_to_v9(doc: &mut Value) -> Result<(), String> {
     if doc.is_object() { Ok(()) } else { Err("the manifest isn't a JSON object".into()) }
 }
 
+/// Version 10 adds what a project still has to be told about its build limits before its next
+/// build (`limits_to_tell`). A project from before it was made before the limits' defaults
+/// changed, so the step marks it `changed`: its next build first says so, once. A value an early
+/// build of this change already wrote is kept.
+fn manifest_v9_to_v10(doc: &mut Value) -> Result<(), String> {
+    let obj = doc.as_object_mut().ok_or("the manifest isn't a JSON object")?;
+    if !obj.contains_key("limits_to_tell") {
+        obj.insert("limits_to_tell".into(), Value::from("changed"));
+    }
+    Ok(())
+}
+
 /// Read a `craft.json` document of any version this build understands. A newer manifest is read
 /// as far as its fields are known and keeps its version, so [`Workspace::save`] refuses to write it.
 pub fn read_manifest(bytes: &[u8]) -> Result<Manifest, ToolError> {
@@ -234,6 +247,17 @@ impl TargetRef {
             TargetRef::None => String::new(),
         }
     }
+}
+
+/// What a project still has to be told about its build limits before its next build (R5.3).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum LimitsToTell {
+    /// A new project: the limits it will use, before its first build.
+    New,
+    /// A project from before the limits' defaults changed: the command time limit's new ceiling,
+    /// and a spending limit offered when it has none.
+    Changed,
 }
 
 /// Where a workspace is in its life.
@@ -512,6 +536,11 @@ pub struct Manifest {
     /// limit: read it through [`crate::settings::BuildSettings::command_limit_for`].
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub command_limit_minutes: Option<u32>,
+    /// What the project's next build first tells the person about its build limits; none once
+    /// they were told. A new project starts with `new` (set where the app, CLI and MCP make one), a
+    /// project from before version 10 with `changed`. The person's, like the spending limit.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub limits_to_tell: Option<LimitsToTell>,
     /// The person lets the builder generate pictures and 3D models (paid, so off until they turn
     /// it on; it also needs a key for an asset provider).
     #[serde(default)]
@@ -589,6 +618,7 @@ impl Manifest {
             asset_budget_usd: ASSET_BUDGET_USD,
             build_budget_usd: None,
             command_limit_minutes: None,
+            limits_to_tell: None,
             generate_assets: false,
             app_in_root: false,
             start_files: Vec::new(),
@@ -625,6 +655,7 @@ impl Manifest {
         self.asset_budget_usd = other.asset_budget_usd;
         self.build_budget_usd = other.build_budget_usd;
         self.command_limit_minutes = other.command_limit_minutes;
+        self.limits_to_tell = other.limits_to_tell;
         self.generate_assets = other.generate_assets;
         self.allowed_actions = other.allowed_actions.clone();
         self.builder.clone_from(&other.builder);
@@ -2934,6 +2965,26 @@ mod tests {
         let saved: Value = serde_json::from_slice(&std::fs::read(dir.path().join(MANIFEST)).unwrap()).unwrap();
         assert!(saved["version"].as_u64() > Some(8), "{saved}");
         assert_eq!(Workspace::open(dir.path()).unwrap().manifest.command_limit_minutes, Some(30));
+    }
+
+    /// R5.3: a project from before version 10 opens owing the card that says its limits changed,
+    /// with its other fields intact; telling it is saved and stays told. A project made now owes
+    /// nothing unless its maker says it is new.
+    #[test]
+    fn a_version_9_project_opens_owing_the_changed_limits_card_and_its_fields_intact() {
+        let mut old: Value = serde_json::from_slice(MANIFEST_V0.as_bytes()).unwrap();
+        old["version"] = 9.into();
+        old["command_limit_minutes"] = 30.into();
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join(MANIFEST), serde_json::to_vec(&old).unwrap()).unwrap();
+        let mut ws = Workspace::open(dir.path()).unwrap();
+        let m = &ws.manifest;
+        assert_eq!(m.limits_to_tell, Some(LimitsToTell::Changed));
+        assert_eq!((m.command_limit_minutes, m.agent_session.as_deref(), m.allowed_actions.as_slice()), (Some(30), Some("abc"), &["bash:npm".to_string()][..]));
+        ws.set_person(|m| m.limits_to_tell = None).unwrap();
+        assert_eq!(Workspace::open(dir.path()).unwrap().manifest.limits_to_tell, None, "told once");
+        let made = Workspace::create(dir.path(), "New", "x", TargetRef::None).unwrap();
+        assert_eq!(Workspace::open(&made.root).unwrap().manifest.limits_to_tell, None);
     }
 
     #[test]

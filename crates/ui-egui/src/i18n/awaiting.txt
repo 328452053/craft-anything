@@ -205,3 +205,4 @@ Saving the last change…
 {builder} isn't billed to an API key, so its builds don't count against this limit.
 {builder} runs on a server of your own, so its builds aren't billed and don't count against this limit.
 A build {builder} is already running keeps the limit it started with; a change here applies from the next build.
+Show the card

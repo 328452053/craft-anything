@@ -633,16 +633,21 @@ Every round spends the person's money or quota. One that can't do anything shoul
       `BuildSettings::command_limit_for` gives both `build_command_run` and the builder's
       `agent_spec` their ceiling. Settings › Builds has "Command time limit"
 - [ ] **Choosing the limits** (both limits, a default each changes for people already using
-      the app):
-      the first-run screens get a Limits step after "Who builds" (the spending limit only for an
-      API-key builder), which sets the Settings defaults. A new project shows a card before its
-      first build with the limits it will use, **Start** and **Change**, on every new project
-      until "Use these for every new project" is ticked; Settings › Builds has the same choice
-      ("Show the limits before a new project's first build"), so ticking it can be undone. Under
-      Auto mode a feed line names them instead. An existing project gets a one-time card on its
-      first build after the update: whatever pays for the builder, it says the command ceiling is
-      now 2 hours and where to raise it; for an API-key builder it also offers the spending limit
-      (**$10**, **Another amount**, **No limit**). English strings only
+      the app): the first-run screens get a Limits step after "Who builds" (the spending limit
+      only for an API-key builder), which sets the Settings defaults. English strings only
+- [x] The limits cards, asked like the spending card (a question in the project's inbox, so the
+      app, `rebuild` in the CLI and `project_inbox_answer` over MCP all answer it; 30 minutes
+      with no answer stops the build before it starts, and the next build asks again).
+      `craft.json` version 10 keeps what a project still has to be told (`limits_to_tell`: `new`
+      for a project made by the app, CLI or MCP, `changed` for one from before). A new project's
+      first build names the limits that hold its builder, with **Start**, **Start, and use these
+      for every new project** and **Change** (then a card with only Start says to set them on the project's page; on Start the feed names the limits as saved);
+      Settings › Builds has "Show the limits before a new project's first build". A project from
+      before says once that the command time limit is now the one in effect and where to raise
+      it, and offers a builder on an API key with no spending limit the Settings amount,
+      **Another amount** or **No limit**; a project that has a limit is only told it, so no answer
+      raises one. Under Auto mode, with the card turned off, or for a builder no limit of ours
+      holds, the feed names them instead (`rebuild/limits.rs`)
 - [x] Both limits show on the project page ("Build limits": the spending limit with what API keys
       were billed, and the command time limit in effect, each changed through its tool, with a
       note when the chosen builder isn't billed to an API key or its commands aren't limited by

@@ -376,6 +376,7 @@ impl CraftApp {
         if self.conversation_jobs.answers.contains_key(&key) {
             return;
         }
+        let every_new_project = answer.choice.as_deref() == Some(rebuild::limits::START_EVERY);
         let sender = self.open_run().filter(|run| run.is_running()).map(RebuildRun::answer_sender);
         let id = id.to_string();
         let job = self.jobs.spawn(tr("Send the answer"), false, move |_| {
@@ -383,7 +384,7 @@ impl CraftApp {
                 Some(sender) => sender.answer_as(&id, &answer, &shown),
                 None => Inbox::new(ws.inbox_dir()).answer_recorded(&ws, &id, &answer, &shown),
             };
-            Ok(Done::ProjectAnswer { root: ws.root, id, shown, result })
+            Ok(Done::ProjectAnswer { root: ws.root, id, shown, result, every_new_project })
         });
         self.conversation_jobs.answers.insert(key, job);
     }
@@ -506,12 +507,20 @@ impl CraftApp {
         id: String,
         shown: String,
         result: Result<String, craft_anything_engine::evidence::ToolError>,
+        every_new_project: bool,
     ) {
         let key = (root.clone(), id.clone());
         if self.conversation_jobs.answers.get(&key) != Some(&job) {
             return;
         }
         self.conversation_jobs.answers.remove(&key);
+        // "Start, and use these for every new project", once the card took it: the run saves it
+        // too, but the app saves its own copy of the settings over config.toml. A refused answer
+        // (the card had ended) leaves the card owed, and the setting as it was.
+        if every_new_project && result.is_ok() {
+            self.settings.build.limits_before_first_build = false;
+            self.settings_changed();
+        }
         if let Err(error) = &result {
             self.toast(error.for_people(), true);
         }
@@ -3281,6 +3290,31 @@ mod tests {
         settle_conversation(&mut app);
         assert!(!app.state.answers.contains_key(&id));
         assert!(app.state.feed.iter().any(|item| matches!(item, FeedItem::Ask { request, answer: Some(text), .. } if request.id == id && text == "Blue")));
+    }
+
+    /// R5.3: "Start, and use these for every new project" turns the app's own setting off only once
+    /// the card took the answer; a refused answer leaves the card owed and the setting on.
+    #[test]
+    fn using_the_limits_for_every_new_project_turns_the_setting_off_only_when_the_answer_is_taken() {
+        let d = tempfile::tempdir().unwrap();
+        let ws = Workspace::create(d.path(), "Notes", "Make notes", TargetRef::None).unwrap();
+        let inbox = Inbox::new(ws.inbox_dir());
+        let every = rebuild::limits::START_EVERY.to_string();
+        let id = inbox.post(RequestKind::Question, "Before the first build", "", vec![every.clone()], false, None).unwrap();
+        let path = ws.root.join(feed::FEED_FILE);
+        std::fs::create_dir(&path).unwrap();
+        let mut app = crate::demo::app(crate::demo::engine(craft_anything_engine::Mode::Beginner, true));
+        app.settings.build.limits_before_first_build = true;
+        app.workspace = Some(ws.clone());
+        app.state.feed = feed::for_display(&ws);
+        let answer = Answer { choice: Some(every.clone()), ..Default::default() };
+        app.answer_request(&id, answer.clone(), every.clone());
+        settle_conversation(&mut app);
+        assert!(app.settings.build.limits_before_first_build, "a refused answer changes nothing");
+        std::fs::remove_dir(&path).unwrap();
+        app.answer_request(&id, answer, every);
+        settle_conversation(&mut app);
+        assert!(!app.settings.build.limits_before_first_build);
     }
 
     #[test]

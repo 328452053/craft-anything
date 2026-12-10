@@ -333,6 +333,8 @@ pub enum Done {
         id: String,
         shown: String,
         result: Result<String, ToolError>,
+        /// It picked "Start, and use these for every new project" on a limits card.
+        every_new_project: bool,
     },
     /// A message's pictures were copied into its project (see `CraftApp::deliver`).
     Attached {
@@ -2140,7 +2142,7 @@ impl CraftApp {
             Done::PicturesAdded(added) => self.pictures_added(added),
             Done::Created { ws, request, backend, pictures, attached, feed } => self.created(*ws, request, backend, pictures, attached, feed),
             Done::ProjectFeed { root, items } => self.conversation_read(job, root, items),
-            Done::ProjectAnswer { root, id, shown, result } => self.answer_written(job, root, id, shown, result),
+            Done::ProjectAnswer { root, id, shown, result, every_new_project } => self.answer_written(job, root, id, shown, result, every_new_project),
             Done::Thumb { path, image } => self.thumb_ready(path, image),
             Done::Preview { path, image } => self.preview_ready(path, image),
             Done::Tool { tool, params, route, result, detach_workspace, detached_no_target } => {

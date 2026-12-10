@@ -123,6 +123,17 @@
       "type": "string",
       "default": ""
     },
+    "limits_to_tell": {
+      "description": "What the project's next build first tells the person about its build limits; none once\nthey were told. A new project starts with `new` (set where the app, CLI and MCP make one), a\nproject from before version 10 with `changed`. The person's, like the spending limit.",
+      "anyOf": [
+        {
+          "$ref": "#/$defs/LimitsToTell"
+        },
+        {
+          "type": "null"
+        }
+      ]
+    },
     "name": {
       "type": "string"
     },
@@ -333,6 +344,21 @@
       "required": [
         "title",
         "passed"
+      ]
+    },
+    "LimitsToTell": {
+      "description": "What a project still has to be told about its build limits before its next build (R5.3).",
+      "oneOf": [
+        {
+          "description": "A new project: the limits it will use, before its first build.",
+          "type": "string",
+          "const": "new"
+        },
+        {
+          "description": "A project from before the limits' defaults changed: the command time limit's new ceiling,\nand a spending limit offered when it has none.",
+          "type": "string",
+          "const": "changed"
+        }
       ]
     },
     "PageLikeness": {

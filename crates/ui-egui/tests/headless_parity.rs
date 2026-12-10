@@ -120,6 +120,7 @@ const ACTIONS: &[Action] = &[
     a("Settings › Asset budget", "budget for generated assets",                Tool(&["settings_set"])),
     a("Settings › Command time limit", "the ceiling for a builder's own commands", Tool(&["settings_set"])),
     a("Settings › Spending limit for new projects", "what a new project's API-key builds may spend", Tool(&["settings_set"])),
+    a("Settings › Show the limits before a new project's first build", "a card naming a new project's limits before its first build, or a feed line", Tool(&["settings_set"])),
     a("Settings › Draw the window with", "the renderer the window starts with (Windows)", Tool(&["settings_set"])),
     a("Settings (all)",      "see every setting",                              Tool(&["settings_show"])),
     a("Theme",               "light or dark",                                  UiOnly("a look, not a product action (it is stored in settings, so settings_set theme also works)")),

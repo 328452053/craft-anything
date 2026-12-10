@@ -223,6 +223,10 @@ pub struct BuildSettings {
     /// The most minutes one of the builder's own shell commands may run when it asks for longer
     /// (#2429). Read through [`BuildSettings::command_limit`], which holds it to 1 minute to 8 hours.
     pub command_limit_minutes: u32,
+    /// A new project's first build waits on a card that names the limits it will use, with Start
+    /// and Change (R5.3). Turned off by that card's "use these for every new project"; then the
+    /// build's feed names them instead.
+    pub limits_before_first_build: bool,
 }
 
 /// An amount of dollars, or no limit. TOML has no null, so no limit is kept as the word `"none"`
@@ -278,6 +282,7 @@ impl Default for BuildSettings {
             a11y_floor: false,
             spending_limit_usd: Some(crate::workspace::BUILD_BUDGET_USD),
             command_limit_minutes: 120,
+            limits_before_first_build: true,
         }
     }
 }

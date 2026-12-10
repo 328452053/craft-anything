@@ -1599,6 +1599,14 @@ fn builds(app: &mut CraftApp, ui: &mut Ui) {
             }
         },
     );
+    row(
+        ui,
+        "Show the limits before a new project's first build",
+        "A card names the limits a new project will use, and its build starts when you pick Start. Off, the build's feed names them instead.",
+        |ui| {
+            changed |= widgets::toggle(ui, &mut b.limits_before_first_build, "Show the card").changed();
+        },
+    );
     ui.add_space(theme::space::SM);
     if let Some(bytes) = app.pinned_copy_bytes {
         row(ui, "Pinned builds", "Size", |ui| {

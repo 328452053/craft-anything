@@ -113,7 +113,7 @@ pub(super) fn raise_still_applies(card_limit: f64, saved_now: Option<f64>) -> bo
 }
 
 /// The most the tool takes, so a raise from the card is one it would accept.
-const MAX_LIMIT: f64 = 10_000.0;
+pub(super) const MAX_LIMIT: f64 = 10_000.0;
 
 /// What raising the limit from the card sets it to: what was billed plus as much again as the
 /// limit (at least $5), in whole cents. None when the most the tool takes leaves no room past what
@@ -124,7 +124,7 @@ pub(super) fn raised(limit: f64, billed: f64) -> Option<f64> {
     (to > billed && to > limit).then_some(to)
 }
 
-fn usd(x: f64) -> String {
+pub(super) fn usd(x: f64) -> String {
     format!("${x:.2}")
 }
 

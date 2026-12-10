@@ -66,6 +66,8 @@ impl NewProjectFields<'_> {
         m.build_budget_usd = self.build_budget;
         m.generate_assets = self.generate_assets;
         m.builder = self.builder.map(str::to_string);
+        // Its first build names the limits it will use first (R5.3).
+        m.limits_to_tell = Some(craft_anything_engine::workspace::LimitsToTell::New);
     }
 }
 
