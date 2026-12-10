@@ -14,6 +14,51 @@ pub enum Mode {
     Experienced,
 }
 
+/// How the desktop app draws its window, as the person chose in Settings. Only Windows reads it;
+/// elsewhere it is kept but changes nothing. `Automatic` tries DX12 first and moves on to the next
+/// renderer after a start that failed (the app's `renderer` module); the others always start with
+/// that renderer, unless a start with it failed to open the window. The words in config.toml are
+/// the app's own names for the renderers.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "lowercase")]
+pub enum RendererChoice {
+    #[default]
+    Automatic,
+    /// DX12 on the graphics card.
+    Dx12,
+    /// DX12 with Windows' software renderer.
+    Warp,
+    Vulkan,
+    Gl,
+}
+
+impl RendererChoice {
+    /// Every choice, in the order Settings lists them.
+    pub const ALL: [RendererChoice; 5] = [RendererChoice::Automatic, RendererChoice::Dx12, RendererChoice::Warp, RendererChoice::Vulkan, RendererChoice::Gl];
+
+    /// Its word in config.toml and `settings_set`.
+    pub fn name(self) -> &'static str {
+        match self {
+            RendererChoice::Automatic => "automatic",
+            RendererChoice::Dx12 => "dx12",
+            RendererChoice::Warp => "warp",
+            RendererChoice::Vulkan => "vulkan",
+            RendererChoice::Gl => "gl",
+        }
+    }
+
+    /// What people read: in Settings, and in the app's start-failure dialog.
+    pub fn title(self) -> &'static str {
+        match self {
+            RendererChoice::Automatic => "Automatic",
+            RendererChoice::Dx12 => "DirectX 12",
+            RendererChoice::Warp => "Windows' software renderer",
+            RendererChoice::Vulkan => "Vulkan",
+            RendererChoice::Gl => "OpenGL",
+        }
+    }
+}
+
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct GhidraSettings {
@@ -100,6 +145,8 @@ pub struct Settings {
     /// App zoom, independent of the OS display scale. Absent until explicitly set.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub ui_scale: Option<f32>,
+    /// How the desktop app draws its window on Windows; read when it starts.
+    pub renderer: RendererChoice,
     /// UI language (BCP 47), empty = system.
     pub language: String,
     pub first_run_done: bool,
@@ -320,6 +367,7 @@ impl Default for Settings {
             deep_mode: false,
             theme: "system".into(),
             ui_scale: None,
+            renderer: RendererChoice::Automatic,
             language: String::new(),
             first_run_done: false,
             engines: EngineSettings::default(),

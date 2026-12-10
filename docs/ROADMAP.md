@@ -363,6 +363,17 @@ only when it's green and a maintainer has fully reviewed it, code as well as wor
 - [x] Limit the decision line above to what was measured (one RX 6900 XT, one driver, one Windows
       build) and say other Radeons and drivers aren't checked (#912 review)
       — claimed: 00xJS, branch docs/r5.2-radeon-idle-scope
+- [x] Let people choose how the window draws without an environment variable (owner's decision
+      on the Radeon line above): Settings › General › "Draw the window with" on Windows
+      (Automatic, DirectX 12, Windows' software renderer, Vulkan, OpenGL; `settings_set renderer
+      gl` without the app). `WGPU_BACKEND` and `CRAFT_ANYTHING_RENDERER` still win; a chosen
+      renderer whose start never opens the window is set aside for the Automatic chain until a
+      start happens with another choice (or the app updates): choosing another and then the
+      failed one again before restarting leaves it set aside. Each start writes what it draws with
+      in its start mark (`starting`), so a failure is blamed on the renderer that start used; a
+      start that can't write it sets the choice aside and doesn't relaunch. The app says which.
+      Unit-tested only, not tried on a real GPU
+      — claimed: Claude, branch feature/r5.2-renderer-choice
 - [x] Without a GPU (a VM over RDP, WARP) every frame cost about 0.3 s on all cores, so moving the
       mouse or clicking kept the CPU at 100% for as long as it lasted: WARP samples a texture about
       ten times slower than it loads one (likely, not confirmed inside WARP: wgpu's DX12 sampler
