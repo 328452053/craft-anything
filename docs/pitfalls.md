@@ -199,7 +199,9 @@ and releasing a shared ephemeral port.
 **A click aimed where a control was.** A UI test cleared a message by changing the app's state and
 clicked Test at once; the message's going had moved the form, so the click landed where the button
 had been and nothing ran, which looked like a worker too slow for `wait`. After changing state
-that moves the layout, run a frame or two before clicking.
+that moves the layout, run a frame or two before clicking. A background job moves it too (a project's
+facts arriving moved "Open in the workbench" 122 px), and on a busy machine it can finish after any
+fixed number of frames: wait for the jobs to finish (`settle` in the smoke tests), not for frames.
 
 **Fixtures that leak into each other.** A "nothing here" path sat beside a fake game folder in the
 same temp directory, and game detection walked up and found the game. Give each case its own

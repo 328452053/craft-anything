@@ -71,6 +71,14 @@ fn wait(h: &mut Harness<'static, CraftApp>, done: impl Fn(&CraftApp) -> bool) ->
     false
 }
 
+/// Wait until no background job is running, then draw a frame. What a job brings in (a project's
+/// facts, its pinned builds) moves the page, and a click aims at where a control was in the frame
+/// before: clicked while one is still running, it can land where the button no longer is.
+fn settle(h: &mut Harness<'static, CraftApp>) {
+    assert!(wait(h, |app| !app.busy() && app.jobs.running().next().is_none()), "the background jobs finished");
+    h.run_steps(1);
+}
+
 /// Wait for the conversation read that opening or starting a project dispatches.
 fn wait_for_user(h: &mut Harness<'static, CraftApp>, text: &str) -> bool {
     wait(h, |app| app.state.feed.iter().any(|item| matches!(item, craft_anything_ui_egui::state::FeedItem::User(user) if user.text() == text)))
@@ -3365,7 +3373,7 @@ fn a_check_shows_the_claims_that_dont_hold_and_the_rest_on_request() {
         demo::fill_project(&mut a);
         a
     });
-    h.run_steps(3);
+    settle(&mut h);
     h.get_by_label("2 of 3 requirements met");
     h.get_by_label("/about doesn't scroll sideways at 390 px: it's 412 px wide");
     assert!(h.query_by_label("The start page loads every file it asks for").is_none(), "the ones that hold wait behind a click");
@@ -5289,6 +5297,7 @@ fn opening_the_workbench_from_a_project_opens_its_own_target() {
     h.state_mut().open_workspace(ws);
     h.run_steps(3);
     assert_eq!(h.state().state.screen, Screen::Project);
+    settle(&mut h);
     h.get_by_label("Open in the workbench").click();
     assert!(
         wait(&mut h, |a| a.state.screen == Screen::Workbench && a.view.active_target().is_some_and(|t| t.path == path)),
@@ -5327,7 +5336,7 @@ fn a_project_is_renamed_duplicated_and_deleted_from_its_page() {
         a.open_workspace(ws);
         a
     });
-    h.run_steps(3);
+    settle(&mut h);
     h.get_by_label("Rename").click();
     h.run_steps(2);
     assert_eq!(h.state().state.modal, Some(Modal::Rename(root.clone())));
@@ -5338,9 +5347,11 @@ fn a_project_is_renamed_duplicated_and_deleted_from_its_page() {
 
     assert!(wait(&mut h, |a| a.workspace.as_ref().is_some_and(|w| w.manifest.name == "Snake II")), "renamed through project_rename");
 
+    settle(&mut h);
     h.get_by_label("Duplicate").click();
     assert!(wait(&mut h, |a| a.projects.iter().any(|w| w.manifest.name == "Snake II copy")), "the copy is listed");
 
+    settle(&mut h);
     h.get_by_label("Delete the project").click();
     h.run_steps(2);
     h.get_by_label("Delete Snake II?");
