@@ -191,6 +191,7 @@ fn run(cli: &Cli, a: &RebuildArgs) -> Result<bool, ToolError> {
     }
     let mut ok = false;
     let mut line_open = false;
+    let mut print_failed = false;
     loop {
         if INTERRUPTED.load(Ordering::SeqCst) {
             run.stop();
@@ -201,25 +202,14 @@ fn run(cli: &Cli, a: &RebuildArgs) -> Result<bool, ToolError> {
                     end_line(&mut line_open);
                     println!("[{}] {text}", step.label());
                 }
-                RunEvent::Agent(AgentEvent::TextDelta { text }) => {
-                    print!("{text}");
-                    line_open = !text.ends_with('\n');
-                }
-                RunEvent::Agent(AgentEvent::ToolStarted { tool, input, .. }) => {
-                    end_line(&mut line_open);
-                    println!("  · {}", rebuild::activity::describe(&tool, &input, &[]).words());
-                }
-                RunEvent::Agent(AgentEvent::Error { message, remediation, log }) => {
-                    end_line(&mut line_open);
-                    println!("  ! {message}");
-                    if let Some(r) = remediation {
-                        println!("{r}");
-                    }
-                    if let Some(l) = log {
-                        println!("  log: {}", l.display());
+                RunEvent::Agent(e) => {
+                    // A closed terminal mustn't stop the build: the project's activity log has it all.
+                    if let Err(err) = show_agent(&e, &mut std::io::stdout().lock(), &mut std::io::stderr().lock(), &mut line_open)
+                        && !std::mem::replace(&mut print_failed, true)
+                    {
+                        log::warn!("couldn't print the run's progress: {err}");
                     }
                 }
-                RunEvent::Agent(_) => {}
                 RunEvent::Note { shown, .. } => {
                     end_line(&mut line_open);
                     println!("  + {shown}");
@@ -260,6 +250,57 @@ fn run(cli: &Cli, a: &RebuildArgs) -> Result<bool, ToolError> {
     }
     let _ = std::io::stdout().flush();
     Ok(ok)
+}
+
+/// Print one of the builder's events: what it says as it comes, each tool it starts, its errors,
+/// and the lines the project's activity log records for the rest (statuses and the end of each
+/// turn on stdout, the agent's own stderr on stderr), in the log's words. A tool's result and a
+/// permission the run answers itself are left to the log.
+fn show_agent(e: &AgentEvent, out: &mut impl std::io::Write, err: &mut impl std::io::Write, line_open: &mut bool) -> std::io::Result<()> {
+    match e {
+        AgentEvent::TextDelta { text } => {
+            write!(out, "{text}")?;
+            *line_open = !text.ends_with('\n');
+        }
+        AgentEvent::ToolStarted { tool, input, .. } => {
+            end_line_in(out, line_open)?;
+            writeln!(out, "  · {}", rebuild::activity::describe(tool, input, &[]).words())?;
+        }
+        AgentEvent::Error { message, remediation, log } => {
+            end_line_in(out, line_open)?;
+            writeln!(out, "  ! {message}")?;
+            if let Some(r) = remediation {
+                writeln!(out, "{r}")?;
+            }
+            if let Some(l) = log {
+                writeln!(out, "  log: {}", l.display())?;
+            }
+        }
+        _ => match rebuild::activity::agent_line(e).map(|(kind, words)| (kind, rebuild::activity::logged(&words))) {
+            Some((_, line)) if line.is_empty() => {}
+            // A program's own stderr goes on stderr, on a line of its own where both reach one
+            // terminal.
+            Some((rebuild::activity::LineKind::Output, line)) => {
+                end_line_in(out, line_open)?;
+                out.flush()?;
+                writeln!(err, "{line}")?;
+            }
+            Some((_, line)) => {
+                end_line_in(out, line_open)?;
+                writeln!(out, "  - {line}")?;
+            }
+            None => {}
+        },
+    }
+    out.flush()
+}
+
+fn end_line_in(out: &mut impl std::io::Write, open: &mut bool) -> std::io::Result<()> {
+    if *open {
+        writeln!(out)?;
+        *open = false;
+    }
+    Ok(())
 }
 
 fn end_line(open: &mut bool) {
@@ -322,5 +363,56 @@ fn prompt_answer(r: &Request) -> Answer {
             let line = read_line().to_lowercase();
             Answer { allow: Some(line.starts_with('y') || line.starts_with('a')), always: line.starts_with('a'), ..Default::default() }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn shown(events: &[AgentEvent]) -> (String, String) {
+        let (mut out, mut err, mut open) = (Vec::new(), Vec::new(), false);
+        for e in events {
+            show_agent(e, &mut out, &mut err, &mut open).unwrap();
+        }
+        (String::from_utf8(out).unwrap(), String::from_utf8(err).unwrap())
+    }
+
+    #[test]
+    fn a_status_is_printed_on_its_own_line_in_the_logs_words() {
+        let status = AgentEvent::Status { text: "Task T2's check already passes before it's built,\nso a self-test step takes its place.".into() };
+        let events = [AgentEvent::TextDelta { text: "Looking at it".into() }, status.clone()];
+        let (out, err) = shown(&events);
+        let Some((_, words)) = rebuild::activity::agent_line(&status) else { panic!("the log records a status") };
+        let line = rebuild::activity::logged(&words);
+        assert!(out.lines().any(|l| l.ends_with(&line)), "{out:?}");
+        assert!(out.starts_with("Looking at it\n"), "the builder's open line ends first: {out:?}");
+        assert!(err.is_empty());
+    }
+
+    #[test]
+    fn the_builders_words_alone_print_as_they_came() {
+        let events = [AgentEvent::TextDelta { text: "Built ".into() }, AgentEvent::TextDelta { text: "it.\nDone".into() }];
+        assert_eq!(shown(&events), ("Built it.\nDone".to_string(), String::new()));
+    }
+
+    #[test]
+    fn only_what_the_log_records_is_added_and_a_programs_stderr_stays_on_stderr() {
+        let quiet = [
+            AgentEvent::ToolFinished { call_id: "1".into(), tool: "Read".into(), ok: false, summary: "no such file".into(), evidence_id: None },
+            AgentEvent::ConsentNeeded { call_id: "2".into(), tool: "Bash".into(), title: "Run it".into(), explanation: String::new() },
+            AgentEvent::Raw { kind: craft_anything_ai::raw::RawKind::ToolResult, call_id: None, text: "everything".into() },
+            AgentEvent::Status { text: "  ".into() },
+        ];
+        assert_eq!(shown(&quiet), (String::new(), String::new()), "the CLI prints nothing the log leaves out, and no empty lines");
+
+        let turn =
+            AgentEvent::TurnDone { backend: "B".into(), input_tokens: 5, output_tokens: 7, tokens_unknown: false, cost_usd: None, cost_is_estimate: false };
+        let (out, err) = shown(&[AgentEvent::TextDelta { text: "Half".into() }, AgentEvent::Output { text: "warning: slow disk".into() }, turn.clone()]);
+        assert!(err.contains("warning: slow disk") && !out.contains("warning"), "{out:?} / {err:?}");
+        assert!(out.starts_with("Half\n"), "the builder's open line ends before its stderr: {out:?}");
+        let Some((_, words)) = rebuild::activity::agent_line(&turn) else { panic!("the log records a turn's end") };
+        assert!(out.contains(&rebuild::activity::logged(&words)), "{out:?}");
+        assert!(!out.contains("\n\n"), "no blank line after the stderr line: {out:?}");
     }
 }
