@@ -181,10 +181,11 @@ fn a_paused_turn_is_never_sent_again() {
     let stop = worker.stop.clone();
     // Pause once the stand-in has started, not after a fixed delay: on a busy machine the turn's
     // own setup took longer than the delay, so it was stopped before it was sent (no attempt).
+    // Wait for the whole attempt line: the shell creates the file before it writes the line.
     let started = ws.root.join("attempts");
     let pause = std::thread::spawn(move || {
         let give_up = std::time::Instant::now() + Duration::from_secs(15);
-        while !started.exists() && std::time::Instant::now() < give_up {
+        while !std::fs::read_to_string(&started).is_ok_and(|s| s.ends_with('\n')) && std::time::Instant::now() < give_up {
             std::thread::sleep(Duration::from_millis(20));
         }
         stop.cancel();
