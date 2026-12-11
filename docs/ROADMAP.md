@@ -2111,6 +2111,12 @@ Owner: open · Status: in progress
       `src/bin`-only app. Read those binaries, respect `autobins`, and cover the external-target
       and autobins cases; PR #2717
       — claimed: AlexJoaquimPereira, branch bugfix/r2.7-cargo-src-bin-programs
+- [ ] The Rust + macroquad stack doesn't say how to save the `--screenshot` picture, so local
+      models invent capture calls that don't exist and never pass the check (#2888). Give its
+      steps the recipe: `get_screen_data().export_png(path)` after frame 120, its folder made
+      first (`export_png` panics without it), then exit, and say that `root_ui()` widgets aren't in
+      that picture
+      — claimed: justinjohn0306, branch bugfix/r2.7-macroquad-screenshot
 
 ### R2.8 Clean room means clean room
 Owner: maintainers · Status: in progress
