@@ -770,9 +770,10 @@ fn names_controls(c: &str) -> bool {
 }
 
 /// The records a shell command is judged by name for: the manifest (where the approvals are kept),
-/// its lock (whose identity every save depends on) and the feed. The inbox is judged by its path
-/// ([`reaches_inbox`]).
-const RECORD_NAMES: &[&str] = &[crate::workspace::MANIFEST, crate::workspace::MANIFEST_LOCK, crate::feed::FEED_FILE];
+/// its lock (whose identity every save depends on), the feed, and the spending ledger and its lock
+/// (what holds a build to its spending limit). The inbox is judged by its path ([`reaches_inbox`]).
+const RECORD_NAMES: &[&str] =
+    &[crate::workspace::MANIFEST, crate::workspace::MANIFEST_LOCK, crate::feed::FEED_FILE, crate::workspace::SPENDING_HOLDS, crate::workspace::SPENDING_LOCK];
 
 /// Whether a lower-cased command names what a builder mustn't change from the shell either: the
 /// project's manifest, the lock every save of it holds, its feed or its inbox (where answers are
@@ -2107,6 +2108,8 @@ mod tests {
             "echo '{}' > ../craft.json",
             "rm inbox/craft.lock",
             "echo x > inbox/craft.lock",
+            "echo '{}' > inbox/spending-holds.json",
+            "rm inbox/spending.lock",
             &format!("echo yes > \"{inbox}/1.answer.json\""),
             // The shell joins quoted pieces, and the marker can be taken away first.
             "env -u CRAFT_ANYTHING_AGENT craft-anything-cli project-approv'als-set' --kind publish --mode allow",

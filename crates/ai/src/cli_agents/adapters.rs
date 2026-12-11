@@ -259,6 +259,11 @@ pub trait AgentAdapter: Send + Sync {
     fn sign_in_fix(&self) -> Option<String> {
         None
     }
+    /// The arguments that stop one run once it has spent `usd` (R5.3), for an agent that takes such
+    /// a cap. `None`: it takes none, and is only checked between turns.
+    fn budget_args(&self, _usd: f64) -> Option<Vec<String>> {
+        None
+    }
     /// Whether what a build needs from this computer is there, for an agent that's handed our tool
     /// server, checked before a build starts. An agent that isn't handed it has nothing to check.
     /// `stop` ends the check when the person stops the build.
@@ -771,6 +776,11 @@ impl AgentAdapter for ClaudeCode {
 
     fn sign_in_fix(&self) -> Option<String> {
         sign_in_hint_in("login", in_flatpak(), self.folder.as_deref())
+    }
+
+    /// `--max-budget-usd`, which its `--help` lists for print mode (`-p`, as every run here is).
+    fn budget_args(&self, usd: f64) -> Option<Vec<String>> {
+        Some(vec!["--max-budget-usd".into(), format!("{usd:.2}")])
     }
 
     /// The session under Claude Code's own folder (see [`claude_session_file`]).

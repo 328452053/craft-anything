@@ -573,6 +573,15 @@ fn args_for(
     adapter.args(&ArgsCx { options: opts, prompt: &prompt, preamble, mcp, resume, builder, reads_checked, question, message_file, run_dir })
 }
 
+/// A builder on an API key is capped at what is left of the project's spending limit (`cap`, in
+/// cents), by an agent that takes a cap (R5.3). The cap goes first, where the saved extra arguments go.
+fn with_spending_cap(adapter: &dyn AgentAdapter, cap: Option<&std::sync::atomic::AtomicU64>, builder: bool, args: &mut Vec<String>) {
+    let cap = cap.map(|c| c.load(Ordering::SeqCst)).filter(|c| builder && *c != NO_SPENDING_CAP);
+    if let Some(extra) = cap.and_then(|cents| adapter.budget_args(cents as f64 / 100.0)) {
+        args.splice(0..0, extra);
+    }
+}
+
 /// The message written to a private file for one run, removed when the run is over.
 struct MessageFile(PathBuf);
 
@@ -971,7 +980,14 @@ pub struct CliSpec {
     /// A builder's ceiling for one of its own shell commands (`build.command_limit_minutes`);
     /// Claude Code is told it. Unused without `builder`.
     pub command_limit: std::time::Duration,
+    /// What a builder on an API key may spend in its next turn, in cents, set by the build before
+    /// each turn: an agent that takes a cap of its own (Claude Code's `--max-budget-usd`) is given it
+    /// (R5.3). [`NO_SPENDING_CAP`], or `None`, gives none.
+    pub spending_cap: Option<Arc<std::sync::atomic::AtomicU64>>,
 }
+
+/// [`CliSpec::spending_cap`]'s value when the project has no spending limit.
+pub const NO_SPENDING_CAP: u64 = u64::MAX;
 
 /// What a building run needs besides the working folder.
 #[derive(Debug, Clone)]
@@ -1021,6 +1037,7 @@ impl CliSpec {
             question: false,
             key: None,
             command_limit: craft_anything_engine::settings::BuildSettings::default().command_limit(),
+            spending_cap: None,
         }
     }
 }
@@ -1414,7 +1431,7 @@ fn run_cli(spec: &CliSpec, text: &str, retry: bool, tx: &Sender<AgentEvent>, sto
     // them writes them where the agent runs, and the folder's name is what the run is given.
     let run_dir = adapter.run_files().then(RunDir::make).flatten();
     let resume_arg = if adapter.resumes() { resume.as_deref() } else { None };
-    let args = args_for(
+    let mut args = args_for(
         adapter.as_ref(),
         &spec.options,
         text,
@@ -1425,6 +1442,7 @@ fn run_cli(spec: &CliSpec, text: &str, retry: bool, tx: &Sender<AgentEvent>, sto
         message_file.as_ref().map(|f| f.0.as_path()),
         run_dir.as_ref().map(|d| d.0.as_path()),
     );
+    with_spending_cap(adapter.as_ref(), spec.spending_cap.as_deref(), builder, &mut args);
     // A message the command line can't hold is refused here, with a fix, rather than by the
     // system with "The filename or extension is too long" (#402).
     if let Err(e) = adapter.check_argv(&program, &args) {
@@ -2937,6 +2955,26 @@ mod tests {
         assert_eq!(&a[a.len() - 2..], &["-p".to_string(), String::new()]);
         assert!(a.windows(2).any(|w| w[0] == "-m" && w[1] == "gemini-2.5-pro"));
         assert!(a.windows(2).any(|w| w[0] == "--output-format" && w[1] == "stream-json"));
+    }
+
+    /// R5.3: a builder on an API key with a spending limit is given what is left of it as Claude
+    /// Code's cap; with no limit, outside a build, or on an agent that takes no cap, nothing is added.
+    #[test]
+    fn claude_code_is_capped_only_when_a_builder_on_a_key_has_a_limit() {
+        use std::sync::atomic::AtomicU64;
+        let args = |agent: &str, cap: Option<u64>, builder: bool| {
+            let cell = cap.map(AtomicU64::new);
+            let mut a = vec!["-p".to_string()];
+            with_spending_cap(adapter_for(agent).as_ref(), cell.as_ref(), builder, &mut a);
+            a
+        };
+        let capped = args("claude-code", Some(512), true);
+        let at = capped.iter().position(|a| a == "--max-budget-usd").expect("capped");
+        assert_eq!(capped.get(at + 1).map(String::as_str), Some("5.12"));
+        assert!(!args("claude-code", Some(NO_SPENDING_CAP), true).contains(&"--max-budget-usd".to_string()), "no limit");
+        assert!(!args("claude-code", None, true).contains(&"--max-budget-usd".to_string()), "not on a key");
+        assert!(!args("claude-code", Some(512), false).contains(&"--max-budget-usd".to_string()), "not a build");
+        assert_eq!(args("codex", Some(512), true), ["-p"], "an agent with no cap of its own");
     }
 
     #[test]

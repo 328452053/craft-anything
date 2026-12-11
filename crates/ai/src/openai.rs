@@ -419,9 +419,16 @@ impl ChatModel for OpenAi {
                 self.stream_once(&TurnRequest { tag: req.tag.again(), ..req.clone() }, on_delta, stop)
             }
             // With no max_tokens, OpenRouter holds the model's whole output limit against the key's
-            // credit; it says what it can afford, so ask once more for an answer that long (#1213).
-            Err(e) if self.openrouter && affordable(&e).is_some_and(|n| n >= MIN_AFFORDABLE_ANSWER && self.answer_cap.is_none_or(|c| n < c)) => {
-                self.answer_cap = affordable(&e);
+            // credit; it says what it can afford, so ask once more for an answer that long (#1213),
+            // never longer than the request's own bound, which its spending hold priced (R5.3). A
+            // request that asks for less than the usual minimum (a connection check) needs only that.
+            Err(e)
+                if self.openrouter
+                    && affordable(&e)
+                        .map(|n| n.min(u64::from(req.max_tokens)))
+                        .is_some_and(|n| n >= MIN_AFFORDABLE_ANSWER.min(u64::from(req.max_tokens)) && self.answer_cap.is_none_or(|c| n < c)) =>
+            {
+                self.answer_cap = affordable(&e).map(|n| n.min(u64::from(req.max_tokens)));
                 log::info!("{} can afford an answer of {:?} tokens; asking for that", self.label, self.answer_cap);
                 self.stream_once(&TurnRequest { tag: req.tag.again(), ..req.clone() }, on_delta, stop)
             }

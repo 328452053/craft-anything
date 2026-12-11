@@ -19,7 +19,7 @@ mod delivery;
 
 /// Make sure the project's reserved `inbox` folder exists as a real directory. Creates only that
 /// folder (never the project root) and never follows a link; returns its path.
-pub(crate) fn ensure_dir(root: &Path) -> Result<PathBuf, ToolError> {
+pub fn ensure_dir(root: &Path) -> Result<PathBuf, ToolError> {
     let inbox = root.join("inbox");
     let mut directory = std::fs::DirBuilder::new();
     directory.recursive(false);

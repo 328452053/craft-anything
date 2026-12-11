@@ -37,6 +37,10 @@ pub const MANIFEST: &str = "craft.json";
 /// process can't land between them and be lost. It lives inside the project's reserved inbox, not
 /// at the root, so a file the person already has named `craft.lock` is never opened or changed.
 pub const MANIFEST_LOCK: &str = "inbox/craft.lock";
+/// What requests of builds under way have reserved against the project's spending limit (R5.3,
+/// `ai::rebuild::ledger`), and the lock every change to it holds.
+pub const SPENDING_HOLDS: &str = "inbox/spending-holds.json";
+pub const SPENDING_LOCK: &str = "inbox/spending.lock";
 /// How long a save waits for [`MANIFEST_LOCK`] before saying the project is busy.
 const MANIFEST_LOCK_WAIT: std::time::Duration = std::time::Duration::from_secs(2);
 /// How often a waiting save asks for [`MANIFEST_LOCK`] again.

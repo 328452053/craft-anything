@@ -1275,8 +1275,13 @@ fn limits_card(app: &mut CraftApp, ui: &mut Ui, ws: &Workspace) {
     // Only what Craft Anything's own builder is billed on a key counts (the check's own rule).
     let not_counted = |b: &craft_anything_ai::BackendConfig| match craft_anything_ai::billing_of(b) {
         craft_anything_ai::Billing::ApiKey => None,
+        // Over SSH, what the agent is billed to isn't checked, so the limit doesn't hold it (R5.3).
+        craft_anything_ai::Billing::AgentSignIn if b.ssh_host.as_deref().is_some_and(|h| !h.trim().is_empty()) => Some(trf(
+            "{builder} runs on another computer over SSH, where Craft Anything doesn't check whether it uses an API key, so this limit doesn't hold its builds.",
+            &[("builder", &b.name)],
+        )),
         craft_anything_ai::Billing::AgentSignIn => Some(trf(
-            "Craft Anything doesn't count {builder}'s charges against this limit: it can't see what the agent's own account is billed.",
+            "If {builder} uses an API key, the spending it reports counts against this limit. It is checked between the builder's turns, so one turn may go over the limit; Claude Code also stops itself at what is left. Builds on a plan don't count.",
             &[("builder", &b.name)],
         )),
         craft_anything_ai::Billing::OwnServer => {

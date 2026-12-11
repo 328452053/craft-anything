@@ -593,10 +593,10 @@ fn an_api_transcript_is_resumed_only_in_its_mode() {
     let path = dir.path().join("transcript.json");
     let history = vec![crate::model::Msg::user_text("a Deep conversation")];
     crate::context::save(&path, &history, true).unwrap();
-    assert!(h.start_builder(&entry, false, Some(path.clone()), true, None).unwrap().resumed(), "Deep continues a Deep transcript");
-    assert!(!h.start_builder(&entry, false, Some(path.clone()), false, None).unwrap().resumed(), "Clean room starts fresh");
+    assert!(h.start_builder(&entry, false, Some(path.clone()), true, None, None).unwrap().resumed(), "Deep continues a Deep transcript");
+    assert!(!h.start_builder(&entry, false, Some(path.clone()), false, None, None).unwrap().resumed(), "Clean room starts fresh");
     crate::context::save(&path, &history, false).unwrap();
-    assert!(!h.start_builder(&entry, false, Some(path), true, None).unwrap().resumed(), "Deep doesn't continue a Clean room transcript");
+    assert!(!h.start_builder(&entry, false, Some(path), true, None, None).unwrap().resumed(), "Deep doesn't continue a Clean room transcript");
 }
 
 /// Compare checks either position; enabled named and automatic chat choices still work.
@@ -2365,7 +2365,7 @@ fn openrouter_with_no_provider_for_tools_falls_back_to_the_text_protocol() {
 fn openrouter_asks_again_for_an_answer_the_key_can_afford() {
     use crate::model::{Effort, Msg, Stop, TurnRequest};
     let messages = [Msg::user_text("hi")];
-    let request = TurnRequest { system: "S", messages: &messages, tools: &[], effort: Effort::Low, max_tokens: 100, tag: Default::default() };
+    let request = TurnRequest { system: "S", messages: &messages, tools: &[], effort: Effort::Low, max_tokens: 64_000, tag: Default::default() };
     let refusal = |n: u64| {
         let message = format!(
             "This request requires more credits, or fewer max_tokens. You requested up to 131072 tokens, but can only afford {n}. To increase, visit https://openrouter.ai/settings/credits and add more credits"
@@ -2395,6 +2395,19 @@ fn openrouter_asks_again_for_an_answer_the_key_can_afford() {
         assert!(!crate::TurnFailure::from_api(&e).retryable());
         assert_eq!(seen.lock().unwrap().len(), 1, "not asked again");
     }
+    // R5.3: a key that could afford more than the request's own bound is asked for no more than it,
+    // as that is what the request's spending hold priced.
+    let (url, seen) = mock(vec![refusal(100_000), reply()]);
+    let mut model = openai::OpenAi::openrouter(Some(&url), "k".into(), "moonshotai/kimi-k3.1-pro");
+    assert!(model.turn(&request, &mut |_| {}, &Stop::default()).is_ok());
+    assert_eq!(seen.lock().unwrap()[1].body["max_tokens"], 64_000);
+    // A short request (the connection check asks for 2048) is asked again at its own bound, though
+    // that is under the minimum a builder's answer needs.
+    let short = TurnRequest { max_tokens: 2048, ..request.clone() };
+    let (url, seen) = mock(vec![refusal(10_000), reply()]);
+    let mut model = openai::OpenAi::openrouter(Some(&url), "k".into(), "moonshotai/kimi-k3.1-pro");
+    assert!(model.turn(&short, &mut |_| {}, &Stop::default()).is_ok());
+    assert_eq!(seen.lock().unwrap()[1].body["max_tokens"], 2048);
     // Only OpenRouter is asked again.
     let (url, seen) = mock(vec![refusal(35063), reply()]);
     let mut other = openai::OpenAi::compatible("Other", &url, Some("k".into()), "m");

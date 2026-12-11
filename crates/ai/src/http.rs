@@ -86,7 +86,31 @@ fn net_error(what: &str, url: &str, e: ureq::Error) -> ToolError {
     } else {
         "Check your internet connection or that the server is running, then try again."
     };
-    ToolError::new(code, format!("Couldn't reach {what}: {e}")).with_remediation(remediation)
+    // No connection was made, so the request never reached the service (R5.3: nothing was billed).
+    let unsent = matches!(
+        e,
+        ureq::Error::HostNotFound
+            | ureq::Error::ConnectionFailed
+            | ureq::Error::BadUri(_)
+            | ureq::Error::ConnectProxyFailed(_)
+            | ureq::Error::Timeout(ureq::Timeout::Resolve | ureq::Timeout::Connect)
+    );
+    let error = ToolError::new(code, format!("Couldn't reach {what}: {e}")).with_remediation(remediation);
+    if unsent { error.with_details(serde_json::json!({ UNSENT_KEY: true })) } else { error }
+}
+
+/// The detail on an error from a request that never reached the service: no connection was made.
+pub(crate) const UNSENT_KEY: &str = "unsent";
+
+/// Whether the service turned `e`'s request away before answering it, or it never reached the
+/// service: an HTTP error status in place of an answer, or no connection made. Such a request ran
+/// nothing and is billed nothing. Any other failure (an answer cut off, a wait that ran out after
+/// the request was sent, a stop) leaves what it cost unknown, and so do a 408 or 504: a gateway
+/// that gave up waiting may have left the model working behind it.
+pub(crate) fn never_answered(e: &ToolError) -> bool {
+    let detail = |k: &str| e.details.as_ref().and_then(|d| d.get(k));
+    let refused = detail(HTTP_STATUS_KEY).and_then(Value::as_u64).is_some_and(|s| !(200..300).contains(&s) && s != 408 && s != 504);
+    refused || detail(UNSENT_KEY).and_then(Value::as_bool) == Some(true)
 }
 
 /// Whether `url` points at this computer: `localhost`, a `127.x.x.x` address or `::1`.
