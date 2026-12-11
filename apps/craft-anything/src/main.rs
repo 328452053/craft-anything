@@ -208,7 +208,10 @@ fn main() -> eframe::Result {
     };
     let icon = if cfg!(target_os = "macos") { None } else { eframe::icon_data::from_png_bytes(icon_bytes).ok() };
     let viewport = viewport.with_icon(Arc::new(icon.unwrap_or_default()));
-    let persistence_path = craft_nightly::current_root().map(|root| root.join("app.ron"));
+    // A portable copy or a chosen config dir keeps its window state beside its settings (#2893).
+    let persistence_path = craft_nightly::current_root()
+        .map(|root| root.join("app.ron"))
+        .or_else(|| craft_anything_engine::settings::chosen_config_dir().map(|dir| dir.join("app.ron")));
     let mut options = eframe::NativeOptions { viewport, persistence_path, ..Default::default() };
     if let eframe::egui_wgpu::WgpuSetup::CreateNew(setup) = &mut options.wgpu_options.wgpu_setup {
         // Drop unused indirect-call validation before `WGPU_*` overrides (see `instance_flags`).
