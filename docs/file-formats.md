@@ -215,7 +215,8 @@ build later saves a transcript to the same path, it replaces the existing file.
 
 A file that can't be parsed is not "newer": `config.toml` is set aside as `config.toml.broken` and
 defaults are used; an unreadable `craft.json` gives a plain-English error when opened and is left
-out of the project list.
+out of the project list. A save from a copy read earlier (a running build's) is refused while the
+file can't be read, so it is never written over; a project with no `craft.json` yet is written.
 
 ## Adding a migration step
 

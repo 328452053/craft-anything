@@ -2118,6 +2118,10 @@ Owner: maintainers · Status: in progress
       lowering the asset budget could replace a still lower one the person saved in that moment.
       Every writer takes `<project>/inbox/craft.lock` for the read and the write, waiting up to
       two seconds before it reports a busy project and writes nothing (review of #2773)
+- [x] #2881: a save never writes over a `craft.json` it can't read. `Workspace::save` and
+      `set_person` re-read the file to keep the person's fields, and wrote the run's older copy
+      anyway when that read failed; they now return the read error and write nothing, as
+      `try_set_person` did. A project with no file yet is still written
 - [x] A builder can't save a generated picture or model over Craft Anything's own records or
       outside app/ through another spelling of a name (a trailing dot or space, `:`, a short name
       like `NAME~1`), another letter case or a link, nor over a folder; a picture a 3D model is

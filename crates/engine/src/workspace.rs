@@ -1277,8 +1277,8 @@ impl Workspace {
         self.refuse_read_only()?;
         let _lock = lock_manifest(&self.root)?;
         let mut m = self.manifest.clone();
-        if let Ok(disk) = Workspace::open(&self.root) {
-            m.take_person_fields(&disk.manifest);
+        if let Some(disk) = self.saved_now()? {
+            m.take_person_fields(&disk);
         }
         self.write_manifest_locked(&m)
     }
@@ -1291,8 +1291,8 @@ impl Workspace {
     pub fn set_person(&mut self, f: impl FnOnce(&mut Manifest)) -> Result<(), ToolError> {
         self.refuse_read_only()?;
         let _lock = lock_manifest(&self.root)?;
-        if let Ok(disk) = Workspace::open(&self.root) {
-            self.manifest.take_person_fields(&disk.manifest);
+        if let Some(disk) = self.saved_now()? {
+            self.manifest.take_person_fields(&disk);
         }
         f(&mut self.manifest);
         self.write_manifest_locked(&self.manifest)
@@ -1309,6 +1309,18 @@ impl Workspace {
         self.manifest.take_person_fields(&disk.manifest);
         f(&mut self.manifest)?;
         self.write_manifest_locked(&self.manifest)
+    }
+
+    /// The project file as saved now, the caller holding [`MANIFEST_LOCK`]; none when there is no
+    /// file yet (a project being made). One that is there but can't be read is an error: the
+    /// person's fields in it aren't known, so this copy's older ones are never written over it
+    /// (#2881).
+    fn saved_now(&self) -> Result<Option<Manifest>, ToolError> {
+        match Workspace::open(&self.root) {
+            Ok(disk) => Ok(Some(disk.manifest)),
+            Err(e) if e.code == ErrorCode::NotFound => Ok(None),
+            Err(e) => Err(e.with_remediation("Nothing was written. Put the project file right, or restore it from a copy, then try again.")),
+        }
     }
 
     /// The version of the copy read here and the one on disk: saving is refused when either is
@@ -2715,6 +2727,31 @@ mod tests {
         assert_eq!(std::fs::read(run.root.join(MANIFEST)).unwrap(), unreadable);
     }
 
+    /// #2881: a run holding an older copy doesn't write it over a project file it can't read (the
+    /// person's fields in it aren't known), by `save` or by `set_person`; once the file reads
+    /// again the save goes through. A project with no file yet is still written.
+    #[test]
+    fn a_save_never_writes_over_a_project_file_it_cannot_read() {
+        let d = tempfile::tempdir().unwrap();
+        let mut run = Workspace::create(d.path(), "Kept", "x", TargetRef::None).unwrap();
+        let good = std::fs::read(run.root.join(MANIFEST)).unwrap();
+        let damaged = b"{ not a project file";
+        std::fs::write(run.root.join(MANIFEST), damaged).unwrap();
+        run.manifest.note = "Building".into();
+        assert!(run.save().is_err());
+        assert_eq!(std::fs::read(run.root.join(MANIFEST)).unwrap(), damaged, "save wrote over it");
+        let called = std::cell::Cell::new(false);
+        assert!(run.set_person(|_| called.set(true)).is_err());
+        assert!(!called.get(), "the change was decided on the older copy");
+        assert_eq!(std::fs::read(run.root.join(MANIFEST)).unwrap(), damaged, "set_person wrote over it");
+        std::fs::write(run.root.join(MANIFEST), &good).unwrap();
+        run.save().unwrap();
+        assert_eq!(Workspace::open(&run.root).unwrap().manifest.note, "Building");
+        std::fs::remove_file(run.root.join(MANIFEST)).unwrap();
+        run.save().unwrap();
+        assert!(Workspace::open(&run.root).is_ok(), "a missing file is written");
+    }
+
     #[test]
     fn slugs_and_names() {
         assert_eq!(slug("  My Cool Site!! "), "my-cool-site");
@@ -3251,7 +3288,8 @@ mod tests {
     fn a_copy_read_before_a_newer_build_saved_doesnt_overwrite_it() {
         let d = tempfile::tempdir().unwrap();
         let mut ws = Workspace::create(d.path(), "Game", "a game", TargetRef::None).unwrap();
-        let mut newer: Value = serde_json::from_slice(&std::fs::read(ws.root.join(MANIFEST)).unwrap()).unwrap();
+        let current = std::fs::read(ws.root.join(MANIFEST)).unwrap();
+        let mut newer: Value = serde_json::from_slice(&current).unwrap();
         newer["version"] = (MANIFEST_VERSION + 1).into();
         newer["a_field_from_the_future"] = "kept".into();
         let newer = serde_json::to_string_pretty(&newer).unwrap();
@@ -3263,8 +3301,8 @@ mod tests {
         assert_eq!(ws.save().unwrap_err().code, ErrorCode::NotSupported);
         assert_eq!(ws.set_person(|m| m.note = "x".into()).unwrap_err().code, ErrorCode::NotSupported);
         assert_eq!(std::fs::read_to_string(ws.root.join(MANIFEST)).unwrap(), newer, "the file is untouched");
-        // Its own version on disk still saves.
-        std::fs::write(ws.root.join(MANIFEST), b"not json").unwrap();
+        // Its own version on disk still saves (a file it can't read is never written over, #2881).
+        std::fs::write(ws.root.join(MANIFEST), &current).unwrap();
         ws.save().unwrap();
     }
 
