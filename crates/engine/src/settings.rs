@@ -6,6 +6,32 @@ use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
+/// Local bookkeeping for quiet desktop update checks, independent of user settings.
+#[derive(Default, Deserialize, Serialize)]
+pub struct StartupUpdateCache {
+    pub attempted_at: Option<u64>,
+    pub offer: Option<CachedUpdateOffer>,
+}
+
+/// Display metadata only; installer assets must come from a fresh release check.
+#[derive(Deserialize, Serialize)]
+pub struct CachedUpdateOffer {
+    pub tag: String,
+    pub page: String,
+}
+
+impl StartupUpdateCache {
+    pub fn load(path: &Path) -> Self {
+        std::fs::read(path).ok().and_then(|bytes| serde_json::from_slice(&bytes).ok()).unwrap_or_default()
+    }
+
+    pub fn save(&self, path: &Path) {
+        if let Ok(bytes) = serde_json::to_vec(self) {
+            let _ = craft_anything_platform::fs::write_atomic(path, &bytes);
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "snake_case")]
 pub enum Mode {
@@ -168,6 +194,10 @@ pub struct Settings {
     /// (`native_window_capture` into capture/window.png). Off by default: it runs the person's
     /// program.
     pub runtime_study: bool,
+    /// Check quietly for a newer Craft Anything when the app opens, and say so on Home.
+    /// The requests carry no personal information, but their servers see network metadata such as the
+    /// public IP address; a failure is silent.
+    pub check_for_updates: bool,
     /// Recently opened projects and targets.
     pub recent: Vec<PathBuf>,
     /// Where new projects are created; `None` = `Documents/Craft Anything`.
@@ -387,6 +417,7 @@ impl Default for Settings {
             auto_mode: true,
             questions: None,
             runtime_study: false,
+            check_for_updates: true,
             recent: Vec::new(),
             projects_dir: None,
             project_folders: Vec::new(),
