@@ -28,6 +28,7 @@ pub mod program_facts;
 pub mod sbpf;
 pub mod sectionless;
 pub mod sqlite;
+mod temp;
 pub mod wasm_plugin;
 
 /// Offsets of the functions inside the x86-64 code blob.
@@ -999,11 +1000,11 @@ pub fn mutations(sample: &[u8]) -> Vec<Vec<u8>> {
     out
 }
 
-/// Write bytes to a fresh temporary file and return its path (tests only).
+/// Write bytes to a fresh temporary file and return its path (tests only). Its folder is new to
+/// this call, never one an earlier test process left, and a later test process removes it once
+/// this one has ended.
 pub fn temp_file(name: &str, bytes: &[u8]) -> std::path::PathBuf {
-    static NEXT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
-    let n = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-    let dir = std::env::temp_dir().join(format!("craft-anything-testkit-{}-{n}", std::process::id()));
+    let dir = temp::temp_dir();
     std::fs::create_dir_all(&dir).unwrap();
     let p = dir.join(name);
     std::fs::write(&p, bytes).unwrap();
