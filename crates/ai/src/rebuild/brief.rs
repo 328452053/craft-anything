@@ -353,7 +353,7 @@ pub(super) fn pictures_note(ws: &Workspace, kind: &dyn TargetKind, sees: bool) -
         return None;
     }
     let names = pics.iter().filter_map(|p| p.file_name()).map(|n| format!("reference/{}", n.to_string_lossy())).collect::<Vec<_>>().join(", ");
-    let checked = kind.self_screenshots() && !ws.manifest.own_project();
+    let checked = kind.pictured(ws) && !ws.manifest.own_project();
     if !sees {
         let mut s = format!(
             "The person added {} picture(s) of the original: {names}. They show the result they expect, but you can't look at pictures: build from their request and description, and ask them with core_person_ask what the pictures show (the camera or view, the on-screen layout, the colours) wherever that changes what you build. Don't open or read them.",
@@ -382,6 +382,11 @@ pub(super) fn pictures_reminder(ws: &Workspace, sees: bool) -> String {
     }
     if !sees {
         return format!("\n\nKeep to what the person said their {n} picture(s) of the original in reference/ show; you can't look at them yourself.");
+    }
+    // A console program isn't pictured, so there is no screenshot of it to compare. (Kind-blind:
+    // a game put on a console stack, which is still pictured, loses this line too.)
+    if !kinds::screenshot::pictured(ws) {
+        return format!("\n\nKeep matching the {n} picture(s) of the original in reference/ (open any you haven't looked at yet).");
     }
     format!(
         "\n\nKeep matching the {n} picture(s) of the original in reference/ (open any you haven't looked at yet), and compare a fresh screenshot of your build with them before you reply."
