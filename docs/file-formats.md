@@ -218,8 +218,9 @@ another of the turn's requests had no price, it is kept, `unknown` set, as below
 case, with `unknown` set, when what it cost can't be known (an answer cut off, a wait that ran out
 after the request was sent, a stop): no turn's report includes that cost, so it stays until the
 build run that made it ends. A request is held at the output bound it is sent with; on a service
-whose requests carry none (an OpenAI-compatible one other than OpenRouter) a longer answer can go
-over what was held by the difference, which is counted when it is settled. A coding agent that
+that refuses both of the OpenAI-compatible bound fields (`max_tokens`, `max_completion_tokens`),
+or silently ignores the one it is sent, a longer answer can go over what was held by the
+difference, which is counted when it is settled. A coding agent that
 takes a cap of its own (Claude Code) is given what is left, and that is held here for its turn
 the same way, settled at the cost the turn reports (kept, `unknown` set, when it reports none).
 A build run that ends takes all its reservations with it. A process's own reservations count while its

@@ -562,10 +562,18 @@ Every round spends the person's money or quota. One that can't do anything shoul
 - [ ] Hold a coding agent run over SSH to the limit: ask the agent on the other computer what it
       is billed to (its sign-in check, run over ssh) and hold it as a local one. Until then the
       project page, Settings and the feed say the limit doesn't hold it
-- [ ] Send an output bound on OpenAI-compatible services, so an answer can't run past the size
-      its spending hold priced: today only OpenRouter's requests carry one (after it says what a
-      key can afford, clamped to the request's bound), and servers differ on the field
-      (`max_tokens`, `max_completion_tokens`), so each needs checking before it is sent
+- [x] Send an output bound on OpenAI-compatible services, so an answer can't run past the size
+      its spending hold priced: every request to a remote one (OpenAI, Gemini, OpenRouter and any
+      other service) carries the request's bound as `max_tokens` (`max_completion_tokens` at
+      OpenAI's own address), or less once the service says
+      it takes or affords less; a server on this computer or its network gets none, as nothing is
+      held for it. A service that refuses `max_tokens` or names `max_completion_tokens` is asked
+      again with that field; one that says the bound is too large is asked again at the most it
+      states (once), or with no bound when it states none, as its own limit is then under ours;
+      a request too long for the context with the bound counted in is asked again without one,
+      as the room left is under the bound. Each change is learned once per run. Still not held:
+      a service that refuses both fields runs unbounded (a warning is logged), and one that
+      silently ignores `max_tokens` can't be told apart from one that honours it
 - [ ] Check live that the stop fires on a real API-backend build and the message reads well. It
       fired on a local Ollama build (the same built-in loop) after two turns that changed nothing
       in `app/` ("The build stopped after two builder turns changed no files in app/…"); an
