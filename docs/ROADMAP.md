@@ -885,7 +885,9 @@ been run live.
       load or download one the person isn't using (#1434). Prefer the loaded model: `/api/ps`
       (Ollama, FastFlowLM) or LM Studio's `/api/v0/models` (`state: "loaded"`)
       — claimed: jgt87, branch bugfix/r5.4-detect-loaded-model — PR #1437
-- [ ] See why Bionic or LM Studio can't be picked (#140)
+- [x] See why Bionic or LM Studio can't be picked (#140): with LM Studio installed and its server off,
+      Detect says so and what to do (Settings → AI and `ai detect`), and the providers' tab says a
+      model server is found only while it runs — claimed: tanish2k09, branch bugfix/r5.4-lm-studio-server-off
 - [x] Do not select an embedding, ranking or transcription model as a chat backend when a local server has no chat models — claimed: Afloat16, branch bugfix/r5.4-nonchat-model-detection-20261103
 - [x] Recognize specialised model file paths and numeric task-name versions during local chat setup
       — claimed: Afloat16, branch bugfix/r5.4-model-task-identifiers-20261103

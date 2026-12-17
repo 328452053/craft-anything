@@ -4918,6 +4918,44 @@ fn a_search_that_was_left_out_is_named_beside_the_list() {
     assert!(names_the_server_only(show(&mut h, Some(DetectTab::Providers), &[&server, &agent])));
 }
 
+/// #140: in Settings → AI, the providers' tab says why LM Studio isn't listed when it is installed
+/// with its server off, and, while no model server is listed, that one is found only while it runs.
+#[test]
+fn settings_say_why_no_model_server_is_listed() {
+    use craft_anything_ai::Detected;
+    use craft_anything_ai::detect::DetectHint;
+    use craft_anything_ui_egui::detect_tabs::DetectTab;
+    const HINT: &str = "LM Studio is installed, but its local server isn't running. Start the server in LM Studio, load a model, then press Detect.";
+    const ONLY_WHILE_RUNNING: &str = "Model servers on this computer, such as llama.cpp, LM Studio or Ollama, are found only while they run. One on another port or computer can be added on the Custom endpoint tab.";
+    let mut h = harness(|| {
+        let mut a = demo::app(demo::engine(Mode::Beginner, true));
+        a.backends.clear();
+        a
+    });
+    h.run_steps(3);
+    h.state_mut().state.settings_open = true;
+    h.state_mut().state.settings_tab = craft_anything_ui_egui::state::SettingsTab::Ai;
+    h.state_mut().state.detect_tab = Some(DetectTab::Providers);
+    h.run_steps(3);
+    // Opening Settings may look on this computer; let that finish before standing in for it.
+    assert!(wait(&mut h, |a| !a.detecting));
+    let found = |kind: BackendKind, base_url: Option<&str>| Detected {
+        suggestion: BackendConfig { name: "Fixture".into(), kind, model: "m".into(), base_url: base_url.map(Into::into), ssh_host: None, enabled: true },
+        reason: "Fixture".into(),
+        needs_key: true,
+    };
+    h.state_mut().detected = Some(vec![found(BackendKind::Gemini, None)]);
+    h.state_mut().detect_hints = vec![DetectHint::LmStudioServerOff];
+    h.run_steps(3);
+    h.get_by_label(HINT);
+    h.get_by_label(ONLY_WHILE_RUNNING);
+    // A model server listed: nothing to explain.
+    h.state_mut().detected = Some(vec![found(BackendKind::OpenaiCompatible, Some("http://127.0.0.1:11434/v1"))]);
+    h.state_mut().detect_hints.clear();
+    h.run_steps(3);
+    assert!(h.query_by_label(HINT).is_none() && h.query_by_label(ONLY_WHILE_RUNNING).is_none());
+}
+
 /// The discovery tabs and Detect action stay separate and evenly spaced in Settings → AI.
 #[test]
 fn ai_discovery_controls_have_even_spacing() {

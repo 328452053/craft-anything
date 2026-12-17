@@ -1213,6 +1213,22 @@ fn ai(app: &mut CraftApp, ui: &mut Ui) {
     if shown == 0 && !detected.is_empty() && !app.detecting {
         ui.label(RichText::new(tr("Nothing of this kind was found.")).color(t.text_faint));
     }
+    // Where a model server would be listed: why LM Studio is missing (#140), and, when no server is
+    // listed, that one is found only while it runs. With nothing found at all, the line above says so.
+    if tab == crate::detect_tabs::DetectTab::Providers && !app.detecting {
+        if app.detect_hints.contains(&craft_anything_ai::detect::DetectHint::LmStudioServerOff) {
+            // It appears when the scan ends, away from keyboard focus.
+            let hint = tr("LM Studio is installed, but its local server isn't running. Start the server in LM Studio, load a model, then press Detect.");
+            let shown = ui.add(egui::Label::new(RichText::new(hint).color(t.text_dim)).wrap());
+            shown.ctx.accesskit_node_builder(shown.id, |node| node.set_live(egui::accesskit::Live::Polite));
+        }
+        if !detected.is_empty() && !detected.iter().any(|d| craft_anything_ai::detect::is_local_server(&d.suggestion)) {
+            let line = tr(
+                "Model servers on this computer, such as llama.cpp, LM Studio or Ollama, are found only while they run. One on another port or computer can be added on the Custom endpoint tab.",
+            );
+            ui.add(egui::Label::new(RichText::new(line).color(t.text_faint)).wrap());
+        }
+    }
     for d in detected.into_iter().filter(|d| crate::detect_tabs::tab_of(d) == tab) {
         let configured = app.backends.iter().any(|b| b.name == d.suggestion.name);
         let ssh = d.suggestion.ssh_host.as_deref().map(str::trim).filter(|h| !h.is_empty());

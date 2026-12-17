@@ -354,7 +354,7 @@ pub fn ai(io: &mut Io<'_>, cli: &Cli, c: &AiCommand, f: Format) -> i32 {
             let report = cli.context.detect_report(&hub);
             io.emit(&serde_json::to_value(report.found).unwrap_or(Value::Null), f);
             // On stderr, so the list on stdout stays what scripts read.
-            for hint in hub.detect_hints() {
+            for hint in hub.detect_hints().iter().chain(&report.hints) {
                 errln!(io, "note: {} {}", hint.message(), hint.remediation());
             }
             for left_out in report.left_out {

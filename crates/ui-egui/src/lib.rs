@@ -2281,7 +2281,7 @@ impl CraftApp {
                 }
             },
             Done::Detected(report, hints) => {
-                self.detect_hints = hints;
+                self.detect_hints = hints.into_iter().chain(report.hints).collect();
                 self.detecting = false;
                 self.log(false, format!("Found {} AI option(s) on this computer", report.found.len()));
                 self.detect_left_out = report.left_out;

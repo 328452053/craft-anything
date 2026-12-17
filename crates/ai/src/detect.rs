@@ -188,6 +188,9 @@ pub enum DetectHint {
     /// The Claude desktop app is installed, but not Claude Code, the `claude` command builds run:
     /// "Claude" installed from its website wasn't found and nothing said why (#259).
     ClaudeDesktopWithoutCli { app: PathBuf },
+    /// LM Studio is installed (its folder is in the home folder), but no address its server may
+    /// use answered: it had no row and nothing said why (#140).
+    LmStudioServerOff,
 }
 
 impl DetectHint {
@@ -196,12 +199,14 @@ impl DetectHint {
             Self::ClaudeDesktopWithoutCli { app } => {
                 format!("The Claude desktop app is installed ({}), but Claude Code, the `claude` command-line tool building uses, isn't.", app.display())
             }
+            Self::LmStudioServerOff => "LM Studio is installed, but its local server isn't running.".to_string(),
         }
     }
 
     pub fn remediation(&self) -> &'static str {
         match self {
             Self::ClaudeDesktopWithoutCli { .. } => "Install Claude Code apart from the desktop app, sign in to it once in a terminal, then look again.",
+            Self::LmStudioServerOff => "Start the server in LM Studio, load a model, then look again.",
         }
     }
 }
@@ -315,15 +320,56 @@ pub(crate) fn lmstudio_port(text: &str) -> Option<u16> {
     doc.get("port").and_then(serde_json::Value::as_u64).and_then(|p| u16::try_from(p).ok()).filter(|p| *p != 0)
 }
 
+/// A settings file's text, unless it's over 1 MiB.
+fn read_small(p: &std::path::Path) -> Option<String> {
+    std::fs::metadata(p).ok().filter(|m| m.len() <= 1024 * 1024).and_then(|_| std::fs::read_to_string(p).ok())
+}
+
+/// The server port LM Studio's settings under `home` name.
+fn lm_studio_settings_port(home: Option<&std::path::Path>) -> Option<u16> {
+    home.into_iter().flat_map(|h| LM_STUDIO_SETTINGS.iter().map(move |f| h.join(f))).find_map(|p| read_small(&p).as_deref().and_then(lmstudio_port))
+}
+
 /// Every local server to probe: the usual addresses, the port LM Studio's settings name, those
 /// OpenCode names elsewhere, then the ports next to LM Studio's. Each address once, under the most
 /// specific name.
-fn local_servers() -> Vec<(String, String)> {
-    let read = |p: &std::path::Path| std::fs::metadata(p).ok().filter(|m| m.len() <= 1024 * 1024).and_then(|_| std::fs::read_to_string(p).ok());
-    let home = dirs::home_dir();
-    let lm_port = home.iter().flat_map(|h| LM_STUDIO_SETTINGS.iter().map(move |f| h.join(f))).find_map(|p| read(&p).as_deref().and_then(lmstudio_port));
-    let opencode = opencode_config(|v| std::env::var(v).ok(), home).and_then(|p| read(&p)).as_deref().map(opencode_servers).unwrap_or_default();
+fn local_servers(home: Option<PathBuf>, lm_port: Option<u16>) -> Vec<(String, String)> {
+    let opencode = opencode_config(|v| std::env::var(v).ok(), home).and_then(|p| read_small(&p)).as_deref().map(opencode_servers).unwrap_or_default();
     servers_to_probe(lm_port, opencode)
+}
+
+/// Whether LM Studio is installed for the person whose home folder this is: one of the folders
+/// that hold its settings ([`LM_STUDIO_SETTINGS`]) is there. Only these folders are known.
+fn lm_studio_installed(home: &std::path::Path) -> bool {
+    LM_STUDIO_SETTINGS.iter().filter_map(|f| f.split("/.internal").next()).any(|dir| home.join(dir).is_dir())
+}
+
+/// The addresses LM Studio's server may answer at, as probed: its usual port, the port its
+/// settings name, and the ports next to 1234.
+fn lm_studio_bases(lm_port: Option<u16>) -> Vec<String> {
+    let usual = LOCAL_SERVERS.iter().filter(|(label, _)| *label == "LM Studio").map(|(_, base)| base.to_string());
+    usual.chain(lm_port.into_iter().chain(LM_STUDIO_NEARBY).map(|p| format!("http://127.0.0.1:{p}/v1"))).collect()
+}
+
+/// [`DetectHint::LmStudioServerOff`] when LM Studio is installed under `home` and nothing answered
+/// at any address its server may use. A probe there that gave no answer in time may have been LM
+/// Studio, so it gets no hint either. A server only OpenCode's settings name, away from those
+/// ports, isn't counted.
+fn lm_studio_hint(home: Option<&std::path::Path>, lm_port: Option<u16>, found: &[Detected], left_out: &[LeftOut]) -> Option<DetectHint> {
+    if !home.is_some_and(lm_studio_installed) {
+        return None;
+    }
+    let bases = lm_studio_bases(lm_port);
+    let same = |base: &str| bases.iter().any(|b| b.trim_end_matches('/') == base.trim_end_matches('/'));
+    let answered = found.iter().any(|d| d.suggestion.base_url.as_deref().is_some_and(same));
+    let unknown = left_out.iter().any(|l| matches!(&l.part, Part::LocalServer { base, .. } if same(base)));
+    (!answered && !unknown).then_some(DetectHint::LmStudioServerOff)
+}
+
+/// Whether a backend is a model server on this computer or its local network, not a hosted API or
+/// an agent program.
+pub fn is_local_server(c: &BackendConfig) -> bool {
+    c.kind == BackendKind::OpenaiCompatible && c.ssh_host.is_none() && c.base_url.as_deref().is_some_and(on_this_network)
 }
 
 /// [`local_servers`] without the files: `lm_port` is the port LM Studio's settings name, and
@@ -421,6 +467,9 @@ impl LeftOut {
 pub struct Detection {
     pub found: Vec<Detected>,
     pub left_out: Vec<LeftOut>,
+    /// Why something people expect wasn't found, from what the scan saw (LM Studio with its server
+    /// off). [`hints`] gives those that need no scan.
+    pub hints: Vec<DetectHint>,
 }
 
 /// `base` as a left-out server is shown: for a valid address, without the `user:password@`, the query
@@ -486,7 +535,9 @@ pub fn detect_report() -> Detection {
             Err(_) => left_out.push(LeftOut { part, why: Why::NotStarted }),
         }
     };
-    for (i, (label, base)) in local_servers().into_iter().enumerate() {
+    let home = dirs::home_dir();
+    let lm_port = lm_studio_settings_port(home.as_deref());
+    for (i, (label, base)) in local_servers(home.clone(), lm_port).into_iter().enumerate() {
         let part = Part::LocalServer { label: label.clone(), base: shown_address(&base) };
         spawn(i + 10, part, Box::new(move || probe_local(&label, &base).into_iter().collect()));
     }
@@ -507,7 +558,9 @@ pub fn detect_report() -> Detection {
     let ssh: Vec<Detected> = hosts.into_iter().flat_map(remote_agents).collect();
     parts.push((100, ssh));
     parts.sort_by_key(|(i, _)| *i);
-    Detection { found: parts.into_iter().flat_map(|(_, v)| v).collect(), left_out }
+    let found: Vec<Detected> = parts.into_iter().flat_map(|(_, v)| v).collect();
+    let hints = lm_studio_hint(home.as_deref(), lm_port, &found, &left_out).into_iter().collect();
+    Detection { found, left_out, hints }
 }
 
 /// SSH aliases are suggestions, not proof that an agent is installed there.
@@ -564,6 +617,37 @@ mod tests {
         let hint = DetectHint::ClaudeDesktopWithoutCli { app: PathBuf::from("Claude") };
         assert!(hint.message().contains("desktop app") && hint.message().contains("`claude`"), "{}", hint.message());
         assert_eq!(serde_json::to_value(&hint).unwrap()["kind"], "claude_desktop_without_cli");
+    }
+
+    /// #140: LM Studio installed with its server off had no row and no reason. Its folder in the home
+    /// folder and no answer at its addresses give the hint; its server answering, a probe there
+    /// left out, or no folder give none.
+    #[test]
+    fn lm_studio_with_its_server_off_is_explained() {
+        let home = tempfile::tempdir().unwrap();
+        assert_eq!(lm_studio_hint(Some(home.path()), None, &[], &[]), None, "not installed");
+        assert_eq!(lm_studio_hint(None, None, &[], &[]), None, "no home folder");
+        // An older version's folder counts as well as a newer one's.
+        for dir in [".lmstudio", ".cache/lm-studio"] {
+            let home = tempfile::tempdir().unwrap();
+            std::fs::create_dir_all(home.path().join(dir)).unwrap();
+            assert_eq!(lm_studio_hint(Some(home.path()), None, &[], &[]), Some(DetectHint::LmStudioServerOff), "{dir}");
+        }
+        std::fs::create_dir_all(home.path().join(".lmstudio")).unwrap();
+        // Another server answering doesn't say LM Studio's is on.
+        let other = probe_local("Ollama", &crate::tests::serve("200 OK", r#"{"object":"list","data":[{"id":"gemma"}]}"#)).unwrap();
+        assert_eq!(lm_studio_hint(Some(home.path()), None, std::slice::from_ref(&other), &[]), Some(DetectHint::LmStudioServerOff));
+        // LM Studio answering on the port its settings name: no hint.
+        let url = crate::tests::serve("200 OK", r#"{"object":"list","data":[{"id":"gemma"}]}"#);
+        let port: u16 = url.rsplit(':').next().and_then(|p| p.split('/').next()).and_then(|p| p.parse().ok()).unwrap();
+        let studio = probe_local("LM Studio", &url).unwrap();
+        assert_eq!(lm_studio_hint(Some(home.path()), Some(port), &[other, studio], &[]), None, "its server answered");
+        // A probe of its usual port that gave no answer in time may have been it.
+        let slow = LeftOut { part: Part::LocalServer { label: "LM Studio".into(), base: "http://127.0.0.1:1234/v1".into() }, why: Why::TimedOut };
+        assert_eq!(lm_studio_hint(Some(home.path()), None, &[], &[slow]), None, "unknown, not off");
+        let hint = DetectHint::LmStudioServerOff;
+        assert!(hint.message().contains("LM Studio") && hint.remediation().contains("Start the server"));
+        assert_eq!(serde_json::to_value(&hint).unwrap()["kind"], "lm_studio_server_off");
     }
 
     /// Non-Git SSH hosts offer both supported agent suggestions without probing the remote computer.
