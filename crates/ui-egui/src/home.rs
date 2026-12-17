@@ -242,6 +242,8 @@ pub fn modals(app: &mut CraftApp, ctx: &egui::Context) {
                         Modal::GamePermission => crate::game_files::permission_modal(app, ui, &mut close),
                         Modal::DeepMode => crate::engine_ui::deep_modal(app, ui, &mut close),
                         Modal::ExistingFiles => crate::folders::existing_modal(app, ui, &mut close),
+                        #[cfg(not(target_arch = "wasm32"))]
+                        Modal::OpenRepository => crate::repository_handoff::modal(app, ui, &mut close),
                         Modal::NeedBuilder { start } => crate::builders::need_builder_modal(app, ui, *start, &mut close),
                         Modal::Rename(root) => crate::manage::rename_modal(app, ui, root, &mut close),
                         Modal::Delete(root) => crate::manage::delete_modal(app, ui, root, &mut close),
@@ -282,6 +284,10 @@ fn modal_width(modal: &Modal) -> f32 {
 /// project waiting on it doesn't start later by itself, and an upgrade asked for in Settings →
 /// Engines doesn't outlive the dialog that asked for it.
 pub fn dismiss(app: &mut CraftApp) {
+    #[cfg(not(target_arch = "wasm32"))]
+    if matches!(app.state.modal, Some(Modal::OpenRepository)) {
+        crate::repository_handoff::dismiss(app);
+    }
     if app.ghidra.job.is_none() {
         app.ghidra.start_after = None;
         app.ghidra.upgrade = false;

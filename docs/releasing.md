@@ -98,9 +98,12 @@ Plus `SHA256SUMS.txt`.
 
 ## App-specific choices
 
-- **No file associations.** Craft Anything opens any file, so it claims no file type and no URL
-  scheme on any platform. It appears in Windows' "Open with" list and accepts paths on the
-  command line. Projects (`*.cany`) are folders.
+- **Repository links.** Stable macOS bundles, Windows MSI installs, and installed Linux/FreeBSD
+  desktop entries handle `craft-anything://open/github/owner/repository`. Confirm the app shows
+  the repository and asks where to save it before starting a clone. Check one cold launch and one
+  link sent to a running macOS app. The app still accepts local paths and claims no file type.
+  Projects (`*.cany`) are folders. Windows portable ZIPs and Nightly builds do not register the
+  URL scheme.
 - **The macOS executable** is `Craft Anything.app/Contents/MacOS/craft-anything`. Only the bundle
   carries the display name. `craft-anything-cli` sits beside it, as it does in the Windows zip: the
   app starts it as the coding agents' MCP server, so an app without it can't build (#91).

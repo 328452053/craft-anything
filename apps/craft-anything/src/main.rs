@@ -11,6 +11,8 @@ use std::sync::Arc;
 #[cfg(test)]
 mod build_channel;
 mod build_flavor;
+#[cfg(all(target_os = "macos", not(craft_anything_nightly_v1)))]
+mod macos_open_url;
 #[cfg(any(windows, test))]
 mod renderer;
 mod start_guard;
@@ -132,6 +134,8 @@ fn main() -> eframe::Result {
     }
     // A path on the command line (or from "Open with…") opens as the first target.
     let open: Option<PathBuf> = startup_target(&args);
+    #[cfg(all(target_os = "macos", not(craft_anything_nightly_v1)))]
+    macos_open_url::install();
     // The window app has no console: what goes wrong before (or instead of) a window is kept in
     // desktop.log beside the settings, so a start that shows nothing leaves a trace.
     log_to_file();
@@ -283,8 +287,23 @@ fn main() -> eframe::Result {
                 });
                 app.load_prefs(cc.storage);
                 app.install_menu_bar(&cc.egui_ctx);
+                #[cfg(all(target_os = "macos", not(craft_anything_nightly_v1)))]
+                {
+                    macos_open_url::wake_with(cc.egui_ctx.clone());
+                    app.set_repository_link_source(macos_open_url::take_url);
+                }
                 if let Some(p) = open {
-                    app.open_path(p);
+                    match p.to_str() {
+                        Some(link) if link.starts_with("craft-anything:") => app.receive_repository_link(link),
+                        Some(link) if link.starts_with("file://") => {
+                            if let Some(path) = url::Url::parse(link).ok().and_then(|url| url.to_file_path().ok()) {
+                                app.open_path(path);
+                            } else {
+                                app.open_path(p);
+                            }
+                        }
+                        _ => app.open_path(p),
+                    }
                 }
                 Ok(Box::new(app))
             }),

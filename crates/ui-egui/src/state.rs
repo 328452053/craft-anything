@@ -410,6 +410,9 @@ pub enum Modal {
     DeepMode,
     /// The folder picked for a new project has files: the app itself, or material to start from?
     ExistingFiles,
+    /// Review an external repository link before choosing where to clone it.
+    #[cfg(not(target_arch = "wasm32"))]
+    OpenRepository,
     /// Nothing can build yet: set something up (`start`: then start the project on Make).
     NeedBuilder {
         start: bool,

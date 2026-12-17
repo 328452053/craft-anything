@@ -101,6 +101,11 @@
         <RegistryValue Root="HKLM" Key="Software\Microsoft\Windows\CurrentVersion\App Paths\craft-anything.exe" Value="[#CraftAnythingExe]" Type="string" />
         <RegistryValue Root="HKLM" Key="Software\Craft Anything" Name="InstallDir" Value="[INSTALLFOLDER]" Type="string" />
       </Component>
+      <Component Id="CraftAnythingRepositoryLinks" Guid="*">
+        <RegistryValue Root="HKLM" Key="Software\Classes\craft-anything" Value="URL:Craft Anything" Type="string" />
+        <RegistryValue Root="HKLM" Key="Software\Classes\craft-anything" Name="URL Protocol" Value="" Type="string" KeyPath="yes" />
+        <RegistryValue Root="HKLM" Key="Software\Classes\craft-anything\shell\open\command" Value="&quot;[#CraftAnythingExe]&quot; -- &quot;%1&quot;" Type="string" />
+      </Component>
 
 <?if $(var.HasCli) = 1 ?>
       <Component Id="CraftAnythingCli">

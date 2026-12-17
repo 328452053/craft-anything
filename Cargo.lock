@@ -1374,6 +1374,8 @@ dependencies = [
 name = "craft-anything"
 version = "0.7.0"
 dependencies = [
+ "block2 0.6.2",
+ "cc",
  "craft-anything-ai",
  "craft-anything-engine",
  "craft-anything-platform",
@@ -1382,8 +1384,11 @@ dependencies = [
  "craft-nightly",
  "eframe",
  "log",
+ "objc2 0.6.5",
+ "objc2-foundation 0.3.2",
  "rfd",
  "tempfile",
+ "url",
  "winresource",
 ]
 

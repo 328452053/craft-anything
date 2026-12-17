@@ -19,14 +19,21 @@ craft-anything-ui-egui = { workspace = true }
 craft-nightly = { workspace = true }
 eframe = { workspace = true, features = ["default_fonts", "wgpu", "accesskit", "wayland", "x11", "persistence"] }
 log = { workspace = true }
+url = "2.5"
 # The one dialog the app shows itself: when its window can't open, so a start that shows nothing
 # still says why (#166).
 rfd = { workspace = true }
+
+[target.'cfg(target_os = "macos")'.dependencies]
+block2 = "0.6.2"
+objc2 = "0.6.4"
+objc2-foundation = { version = "0.3.2", default-features = false, features = ["std", "NSObject", "NSString"] }
 
 [features]
 wasm-plugins = ["craft-anything-engine/wasm-plugins"]
 
 [build-dependencies]
+cc = "1"
 # Icon + VERSIONINFO for craft-anything.exe; build.rs only uses it when targeting Windows.
 winresource = "0.1"
 

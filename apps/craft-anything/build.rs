@@ -10,6 +10,7 @@ mod build_channel;
 fn main() {
     println!("cargo:rerun-if-changed=build.rs");
     println!("cargo:rerun-if-changed=src/build_channel.rs");
+    println!("cargo:rerun-if-changed=src/macos_open_url.m");
     println!("cargo:rerun-if-changed=../../assets/app-icon/craft-anything.ico");
     println!("cargo:rerun-if-changed=../../assets/app-icon/craft-anything-nightly.ico");
     println!("cargo:rerun-if-env-changed=CRAFT_ANYTHING_REQUIRE_WINRES");
@@ -42,7 +43,12 @@ fn main() {
     };
     println!("cargo:rustc-env=CRAFT_ANYTHING_BUILT_VERSION={built_version}");
 
-    if std::env::var("CARGO_CFG_TARGET_OS").as_deref() != Ok("windows") {
+    let target_os = std::env::var("CARGO_CFG_TARGET_OS");
+    if target_os.as_deref() == Ok("macos") && !nightly {
+        cc::Build::new().file("src/macos_open_url.m").flag("-fobjc-arc").compile("craft_anything_open_url");
+        println!("cargo:rustc-link-arg=-ObjC");
+    }
+    if target_os.as_deref() != Ok("windows") {
         return;
     }
     let mut res = winresource::WindowsResource::new();

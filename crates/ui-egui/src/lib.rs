@@ -37,6 +37,8 @@ pub mod project;
 pub mod prompt_box;
 pub mod raw_view;
 pub mod report;
+#[cfg(not(target_arch = "wasm32"))]
+mod repository_handoff;
 mod requests_ui;
 pub mod schema_form;
 pub mod settings_ui;
@@ -236,6 +238,9 @@ pub enum Done {
         pick: Pick,
         path: Option<PathBuf>,
     },
+    /// A clone requested from a browser link finished, or the folder picker was cancelled.
+    #[cfg(not(target_arch = "wasm32"))]
+    RepositoryImported(Option<PathBuf>),
     /// Pictures of the original were chosen (empty when the dialog was cancelled).
     Pictures(Vec<PathBuf>),
     /// Pictures for the next message were chosen.
@@ -537,6 +542,10 @@ pub enum RendererSetAside {
 pub struct CraftApp {
     #[cfg(not(target_arch = "wasm32"))]
     pub(crate) updates: updates::Updates,
+    #[cfg(not(target_arch = "wasm32"))]
+    repository_handoff: repository_handoff::Handoff,
+    #[cfg(target_os = "macos")]
+    repository_link_source: Option<fn() -> Option<String>>,
     pub engine: Arc<Engine>,
     pub hub: Arc<AiHub>,
     pub state: UiState,
@@ -799,6 +808,10 @@ impl CraftApp {
             headless: false,
             #[cfg(target_os = "macos")]
             menu_bar: None,
+            #[cfg(not(target_arch = "wasm32"))]
+            repository_handoff: Default::default(),
+            #[cfg(target_os = "macos")]
+            repository_link_source: None,
             view: SessionView::default(),
             view_project_root: None,
             jobs: jobs::Jobs::default(),
@@ -2095,6 +2108,10 @@ impl CraftApp {
     /// Apply a completed background job, reporting failures and accepting picker results only for matching requests.
     fn handle_done(&mut self, done: jobs::Finished<Done>) {
         let job = done.job;
+        #[cfg(not(target_arch = "wasm32"))]
+        if self.repository_handoff.job == Some(job) {
+            self.repository_handoff.job = None;
+        }
         // A project write that just finished may have changed the open project's saved entry.
         // A projects read started before it could hold the file from before it, so start a new
         // one now (or when the last of several writes finishes, see `refresh_projects`).
@@ -2468,6 +2485,12 @@ impl CraftApp {
                 }
             }
             Done::Pictures(files) => self.add_pictures(files),
+            #[cfg(not(target_arch = "wasm32"))]
+            Done::RepositoryImported(path) => {
+                if let Some(folder) = path {
+                    repository_handoff::open_copy(self, folder);
+                }
+            }
             Done::ToAttach(files) => self.attach(files),
             Done::Pasted { project, files, refused } => self.pasted(project, files, refused),
             Done::PicturesChecked { files, refused, target } => self.pictures_checked(files, refused, target),
@@ -2652,6 +2675,10 @@ impl CraftApp {
 
     fn draw(&mut self, ui: &mut egui::Ui) {
         let ctx = ui.ctx().clone();
+        #[cfg(target_os = "macos")]
+        if let Some(link) = self.repository_link_source.and_then(|source| source()) {
+            self.receive_repository_link(&link);
+        }
         #[cfg(not(target_arch = "wasm32"))]
         {
             let safe = self.safe_to_install();
@@ -2696,6 +2723,8 @@ impl CraftApp {
         }
         palette::show(self, &ctx);
         settings_ui::show(self, &ctx);
+        #[cfg(not(target_arch = "wasm32"))]
+        self.offer_repository_handoff(&ctx);
         home::modals(self, &ctx);
         activity_box::windows(self, &ctx);
         self.toasts(&ctx);
