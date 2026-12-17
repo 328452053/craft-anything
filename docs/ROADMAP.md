@@ -1055,6 +1055,10 @@ Owner: open · Status: todo
 - [ ] A live API-key build (needs a key on the test machine)
 - [x] A Google AI Studio (Gemini API) key is its own choice in Settings → AI and first run (#646):
       the `gemini` backend kind uses Gemini's OpenAI-compatible endpoint and `GEMINI_API_KEY`
+- [x] A key Google rejects says to check the key (#872): Gemini answers a bad key with 400
+      (`API_KEY_INVALID`, "API key not valid"), which `http::status_error` now treats like a 401,
+      and the failure counts as authentication. Body shape from Google's documentation, not checked
+      live — claimed: tanish2k09, branch bugfix/r5.5-gemini-rejected-key
 - [ ] Check a Gemini build live with a real Google AI Studio key (tool calls through the
       OpenAI-compatible endpoint)
 - [x] Failure logs for API-backend stops, like the ones agent CLIs write to `logs/` in the config
