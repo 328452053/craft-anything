@@ -270,7 +270,7 @@ pub fn parse(spec: &ToolSpec, schema: &Value, args: &[String]) -> Result<ToolInv
         if let Some((key, inline)) = long.as_ref().filter(|(k, _)| (k == "json" || k == "params") && !props.contains_key(k)) {
             once(&mut seen, "json")?;
             let raw = take_json_value(args, &mut i, key, inline.clone())?;
-            merge(&mut params, &mut from_json, read_json_arg(&raw)?)?;
+            merge(&mut params, &mut from_json, &props, read_json_arg(&raw)?)?;
             continue;
         }
         if let Some((key, inline)) = long {
@@ -329,7 +329,7 @@ pub fn parse(spec: &ToolSpec, schema: &Value, args: &[String]) -> Result<ToolInv
         if let Some(path) = a.strip_prefix('@')
             && path.ends_with(".json")
         {
-            merge(&mut params, &mut from_json, read_json_arg(a)?)?;
+            merge(&mut params, &mut from_json, &props, read_json_arg(a)?)?;
             continue;
         }
         positionals.push(a.clone());
@@ -394,14 +394,20 @@ fn take_json_value(args: &[String], i: &mut usize, key: &str, inline: Option<Str
     Ok(v.clone())
 }
 
-/// Adds a JSON object's keys to the parameters, spelled as the options spell them (`based-on-revision` is
-/// `based_on_revision`), so an option and the JSON can't both set one parameter. Two `--json` objects can't
-/// give the same key.
-fn merge(into: &mut Map<String, Value>, keys: &mut Vec<String>, v: Value) -> Result<(), ToolArgsError> {
+/// Adds a JSON object's keys to the parameters. A key the schema declares is kept exactly as written, so a
+/// plugin's property named `foo-bar` gets `foo-bar`. A dashed alias is spelled as the options spell it
+/// (`based-on-revision` is `based_on_revision`) only when that resolves to a declared property, so an option
+/// and the JSON can't both set one parameter. Two `--json` objects can't give the same key.
+fn merge(into: &mut Map<String, Value>, keys: &mut Vec<String>, props: &Map<String, Value>, v: Value) -> Result<(), ToolArgsError> {
     match v {
         Value::Object(m) => {
             for (k, v) in m {
-                let k = k.replace('-', "_");
+                let k = if props.contains_key(&k) {
+                    k
+                } else {
+                    let snake = k.replace('-', "_");
+                    if props.contains_key(&snake) { snake } else { k }
+                };
                 if into.contains_key(&k) {
                     return Err(ToolArgsError::Conflict(k.replace('_', "-")));
                 }
@@ -736,6 +742,20 @@ mod tests {
             ToolArgsError::Conflict(_)
         ));
         assert!(matches!(parse(upd, &["--json".into(), r#"{"based-on-revision":3,"based_on_revision":4}"#.into()]).unwrap_err(), ToolArgsError::Conflict(_)));
+    }
+
+    #[test]
+    fn a_json_key_the_schema_declares_keeps_its_dashes() {
+        // A plugin's property may be spelled with dashes: `--json` passes it on exactly as declared, and a dashed
+        // alias still resolves to a declared underscore property.
+        let r = Registry::with_all_tools();
+        let spec = r.get("core_journal_read").unwrap();
+        let schema = json!({"type": "object", "properties": {"foo-bar": {"type": "object"}, "based_on_revision": {"type": "integer"}}});
+        let json_arg = |s: &str| vec!["--json".to_string(), s.to_string()];
+        let inv = super::parse(spec, &schema, &json_arg(r#"{"foo-bar":{"x":1}}"#)).unwrap();
+        assert_eq!(inv.params, json!({"foo-bar": {"x": 1}}));
+        let inv = super::parse(spec, &schema, &json_arg(r#"{"based-on-revision":3}"#)).unwrap();
+        assert_eq!(inv.params, json!({"based_on_revision": 3}));
     }
 
     #[test]
