@@ -4919,7 +4919,8 @@ fn a_search_that_was_left_out_is_named_beside_the_list() {
 }
 
 /// #140: in Settings → AI, the providers' tab says why LM Studio isn't listed when it is installed
-/// with its server off, and, while no model server is listed, that one is found only while it runs.
+/// with its server off, also while another model server is listed, and, while no model server is
+/// listed, that one is found only while it runs.
 #[test]
 fn settings_say_why_no_model_server_is_listed() {
     use craft_anything_ai::Detected;
@@ -4949,11 +4950,15 @@ fn settings_say_why_no_model_server_is_listed() {
     h.run_steps(3);
     h.get_by_label(HINT);
     h.get_by_label(ONLY_WHILE_RUNNING);
-    // A model server listed: nothing to explain.
+    // Another model server listed (Ollama): the hint about LM Studio stays, the general line goes.
     h.state_mut().detected = Some(vec![found(BackendKind::OpenaiCompatible, Some("http://127.0.0.1:11434/v1"))]);
+    h.run_steps(3);
+    h.get_by_label(HINT);
+    assert!(h.query_by_label(ONLY_WHILE_RUNNING).is_none());
+    // A scan without the hint: it's gone.
     h.state_mut().detect_hints.clear();
     h.run_steps(3);
-    assert!(h.query_by_label(HINT).is_none() && h.query_by_label(ONLY_WHILE_RUNNING).is_none());
+    assert!(h.query_by_label(HINT).is_none());
 }
 
 /// The discovery tabs and Detect action stay separate and evenly spaced in Settings → AI.

@@ -5,6 +5,7 @@
 use crate::openai::{LOCAL_SERVERS, OpenAi};
 use crate::{BackendConfig, BackendKind, Detected};
 use craft_anything_evidence::ErrorCode;
+use craft_anything_platform::sync::Mutex;
 use std::net::{SocketAddr, TcpStream, ToSocketAddrs};
 use std::path::PathBuf;
 use std::sync::mpsc;
@@ -125,9 +126,20 @@ pub fn first_chat_model(models: &[String]) -> Option<String> {
 
 /// One local server: connect, then list models.
 pub fn probe_local(label: &str, base: &str) -> Option<Detected> {
+    probe_local_seen(label, base).1
+}
+
+/// [`probe_local`], and whether something accepted the connection: a server that lists no chat
+/// model, or isn't a model server, is listening though nothing is offered.
+fn probe_local_seen(label: &str, base: &str) -> (bool, Option<Detected>) {
     if !port_open(base, PROBE) {
-        return None;
+        return (false, None);
     }
+    (true, list_local(label, base))
+}
+
+/// What a local server that accepted the connection offers, if it's a model server with a chat model.
+fn list_local(label: &str, base: &str) -> Option<Detected> {
     let timeout = Duration::from_millis(700);
     let server = OpenAi::compatible(label, base, None, "");
     let catalog = match server.model_catalog(timeout, timeout) {
@@ -351,19 +363,21 @@ fn lm_studio_bases(lm_port: Option<u16>) -> Vec<String> {
     usual.chain(lm_port.into_iter().chain(LM_STUDIO_NEARBY).map(|p| format!("http://127.0.0.1:{p}/v1"))).collect()
 }
 
-/// [`DetectHint::LmStudioServerOff`] when LM Studio is installed under `home` and nothing answered
-/// at any address its server may use. A probe there that gave no answer in time may have been LM
-/// Studio, so it gets no hint either. A server only OpenCode's settings name, away from those
+/// [`DetectHint::LmStudioServerOff`] when LM Studio is installed under `home` and nothing is
+/// listening at any address its server may use (`listening` says what accepted the scan's
+/// connection). Something listening there that offered nothing (only an embedding model, or an
+/// HTTP error) isn't a server that's off. A probe there that gave no answer in time may have been
+/// LM Studio, so it gets no hint either. A server only OpenCode's settings name, away from those
 /// ports, isn't counted.
-fn lm_studio_hint(home: Option<&std::path::Path>, lm_port: Option<u16>, found: &[Detected], left_out: &[LeftOut]) -> Option<DetectHint> {
+fn lm_studio_hint(home: Option<&std::path::Path>, lm_port: Option<u16>, listening: impl Fn(&str) -> bool, left_out: &[LeftOut]) -> Option<DetectHint> {
     if !home.is_some_and(lm_studio_installed) {
         return None;
     }
     let bases = lm_studio_bases(lm_port);
     let same = |base: &str| bases.iter().any(|b| b.trim_end_matches('/') == base.trim_end_matches('/'));
-    let answered = found.iter().any(|d| d.suggestion.base_url.as_deref().is_some_and(same));
+    let heard = bases.iter().any(|b| listening(b));
     let unknown = left_out.iter().any(|l| matches!(&l.part, Part::LocalServer { base, .. } if same(base)));
-    (!answered && !unknown).then_some(DetectHint::LmStudioServerOff)
+    (!heard && !unknown).then_some(DetectHint::LmStudioServerOff)
 }
 
 /// Whether a backend is a model server on this computer or its local network, not a hosted API or
@@ -537,9 +551,22 @@ pub fn detect_report() -> Detection {
     };
     let home = dirs::home_dir();
     let lm_port = lm_studio_settings_port(home.as_deref());
+    // The addresses where something accepted the connection, offered or not, for the LM Studio hint.
+    let listening = std::sync::Arc::new(Mutex::new(Vec::<String>::new()));
     for (i, (label, base)) in local_servers(home.clone(), lm_port).into_iter().enumerate() {
         let part = Part::LocalServer { label: label.clone(), base: shown_address(&base) };
-        spawn(i + 10, part, Box::new(move || probe_local(&label, &base).into_iter().collect()));
+        let heard = std::sync::Arc::clone(&listening);
+        spawn(
+            i + 10,
+            part,
+            Box::new(move || {
+                let (open, found) = probe_local_seen(&label, &base);
+                if open {
+                    heard.lock().unwrap_or_else(std::sync::PoisonError::into_inner).push(base);
+                }
+                found.into_iter().collect()
+            }),
+        );
     }
     // Keep pure filesystem CLI lookups separate from OpenCode's version probe (#1111) so a slow
     // OpenCode probe can never starve the rest of the CLI list.
@@ -559,7 +586,9 @@ pub fn detect_report() -> Detection {
     parts.push((100, ssh));
     parts.sort_by_key(|(i, _)| *i);
     let found: Vec<Detected> = parts.into_iter().flat_map(|(_, v)| v).collect();
-    let hints = lm_studio_hint(home.as_deref(), lm_port, &found, &left_out).into_iter().collect();
+    let heard = listening.lock().unwrap_or_else(std::sync::PoisonError::into_inner).clone();
+    let open = |base: &str| heard.iter().any(|b| b.trim_end_matches('/') == base.trim_end_matches('/'));
+    let hints = lm_studio_hint(home.as_deref(), lm_port, open, &left_out).into_iter().collect();
     Detection { found, left_out, hints }
 }
 
@@ -620,31 +649,47 @@ mod tests {
     }
 
     /// #140: LM Studio installed with its server off had no row and no reason. Its folder in the home
-    /// folder and no answer at its addresses give the hint; its server answering, a probe there
-    /// left out, or no folder give none.
+    /// folder and nothing listening at its addresses give the hint. No folder, a probe there left
+    /// out, or anything listening there give none: a server that lists only an embedding model, or
+    /// answers with an HTTP error, offers nothing but is running.
     #[test]
     fn lm_studio_with_its_server_off_is_explained() {
+        let nothing = |_: &str| false;
         let home = tempfile::tempdir().unwrap();
-        assert_eq!(lm_studio_hint(Some(home.path()), None, &[], &[]), None, "not installed");
-        assert_eq!(lm_studio_hint(None, None, &[], &[]), None, "no home folder");
+        assert_eq!(lm_studio_hint(Some(home.path()), None, nothing, &[]), None, "not installed");
+        assert_eq!(lm_studio_hint(None, None, nothing, &[]), None, "no home folder");
         // An older version's folder counts as well as a newer one's.
         for dir in [".lmstudio", ".cache/lm-studio"] {
             let home = tempfile::tempdir().unwrap();
             std::fs::create_dir_all(home.path().join(dir)).unwrap();
-            assert_eq!(lm_studio_hint(Some(home.path()), None, &[], &[]), Some(DetectHint::LmStudioServerOff), "{dir}");
+            assert_eq!(lm_studio_hint(Some(home.path()), None, nothing, &[]), Some(DetectHint::LmStudioServerOff), "{dir}");
         }
         std::fs::create_dir_all(home.path().join(".lmstudio")).unwrap();
+        // A stand-in server, probed as the scan does: its port, and whether it was listening.
+        let probe = |label: &str, status: &'static str, body: &'static str| {
+            let url = crate::tests::serve(status, body);
+            let port: u16 = url.rsplit(':').next().and_then(|p| p.split('/').next()).and_then(|p| p.parse().ok()).unwrap();
+            let (open, found) = probe_local_seen(label, &url);
+            (port, move |base: &str| open && base == url, found)
+        };
         // Another server answering doesn't say LM Studio's is on.
-        let other = probe_local("Ollama", &crate::tests::serve("200 OK", r#"{"object":"list","data":[{"id":"gemma"}]}"#)).unwrap();
-        assert_eq!(lm_studio_hint(Some(home.path()), None, std::slice::from_ref(&other), &[]), Some(DetectHint::LmStudioServerOff));
-        // LM Studio answering on the port its settings name: no hint.
-        let url = crate::tests::serve("200 OK", r#"{"object":"list","data":[{"id":"gemma"}]}"#);
-        let port: u16 = url.rsplit(':').next().and_then(|p| p.split('/').next()).and_then(|p| p.parse().ok()).unwrap();
-        let studio = probe_local("LM Studio", &url).unwrap();
-        assert_eq!(lm_studio_hint(Some(home.path()), Some(port), &[other, studio], &[]), None, "its server answered");
+        let (_, ollama, found) = probe("Ollama", "200 OK", r#"{"object":"list","data":[{"id":"gemma"}]}"#);
+        assert!(found.is_some());
+        assert_eq!(lm_studio_hint(Some(home.path()), None, ollama, &[]), Some(DetectHint::LmStudioServerOff));
+        // LM Studio on the port its settings name: with a chat model, only an embedding model, or an
+        // HTTP error, it's running, though only the first is offered.
+        for (status, body, offered) in [
+            ("200 OK", r#"{"object":"list","data":[{"id":"gemma"}]}"#, true),
+            ("200 OK", r#"{"object":"list","data":[{"id":"nomic-embed-text"}]}"#, false),
+            ("500 Internal Server Error", r#"{"error":"Unexpected endpoint or method."}"#, false),
+        ] {
+            let (port, studio, found) = probe("LM Studio", status, body);
+            assert_eq!(found.is_some(), offered, "{body}");
+            assert_eq!(lm_studio_hint(Some(home.path()), Some(port), studio, &[]), None, "{status} {body}: its server is running");
+        }
         // A probe of its usual port that gave no answer in time may have been it.
         let slow = LeftOut { part: Part::LocalServer { label: "LM Studio".into(), base: "http://127.0.0.1:1234/v1".into() }, why: Why::TimedOut };
-        assert_eq!(lm_studio_hint(Some(home.path()), None, &[], &[slow]), None, "unknown, not off");
+        assert_eq!(lm_studio_hint(Some(home.path()), None, nothing, &[slow]), None, "unknown, not off");
         let hint = DetectHint::LmStudioServerOff;
         assert!(hint.message().contains("LM Studio") && hint.remediation().contains("Start the server"));
         assert_eq!(serde_json::to_value(&hint).unwrap()["kind"], "lm_studio_server_off");
