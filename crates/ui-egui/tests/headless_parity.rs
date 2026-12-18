@@ -346,7 +346,7 @@ fn named_cli_commands_and_flags_exist() {
             let found = if let Some(flag) = word.strip_prefix("--") {
                 // A clap field (`pub continue_in:`, `out:`) or a flag the CLI reads by hand (`"--allow-run"`).
                 text.contains(&format!(" {}:", flag.replace('-', "_"))) || text.contains(&format!("\"{word}\""))
-            } else if index == 1 && is_tool_command(command) {
+            } else if index == 1 && command.starts_with("tool ") {
                 // The generic tool command resolves its argument through the registry.
                 registry.get(word).is_some()
             } else {
