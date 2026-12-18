@@ -234,3 +234,13 @@ When the app opens, check quietly for a newer Craft Anything and say so on Home.
 Craft Anything doesn't set the time limit of {builder}'s own commands, so this limit reaches only the ones it runs through Craft Anything. A command that runs long is named in the build's feed.
 LM Studio is installed, but its local server isn't running. Start the server in LM Studio, load a model, then press Detect.
 Model servers on this computer, such as llama.cpp, LM Studio or Ollama, are found only while they run. One on another port or computer can be added on the Custom endpoint tab.
+This repository link couldn't be opened.
+Open repository
+Clone {repository} into a new folder, then open it as a local project.
+Choose folder and clone…
+Clone repository
+Clone a public repository
+Choose where to save the repository
+The repository was cloned, but its folder could not be opened.
+Repository cloned to {folder}. Review its files before opening the folder.
+Repository cloned. Describe what you'd like to do with it.

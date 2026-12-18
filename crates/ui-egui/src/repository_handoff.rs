@@ -63,9 +63,10 @@ pub(crate) fn modal(app: &mut CraftApp, ui: &mut egui::Ui, close: &mut bool) {
                 let folder =
                     pollster::block_on(rfd::AsyncFileDialog::new().set_directory(initial).set_title(tr("Choose where to save the repository")).pick_folder());
                 let Some(parent) = folder else { return Ok(Done::RepositoryImported(None)) };
+                let parent = parent.path().to_str().ok_or_else(|| tr("That folder's name has characters Craft Anything can't read. Pick another folder."))?;
                 // The clone has no open project, and never needs to hold the window's session lock.
                 let engine = Engine::new(Session::new(Settings::default()));
-                let params = json!({ "repository": repository.slug(), "folder": parent.path(), "confirm": true });
+                let params = json!({ "repository": repository.slug(), "folder": parent, "confirm": true });
                 let result =
                     engine.call(CLONE_TOOL, params, CallOptions::new(Caller::Ui).with_cancel(job.cancel.clone())).map_err(|err| tr(&err.for_people()))?;
                 let folder = result.to_json()["result"]["folder"]

@@ -112,3 +112,28 @@ fn every_focusable_control_on_the_main_screens_has_a_name() {
     found.dedup();
     assert!(found.is_empty(), "{} control(s) without a name or role:\n{}", found.len(), found.join("\n"));
 }
+
+#[test]
+fn a_new_repository_link_waits_for_the_current_confirmation_to_close() {
+    let mut app = harness(|| demo::app(demo::engine(Mode::Beginner, true)));
+    let first = "Clone raysan5/raylib into a new folder, then open it as a local project.";
+    let second = "Clone starzonmyarmz/js13k-2018 into a new folder, then open it as a local project.";
+
+    app.state_mut().receive_repository_link("craft-anything://open/github/raysan5/raylib");
+    app.run_steps(4);
+    app.get_by_label(first);
+
+    app.state_mut().receive_repository_link("craft-anything://open/github/starzonmyarmz/js13k-2018");
+    app.run_steps(4);
+    app.get_by_label(first);
+    assert!(app.query_by_label(second).is_none());
+
+    app.get_by_label("Cancel").click();
+    app.run_steps(4);
+    assert!(app.query_by_label(first).is_none());
+    app.get_by_label(second);
+
+    app.get_by_label("Cancel").click();
+    app.run_steps(4);
+    assert!(app.query_by_label("Open repository").is_none());
+}
