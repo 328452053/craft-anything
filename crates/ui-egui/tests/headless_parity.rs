@@ -338,13 +338,17 @@ fn pending_tools_do_not_exist_yet() {
 fn named_cli_commands_and_flags_exist() {
     let cli_src = crate_dir().join("../../apps/craft-anything-cli/src");
     let text: String = rust_files(&cli_src).iter().map(|f| std::fs::read_to_string(f).unwrap()).collect::<Vec<_>>().join("\n");
+    let registry = registry();
     let mut missing = Vec::new();
     for act in ACTIONS {
         let Cli(command) = act.headless else { continue };
-        for word in command.split_whitespace().filter(|w| !w.starts_with('<')) {
+        for (index, word) in command.split_whitespace().enumerate().filter(|(_, word)| !word.starts_with('<')) {
             let found = if let Some(flag) = word.strip_prefix("--") {
                 // A clap field (`pub continue_in:`, `out:`) or a flag the CLI reads by hand (`"--allow-run"`).
                 text.contains(&format!(" {}:", flag.replace('-', "_"))) || text.contains(&format!("\"{word}\""))
+            } else if index == 1 && is_tool_command(command) {
+                // The generic tool command resolves its argument through the registry.
+                registry.get(word).is_some()
             } else {
                 // A subcommand: an enum variant (`Rebuild(…)`, `Add {`, `List,`).
                 let variant: String = word.split('-').map(|p| p[..1].to_uppercase() + &p[1..]).collect();
