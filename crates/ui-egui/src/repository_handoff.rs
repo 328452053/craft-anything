@@ -3,66 +3,11 @@
 use crate::i18n::{tr, trf};
 use crate::state::{MakeDraft, Modal, Screen};
 use crate::{CraftApp, Done, theme, widgets};
+use craft_anything_engine::tools::repository_tools::{CLONE_TOOL, Repository};
 use craft_anything_engine::workspace::{self, FolderState};
-use craft_anything_platform::{process::Process, which::which};
-use std::path::{Path, PathBuf};
-use std::time::Duration;
-
-#[derive(Clone)]
-struct Repository {
-    owner: String,
-    name: String,
-}
-
-impl Repository {
-    fn parse(link: &str) -> Option<Self> {
-        let (owner, name) = link.strip_prefix("craft-anything://open/github/")?.split_once('/')?;
-        let alphanumeric = |b: u8| b.is_ascii_alphanumeric();
-        let valid_owner = owner.len() <= 39
-            && owner.bytes().next().is_some_and(alphanumeric)
-            && owner.bytes().last().is_some_and(alphanumeric)
-            && owner.bytes().all(|b| alphanumeric(b) || b == b'-');
-        let valid_name = (1..=100).contains(&name.len())
-            && !matches!(name, "." | ".." | "-")
-            && !name.ends_with(".git")
-            && name.bytes().all(|b| alphanumeric(b) || matches!(b, b'.' | b'_' | b'-'));
-        (valid_owner && valid_name).then(|| Self { owner: owner.to_owned(), name: name.to_owned() })
-    }
-
-    fn display(&self) -> String {
-        format!("{}/{}", self.owner, self.name)
-    }
-
-    fn clone_into(&self, parent: &Path, cancel: impl Fn() -> bool + Send + Sync + Clone + 'static) -> Result<PathBuf, String> {
-        let git = which("git").ok_or_else(|| tr("Install Git to open a repository from Crafting Hub."))?;
-        // Own an empty directory for this attempt. Failed or cancelled clones remove only that
-        // directory, and another import cannot replace a project with the same repository name.
-        let folder = tempfile::Builder::new()
-            .prefix(&format!("{}-", self.name))
-            .tempdir_in(parent)
-            .map_err(|_| tr("Couldn't create a folder there. Choose a location you can write to."))?;
-        let url = format!("https://github.com/{}.git", self.display());
-        let result = Process::new(git)
-            .cwd(folder.path())
-            .env("GIT_CONFIG_NOSYSTEM", "1")
-            .env("GIT_CONFIG_GLOBAL", if cfg!(windows) { "NUL" } else { "/dev/null" })
-            .env("GIT_TERMINAL_PROMPT", "0")
-            .env_remove("GIT_CONFIG_COUNT")
-            .env_remove("GIT_CONFIG_PARAMETERS")
-            .env_remove("GIT_DIR")
-            .env_remove("GIT_WORK_TREE")
-            .args(["-c", "protocol.allow=never", "-c", "protocol.https.allow=always", "-c", "http.followRedirects=false"])
-            .args(["clone", "--template=", "--no-recurse-submodules", "--", &url, "."])
-            .timeout(Duration::from_secs(300))
-            .cancel_when(cancel.clone())
-            .run_checked();
-        if cancel() {
-            return Err(tr("Repository import was cancelled."));
-        }
-        result.map_err(|_| tr("Couldn't clone the repository. Check that it's public and reachable, then try again."))?;
-        Ok(folder.keep())
-    }
-}
+use craft_anything_engine::{CallOptions, Caller, Engine, Session, Settings};
+use serde_json::json;
+use std::path::PathBuf;
 
 #[derive(Default)]
 pub(crate) struct Handoff {
@@ -80,7 +25,7 @@ impl CraftApp {
 
     /// Receive a URL from Crafting Hub. This only prepares a confirmation in the window.
     pub fn receive_repository_link(&mut self, link: &str) {
-        if let Some(repo) = Repository::parse(link) {
+        if let Some(repo) = Repository::from_link(link) {
             self.repository_handoff.pending = Some(repo);
         } else {
             self.toast(tr("This repository link couldn't be opened."), true);
@@ -108,7 +53,7 @@ pub(crate) fn modal(app: &mut CraftApp, ui: &mut egui::Ui, close: &mut bool) {
     };
     ui.label(theme::heading(tr("Open repository"), theme::SECTION));
     ui.add_space(theme::space::XS);
-    ui.label(trf("Clone {repository} into a new folder, then open it as a local project.", &[("repository", &repository.display())]));
+    ui.label(trf("Clone {repository} into a new folder, then open it as a local project.", &[("repository", &repository.slug())]));
     ui.add_space(theme::space::MD);
     ui.horizontal_wrapped(|ui| {
         if widgets::primary(ui, "Choose folder and clone…").clicked() && !app.headless {
@@ -118,8 +63,16 @@ pub(crate) fn modal(app: &mut CraftApp, ui: &mut egui::Ui, close: &mut bool) {
                 let folder =
                     pollster::block_on(rfd::AsyncFileDialog::new().set_directory(initial).set_title(tr("Choose where to save the repository")).pick_folder());
                 let Some(parent) = folder else { return Ok(Done::RepositoryImported(None)) };
-                let cancel = job.cancel.clone();
-                repository.clone_into(parent.path(), move || cancel.is_cancelled()).map(|path| Done::RepositoryImported(Some(path)))
+                // The clone has no open project, and never needs to hold the window's session lock.
+                let engine = Engine::new(Session::new(Settings::default()));
+                let params = json!({ "repository": repository.slug(), "folder": parent.path(), "confirm": true });
+                let result =
+                    engine.call(CLONE_TOOL, params, CallOptions::new(Caller::Ui).with_cancel(job.cancel.clone())).map_err(|err| tr(&err.for_people()))?;
+                let folder = result.to_json()["result"]["folder"]
+                    .as_str()
+                    .map(PathBuf::from)
+                    .ok_or_else(|| tr("The repository was cloned, but its folder could not be opened."))?;
+                Ok(Done::RepositoryImported(Some(folder)))
             }));
             *close = true;
         }
@@ -147,29 +100,4 @@ pub(crate) fn open_copy(app: &mut CraftApp, folder: PathBuf) {
     app.state.screen = Screen::Home;
     crate::folders::picked_own(app, folder);
     app.toast(tr("Repository cloned. Describe what you'd like to do with it."), false);
-}
-
-#[cfg(test)]
-mod tests {
-    use super::Repository;
-
-    #[test]
-    fn a_handoff_can_only_name_one_github_repository() {
-        let repo = Repository::parse("craft-anything://open/github/test-org/Sketch-Book").expect("repository link");
-        assert_eq!(repo.display(), "test-org/Sketch-Book");
-        for link in [
-            "craft-anything://open/github/owner/../repo",
-            "craft-anything://open/github/owner/%2e%2e",
-            "craft-anything://open/github/owner/repo?branch=main",
-            "craft-anything://open/github/owner/repo#anchor",
-            "craft-anything://open/github/-owner/repo",
-            "craft-anything://open/github/owner/--upload-pack=other",
-            "craft-anything://open/github/owner/repo\\child",
-            "craft-anything://open/gitlab/owner/repo",
-            "craft-anything://open@other.test/github/owner/repo",
-            "https://github.com/owner/repo",
-        ] {
-            assert!(Repository::parse(link).is_none(), "{link}");
-        }
-    }
 }

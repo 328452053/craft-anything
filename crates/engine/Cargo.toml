@@ -39,6 +39,9 @@ png = "0.17"
 # Screenshot and reference-picture decoding (PNG, JPEG, WebP, a GIF's first frame).
 craft-image-codecs = { workspace = true }
 
+[target.'cfg(not(target_arch = "wasm32"))'.dependencies]
+tempfile = "3"
+
 [features]
 # WASM component plugins (R1.8): compiles wasmtime, so off by default.
 wasm-plugins = ["craft-anything-engines/wasm-plugins"]

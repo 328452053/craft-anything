@@ -55,6 +55,8 @@ pub const TOOLS: &[&str] = &[
     "project_play",
     "project_preview",
     "project_open_folder",
+    #[cfg(not(target_arch = "wasm32"))]
+    "project_repository_clone",
     "project_assets_budget",
     "project_assets_allow",
     "project_build_budget",

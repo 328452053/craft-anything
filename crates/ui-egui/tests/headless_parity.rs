@@ -57,7 +57,7 @@ const ACTIONS: &[Action] = &[
     // ---- Projects: making something --------------------------------------------------------
     a("start_make",          "start a new project from the Home prompt",       Cli("rebuild <target> <request> --build-with --backend --generate-assets")),
     a("New project › Work on my project", "edit a project the person already has, in place", Cli("rebuild <target> <request> --project-folder --existing")),
-    a("Open repository", "review a browser handoff and choose where to clone", UiOnly("browser activation and file picker; headless callers clone the repository and pass its folder")),
+    a("Open repository", "review a browser handoff and choose where to clone", Cli("tool project_repository_clone")),
     a("set_backend_enabled", "turn an AI on or off",                           Cli("ai on <name> / ai off <name>")),
     a("remove_backend",      "remove an AI and its key",                       Cli("ai remove <name>")),
     a("set_agent_program",   "run an agent app from a program it isn't found as", Cli("ai program <name> <path>")),
@@ -181,6 +181,9 @@ const ACTIONS: &[Action] = &[
 /// `CraftApp` methods that aren't person-facing actions: callbacks, polling, drawing, helpers.
 #[rustfmt::skip]
 const PLUMBING: &[(&str, &str)] = &[
+    ("set_repository_link_source", "registers the macOS transport that receives repository links"),
+    ("receive_repository_link", "validates a platform URL and queues it for the confirmation dialog"),
+    ("offer_repository_handoff", "shows a pending repository confirmation when the window is ready"),
     ("approval_set", "shows the project_approvals_set result for set_approval"),
     ("load_asked", "loads kept questions for open_workspace and ask_about_build"),
     ("question_done", "shows the rebuild_question_ask result for ask_about_build"),
