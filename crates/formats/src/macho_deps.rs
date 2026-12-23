@@ -35,6 +35,10 @@ pub struct DylibRef {
     pub name: String,
     pub current_version: String,
     pub compatibility_version: String,
+    /// All that the command's flags say, when it has some: weak, reexport, upward, and delayed for a
+    /// library whose initializers don't run at launch.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub options: Vec<&'static str>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -367,11 +371,18 @@ pub fn parse_thin(data: &[u8]) -> Result<MachoDeps, FormatError> {
             Some(std::ffi::CStr::from_bytes_until_nul(e.r.slice(pos + o, sz - o)?).ok()?.to_string_lossy().into_owned())
         };
         let dylib = |kind: &'static str| -> Option<DylibRef> {
+            // Since macOS 15 the load and weak commands can have flags (`dylib_use_command` in
+            // <mach-o/loader.h>): the timestamp is then a marker, and the name comes after them.
+            let flagged = matches!(cmd, 0xc | 0x8000_0018) && e.u32(pos + 8) == Some(28) && e.u32(pos + 12) == Some(0x1a74_1800);
+            let flags = e.u32(pos + 24).filter(|_| flagged).unwrap_or(0);
+            let options: Vec<_> =
+                [(1, "weak"), (2, "reexport"), (4, "upward"), (8, "delayed")].into_iter().filter(|(bit, _)| flags & bit != 0).map(|(_, name)| name).collect();
             Some(DylibRef {
-                kind,
+                kind: ["weak", "reexport", "upward"].into_iter().find(|kind| options.contains(kind)).unwrap_or(kind),
                 name: str_at(8)?,
                 current_version: version(e.u32(pos + 16).unwrap_or(0)),
                 compatibility_version: version(e.u32(pos + 20).unwrap_or(0)),
+                options,
             })
         };
         let detail = match cmd {
@@ -385,7 +396,10 @@ pub fn parse_thin(data: &[u8]) -> Result<MachoDeps, FormatError> {
                 };
                 match dylib(kind) {
                     Some(d) => {
-                        let j = json!({"name": d.name, "current_version": d.current_version, "compatibility_version": d.compatibility_version});
+                        let mut j = json!({"name": d.name, "current_version": d.current_version, "compatibility_version": d.compatibility_version});
+                        if !d.options.is_empty() {
+                            j["options"] = json!(d.options);
+                        }
                         out.dylibs.push(d);
                         j
                     }
@@ -616,6 +630,35 @@ mod tests {
         let d = parse_thin(&plist).unwrap();
         let b = d.section_bytes(&plist, "__TEXT", "__info_plist").unwrap();
         assert!(b.starts_with(b"<?xml"));
+    }
+
+    /// The linker writes a library with more than one option, or a delayed one, as an ordinary or a
+    /// weak command with flags.
+    #[test]
+    fn a_library_command_with_flags_says_what_they_mean() {
+        let library = |cmd: u32, name_at: u32, timestamp: u32, flags: u32| {
+            let words = [cmd, 48, name_at, timestamp, 0x1_0000, 0x1_0000];
+            let mut c: Vec<u8> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
+            c.resize(name_at as usize, 0);
+            if name_at == 28 {
+                c[24..].copy_from_slice(&flags.to_le_bytes());
+            }
+            c.extend(b"/lib/libup.dylib");
+            c.resize(48, 0);
+            let image = parse_thin(&fx::macho_min(fx::CPU_ARM64, 2, &[c], &[])).unwrap();
+            let listed = image.commands[0].detail.get("options").cloned().unwrap_or(json!([]));
+            assert_eq!((image.dylibs[0].name.as_str(), json!(image.dylibs[0].options)), ("/lib/libup.dylib", listed));
+            (image.dylibs[0].kind, image.dylibs[0].options.clone())
+        };
+        const MARKER: u32 = 0x1a74_1800;
+        assert_eq!(library(0xc, 28, MARKER, 2 | 4), ("reexport", vec!["reexport", "upward"]));
+        assert_eq!(library(0xc, 28, MARKER, 8), ("load", vec!["delayed"]));
+        assert_eq!(library(0x8000_0018, 28, MARKER, 1 | 4), ("weak", vec!["weak", "upward"]));
+        // Weak comes first: a program starts without such a library.
+        assert_eq!(library(0xc, 28, MARKER, 1 | 2), ("weak", vec!["weak", "reexport"]));
+        // Without the marker, or where the name starts, these bytes aren't flags.
+        assert_eq!(library(0xc, 28, 2, 2 | 4), ("load", vec![]));
+        assert_eq!(library(0xc, 24, MARKER, 0), ("load", vec![]));
     }
 
     #[test]

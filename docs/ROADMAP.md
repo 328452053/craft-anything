@@ -4083,6 +4083,11 @@ Owner: open · Status: in progress
       — claimed: Afloat16, branch bugfix/r3.12-macho-load-command-framing-20261105
 - [x] Resolve Mach-O UNIXTHREAD entry points from a complete state record for the image CPU, including later state records.
       — claimed: Afloat16, branch bugfix/r3.12-macho-thread-state-20261109
+- [x] A Mach-O library with more than one option, or a delayed one, is no longer a plain `load`. The
+      linker of macOS 15 and later writes it as an ordinary load command with flags:
+      `apple_macho_show` lists them in `options`, and every tool that shows the library's `kind`
+      says when it is re-exported, weak or upward.
+      — claimed: haranishi, branch bugfix/r3.12-macho-library-use-flags
 - [x] Prevent Mach-O zero-fill sections from exposing unrelated file bytes during section lookup.
       — claimed: Afloat16, branch bugfix/r3.12-macho-zerofill-section-data
 - [x] Keep native address translations and reads inside both the mapped range and its file-backed bytes.
