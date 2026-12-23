@@ -258,6 +258,9 @@ pub struct Binary {
     /// Function entry points the container lists (Mach-O function starts, PE unwind table).
     #[serde(with = "hex_addr::vec")]
     pub function_starts: Vec<u64>,
+    /// Where the container lists a further part of a function it has listed (PE unwind table).
+    #[serde(with = "hex_addr::vec")]
+    pub function_parts: Vec<u64>,
     pub mitigations: Mitigations,
     /// Format facts as strings: interpreter, soname, build id, uuid, PDB path, subsystem…
     pub info: BTreeMap<String, String>,
@@ -309,6 +312,7 @@ impl Binary {
             relocation_count: 0,
             import_slots: Vec::new(),
             function_starts: Vec::new(),
+            function_parts: Vec::new(),
             mitigations: Mitigations::default(),
             info: BTreeMap::new(),
             details: serde_json::Value::Null,
@@ -819,8 +823,10 @@ fn parse_object(data: &[u8], slice_offset: u64) -> Result<Binary, FormatError> {
         let fortify = b.imports.iter().any(|i| i.name.starts_with("__") && i.name.ends_with("_chk") && i.name != "__stack_chk_fail");
         b.mitigations.fortify = Some(fortify);
     }
-    b.function_starts.sort_unstable();
-    b.function_starts.dedup();
+    for list in [&mut b.function_starts, &mut b.function_parts] {
+        list.sort_unstable();
+        list.dedup();
+    }
     Ok(b)
 }
 

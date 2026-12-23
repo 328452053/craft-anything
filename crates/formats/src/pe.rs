@@ -534,6 +534,35 @@ pub fn export_table_with_text_limit(data: &[u8], h: &PeHeaders, max_text_bytes: 
     Some(out)
 }
 
+/// Whether an entry of the exception table with this unwind information goes on with a function
+/// that has an entry of its own: a part placed elsewhere, or one that saves more registers.
+fn continues_a_function(r: &Reader<'_>, h: &PeHeaders, unwind: u32) -> bool {
+    match h.machine {
+        // x64: the information (version 1 or 2) is chained to that of the entry it goes on from. An
+        // odd number isn't the address of any.
+        0x8664 if unwind & 1 == 0 => h.rva_to_offset(unwind).and_then(|at| r.u8(at)).is_some_and(|version_flags| matches!(version_flags, 0x21 | 0x22)),
+        // ARM64: packed for code without a prologue, or a reference to another entry of the table…
+        0xaa64 if unwind & 3 != 0 => unwind & 3 != 1,
+        // …or a record whose prologue ends before it begins (`end_c`), since it ran elsewhere.
+        0xaa64 => {
+            const END_C: u8 = 0xe5;
+            let first_code = || {
+                let at = h.rva_to_offset(unwind)?;
+                let header = r.u32_le(at)?;
+                let (mut epilogs, mut codes) = (header >> 22 & 0x1f, at + 4);
+                if header >> 22 == 0 {
+                    epilogs = r.u32_le(codes)? & 0xffff;
+                    codes += 4;
+                }
+                let one_epilog_in_the_header = header >> 21 & 1 != 0;
+                r.u8(if one_epilog_in_the_header { codes } else { codes + 4 * epilogs as usize })
+            };
+            first_code() == Some(END_C)
+        }
+        _ => false,
+    }
+}
+
 /// Add PE facts: imports with IAT slots, mitigations, unwind-table function starts, TLS
 /// callbacks, subsystem and data directories.
 pub fn enrich(data: &[u8], b: &mut Binary) {
@@ -593,7 +622,7 @@ pub fn enrich(data: &[u8], b: &mut Binary) {
     b.mitigations.high_entropy_va = Some(dc & 0x20 != 0);
     b.mitigations.control_flow_guard = Some(dc & 0x4000 != 0);
     b.mitigations.no_seh = Some(dc & 0x400 != 0);
-    // Exception table → function starts (x64 and ARM64).
+    // Exception table → function starts (x64 and ARM64), and the parts that go on with one.
     if let Some((rva, size)) = h.dir(3)
         && let Some(off) = h.rva_to_offset(rva)
     {
@@ -604,7 +633,8 @@ pub fn enrich(data: &[u8], b: &mut Binary) {
             if begin != 0
                 && let Some(address) = h.image_va(u64::from(begin))
             {
-                b.function_starts.push(address);
+                let part = r.u32_le(off + i * ent + ent - 4).is_some_and(|unwind| continues_a_function(&r, &h, unwind));
+                if part { &mut b.function_parts } else { &mut b.function_starts }.push(address);
             }
         }
     }
@@ -1017,6 +1047,38 @@ mod tests {
         assert_eq!(h.rva_to_offset(size_headers - 1), Some(0x1ff));
         assert_eq!(h.rva_to_offset(size_headers), None);
         assert_eq!(h.rva_to_offset(h.sections[0].rva), Some((first + 0x400) as usize));
+    }
+
+    /// The sample for this processor, with an exception table at 0x3000 and its unwind information at 0x3100.
+    fn with_exception_table(machine: u16, table: &[u32], unwind: &[u32]) -> Binary {
+        let mut pe = craft_anything_testkit::pe64();
+        let mut put = |at: usize, words: &[u32]| pe[at..at + words.len() * 4].copy_from_slice(&words.iter().flat_map(|w| w.to_le_bytes()).collect::<Vec<_>>());
+        put(0x98 + 112 + 3 * 8, &[0x3000, table.len() as u32 * 4]);
+        put(0x800, table);
+        put(0x900, unwind);
+        pe[0x84..0x86].copy_from_slice(&machine.to_le_bytes());
+        crate::parse_binary(&pe).unwrap()
+    }
+
+    #[test]
+    fn a_part_of_a_function_is_not_the_start_of_one() {
+        let at = |rvas: &[u64]| rvas.iter().map(|rva| 0x1_4000_0000 + rva).collect::<Vec<_>>();
+        // x64: begin, end, information. It's chained to the first entry's in the second and third
+        // one; the others have a handler, one with both flags at once, or an odd number.
+        let table = [0x1000, 0x1010, 0x3100, 0x1010, 0x1020, 0x3104, 0x1020, 0x1030, 0x3118];
+        let others = [0x1040, 0x1050, 0x3114, 0x1050, 0x1060, 0x311c, 0x1060, 0x1070, 0x3119];
+        let b = with_exception_table(0x8664, &[table, others].concat(), &[1, 0x21, 0x1000, 0x1010, 0x3100, 9, 0x2122, 0x29]);
+        assert_eq!((b.function_starts, b.function_parts), (at(&[0x1000, 0x1040, 0x1050, 0x1060]), at(&[0x1010, 0x1020])));
+        // ARM64: begin and information, packed for a function (1) or a part (2), or another entry (3)…
+        let packed = [0x1000, 1 | 4 << 2, 0x1010, 2 | 4 << 2, 0x1020, 3 | 0x3000];
+        // …or a record: its only epilogue at code 1, two epilogues listed first, or a second header word.
+        let records = [0x1030, 0x3100, 0x1040, 0x3108, 0x1050, 0x3110, 0x1060, 0x3120];
+        let (function, part) = (0xe481, 0xe4e5);
+        let (one_word, epilogue_at_1) = (1 << 27, 1 << 21 | 1 << 22);
+        let unwind =
+            [one_word | epilogue_at_1, function, one_word | epilogue_at_1, part, one_word | 2 << 22, part, part, function, 0, 1 << 16 | 1, function, part];
+        let b = with_exception_table(0xaa64, &[&packed[..], &records].concat(), &unwind);
+        assert_eq!((b.function_starts, b.function_parts), (at(&[0x1000, 0x1030, 0x1050]), at(&[0x1010, 0x1020, 0x1040, 0x1060])));
     }
 
     #[test]

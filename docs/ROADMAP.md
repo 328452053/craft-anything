@@ -3430,6 +3430,10 @@ Owner: open · Status: in progress
       sections that share bytes), and a file that declares more sections than were read isn't hashed
       — claimed: scks1, branch bugfix/r3.11-authenticode-section-hash
       Real signed files: 69 still match on Linux (STATUS); none has gaps between sections
+- [x] A function of a 64-bit Windows program that the compiler split into parts was listed as
+      several, each with only its own code: the exception table's entries that go on with a function
+      no longer start one.
+      — claimed: haranishi, branch bugfix/r3.11-windows-functions-in-parts
 - [x] Preserve source registers and link-register writes for AArch64 returns and authenticated control transfers.
       — claimed: Afloat16, branch bugfix/r3.11-a64-control-registers-20261110
 - [x] Follow the switches of arm64 programs. Only x86 tables were read, so the code of the cases was
