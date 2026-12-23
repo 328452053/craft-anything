@@ -870,6 +870,7 @@ fn app_builds_line_up(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOutput, To
     if capped {
         lims.push(Limitation::new("discovery_capped", "Function discovery hit a limit on at least one side, so some functions weren't considered."));
     }
+    lims.extend([&lprog, &rprog].into_iter().filter_map(craft_anything_analysis::native::undecoded_anywhere));
     if lprog.mode != rprog.mode {
         lims.push(Limitation::new(
             "different_processors",

@@ -5,6 +5,7 @@
 use super::native_common::{address_or_cursor, hex, image, name_of, native, resolve_function, select_document, spec, user_names};
 use crate::tool::{Ctx, Effects, Requires, ToolOutput, ToolSpec, Toolset, parse_params, schema_of};
 use craft_anything_analysis::native as an;
+use craft_anything_disasm::Kind;
 use craft_anything_evidence::ToolError;
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
@@ -486,7 +487,7 @@ fn step(ctx: &mut Ctx<'_>, params: Value, forward: bool) -> Result<ToolOutput, T
         };
         (n, "instruction")
     } else if forward {
-        (st.img.decode(a, false).filter(|_| st.img.is_exec(a)).map(|i| i.end()).or(a.checked_add(1)), "byte")
+        (st.img.decode(a, false).filter(|i| st.img.is_exec(a) && i.kind != Kind::Undecoded).map(|i| i.end()).or(a.checked_add(1)), "byte")
     } else {
         (a.checked_sub(1), "byte")
     };

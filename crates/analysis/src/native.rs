@@ -559,8 +559,19 @@ pub fn native_api(prog: &Program, f: &Function, names: Names<'_>) -> Report {
     if !indirect.is_empty() {
         r = r.limit("indirect_calls_unresolved", "calls through registers or tables were not resolved statically");
     }
+    r.limitations.extend(undecoded_instructions([f]));
     r.locations.push(Location::address(f.entry));
     r
+}
+
+/// Says that instructions of these functions couldn't be read.
+pub fn undecoded_instructions<'a>(functions: impl IntoIterator<Item = &'a Function>) -> Option<Limitation> {
+    craft_anything_disasm::program::undecoded_in(functions).map(|(code, message)| Limitation::new(code, message))
+}
+
+/// Says that instructions of any function couldn't be read.
+pub fn undecoded_anywhere(prog: &Program) -> Option<Limitation> {
+    prog.undecoded_limitation().map(|(code, message)| Limitation::new(code.clone(), message.clone()))
 }
 
 /// Everything about one function.
@@ -688,6 +699,7 @@ fn call_graph_capped(prog: &Program, start: u64, forward: bool, max_depth: usize
     if edges_capped {
         limitations.push(Limitation::new("truncated", format!("stopped after {max_edges} call edges")));
     }
+    limitations.extend(undecoded_anywhere(prog));
     let truncated = truncated || edges_capped;
     limitations.push(Limitation::new("direct_calls_only", "only statically resolved calls are followed; calls through pointers are not"));
     let total: usize = levels.values().map(Vec::len).sum();
@@ -817,6 +829,7 @@ pub fn call_path(prog: &Program, start: u64, goal: Option<Goal<'_>>, forward: bo
         _ => format!("{} reaches {} functions.", fname(prog, names, start), seen.len().saturating_sub(1)),
     };
     let mut r = Report::new(result, summary, Confidence::Derived).limit("direct_calls_only", "only statically resolved calls are followed");
+    r.limitations.extend(undecoded_anywhere(prog));
     r.locations.push(Location::address(start));
     if let Some(Goal::Function(a)) = goal {
         r.locations.push(Location::address(a));
@@ -963,6 +976,7 @@ pub fn xrefs_to_name(prog: &Program, user: &BTreeMap<u64, String>, name: &str, n
         summary,
         Confidence::Derived,
     );
+    r.limitations.extend(undecoded_anywhere(prog));
     r.locations.push(Location::address(addr).with_label(name));
     r
 }
@@ -1242,6 +1256,7 @@ pub fn value_trace(img: &Image, prog: &Program, f: &Function, o: &ValueTraceOpts
     });
     let mut r = Report::new(result, summary, Confidence::Derived);
     r.limitations.push(Limitation::new("register_level", "values are tracked through registers only; memory and stack slots are not followed"));
+    r.limitations.extend(undecoded_instructions(seen.iter().filter_map(|a| prog.functions.get(a))));
     if du.truncated {
         r.limitations.push(Limitation::new("truncated", "hit max_nodes or max_edges"));
     }

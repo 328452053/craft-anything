@@ -253,7 +253,10 @@ fn print_function(img: &Image, prog: &Program, f: &Function, plain: &mut Plain) 
     let can_mask = matches!(prog.mode, Mode::X32 | Mode::X64 | Mode::A64);
     let mut raw = Vec::new();
     let mut masked = Vec::new();
-    let mut whole = !f.truncated;
+    // The scan can stop at an instruction the decoder doesn't know: the rest wasn't read.
+    let mut whole = !f.truncated
+        && (f.undecoded == 0
+            || prog.instructions(img, f, false).iter().filter(|i| i.kind == craft_anything_disasm::Kind::Undecoded).count() == f.undecoded as usize);
     for b in &blocks {
         let len = b.end.saturating_sub(b.start);
         let Ok(want) = usize::try_from(len) else {

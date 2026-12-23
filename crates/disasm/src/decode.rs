@@ -260,6 +260,8 @@ pub enum Kind {
     Call,
     Ret,
     Other,
+    /// An instruction the decoder doesn't know ([`undecoded`]): what it does isn't known either.
+    Undecoded,
 }
 
 /// A decoded instruction.
@@ -304,6 +306,42 @@ pub fn decode(mode: Mode, bytes: &[u8], addr: u64, fmt: bool) -> Option<Insn> {
         Mode::A64 => decode_a64(bytes, addr, fmt),
         Mode::A32 | Mode::T32 => decode_a32(mode, bytes, addr, fmt),
     }
+}
+
+/// The ARM instruction at `addr` that [`decode`] doesn't know. Its length is known all the same
+/// (four bytes, or what the first halfword says in Thumb), so what follows it can be read.
+/// An x86 instruction's length isn't, so there is none.
+pub(crate) fn undecoded(mode: Mode, bytes: &[u8], addr: u64) -> Option<Insn> {
+    let half = |at: usize| Some(u32::from(u16::from_le_bytes(bytes.get(at..at + 2)?.try_into().ok()?)));
+    let first = half(0)?;
+    let (mnemonic, len, word) = match mode {
+        Mode::A64 | Mode::A32 => (".inst", 4, half(2)? << 16 | first),
+        Mode::T32 if first < 0xe800 => (".inst.n", 2, first),
+        Mode::T32 => (".inst.w", 4, first << 16 | half(2)?),
+        _ => return None,
+    };
+    // `vldr` from a place relative to the program counter: what it reads is data.
+    let literal = match mode {
+        Mode::A32 => word & 0x0f3f_0e00 == 0x0d1f_0a00,
+        _ => mode == Mode::T32 && word & 0xff3f_0e00 == 0xed1f_0a00,
+    };
+    let from = addr.wrapping_add(if mode == Mode::T32 { 4 } else { 8 }) & !3;
+    let distance = u64::from(word & 0xff) * 4;
+    let place = if word & 0x0080_0000 != 0 { from.wrapping_add(distance) } else { from.wrapping_sub(distance) };
+    Some(Insn {
+        addr,
+        len,
+        mnemonic: mnemonic.into(),
+        operands: format!("{word:#x}"),
+        kind: Kind::Undecoded,
+        flow: Flow::Next,
+        cond: None,
+        refs: literal.then_some(place).into_iter().collect(),
+        ops: Vec::new(),
+        reads: Vec::new(),
+        writes: Vec::new(),
+        sets_flags: false,
+    })
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -1021,6 +1059,17 @@ fn decode_a64(bytes: &[u8], addr: u64, fmt: bool) -> Option<Insn> {
 // ---------------------------------------------------------------------------------------------
 // ARM (A32 / T32): decode and control flow; operand structure is coarse.
 
+/// The number in a `udf` that yaxpeax doesn't know: words the architecture keeps undefined for
+/// good, which compilers put where a program must not go on.
+fn a32_udf(mode: Mode, bytes: &[u8]) -> Option<u32> {
+    let word = u32::from_le_bytes(bytes.try_into().ok()?);
+    match mode {
+        Mode::A32 if word & 0xfff0_00f0 == 0xe7f0_00f0 => Some((word >> 4) & 0xfff0 | word & 0xf),
+        Mode::T32 if word & 0xf000_fff0 == 0xa000_f7f0 => Some((word & 0xf) << 12 | (word >> 16) & 0xfff),
+        _ => None,
+    }
+}
+
 fn decode_a32(mode: Mode, bytes: &[u8], addr: u64, fmt: bool) -> Option<Insn> {
     use yaxpeax_arm::armv7::{ConditionCode as C, InstDecoder, Opcode, Operand};
     let dec = if mode == Mode::T32 { InstDecoder::default_thumb() } else { InstDecoder::default() };
@@ -1032,6 +1081,10 @@ fn decode_a32(mode: Mode, bytes: &[u8], addr: u64, fmt: bool) -> Option<Insn> {
         if word & 0x0e10_00d0 == 0x0000_00d0 && (word >> 12) & 0xf == 15 {
             return None;
         }
+    }
+    if let Some(number) = a32_udf(mode, window) {
+        let trap = undecoded(mode, window, addr)?;
+        return Some(Insn { mnemonic: "udf".into(), operands: format!("{number:#x}"), kind: Kind::Other, flow: Flow::Stop, ..trap });
     }
     let mut reader = U8Reader::new(window);
     let inst = dec.decode(&mut reader).ok()?;
@@ -1271,6 +1324,10 @@ impl ArmConsts {
 
     /// Update state with `insn`, adding resolved references and slots to it.
     pub fn apply(&mut self, insn: &mut Insn) {
+        if insn.kind == Kind::Undecoded {
+            // It may write any register.
+            return self.reset();
+        }
         let dst = insn.ops.first().and_then(|o| if let Op::Reg(r) = o { xnum(r) } else { None });
         match insn.kind {
             Kind::Adrp | Kind::Adr => {

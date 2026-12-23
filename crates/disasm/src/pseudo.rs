@@ -545,6 +545,12 @@ impl Lifter<'_> {
         let mut read_after_set: BTreeSet<String> = BTreeSet::new();
         let mut frame = FrameBases { stack: stack_is_frame, pointer: None };
         for (k, i) in insns.iter().enumerate() {
+            // It may read or write any register, memory and the flags: nothing moves past it.
+            if i.kind == Kind::Undecoded {
+                consts.clear();
+                defs.values_mut().for_each(|p| p.inline = None);
+                flag_src = None;
+            }
             if i.writes.iter().any(|r| matches!(r.as_str(), "rbp" | "x29")) {
                 frame.pointer = match (i.kind, i.ops.as_slice()) {
                     (Kind::Mov, [Op::Reg(dst), Op::Reg(src)]) if i.mnemonic == "mov" && dst == "rbp" && src == "rsp" => Some("rbp"),
@@ -768,7 +774,8 @@ impl Lifter<'_> {
                         .take(6)
                         .take_while(|n| !matches!(n.flow, Flow::Call { .. } | Flow::IndirectCall { .. }))
                         .find_map(|n| {
-                            let r = n.reads.iter().any(|x| *x == self.ret_canon());
+                            // An instruction we can't read may use it.
+                            let r = n.kind == Kind::Undecoded || n.reads.iter().any(|x| *x == self.ret_canon());
                             let w = n.writes.iter().any(|x| *x == self.ret_canon());
                             if r {
                                 Some(true)
@@ -1574,6 +1581,7 @@ pub fn lift(img: &Image, prog: &Program, f: &Function, names: &dyn Fn(u64) -> Op
         ("calling_convention_assumed".into(), format!("call arguments follow the usual {} convention and may be wrong for unusual functions", mode.name())),
         ("conditions_from_flags".into(), "branch conditions are rebuilt from the last compare and may be approximate".into()),
     ];
+    limitations.extend(f.undecoded_limitation());
     // Decode every block.
     let mut per_block: Vec<Vec<Insn>> = Vec::new();
     for b in &f.blocks {

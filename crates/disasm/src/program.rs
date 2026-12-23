@@ -125,6 +125,13 @@ pub struct Function {
     pub blocks: Vec<Block>,
     pub calls: Vec<CallSite>,
     pub insn_count: u32,
+    /// Instructions the decoder doesn't know, and the address of the first.
+    pub undecoded: u32,
+    #[serde(with = "hex_addr::opt")]
+    pub first_undecoded: Option<u64>,
+    /// Those of them where reading stopped: they aren't in the body.
+    #[serde(skip)]
+    pub stopped_at: Vec<u64>,
     #[serde(with = "hex_addr")]
     pub end: u64,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -154,6 +161,11 @@ impl Function {
     /// Addresses in gaps still need to be checked with `contains`.
     pub fn address_bounds(&self) -> Option<std::ops::Range<u64>> {
         self.blocks.iter().filter(|b| b.start < b.end).map(|b| b.start..b.end).reduce(|a, b| a.start.min(b.start)..a.end.max(b.end))
+    }
+
+    /// (code, message) when instructions of the function couldn't be read.
+    pub fn undecoded_limitation(&self) -> Option<(String, String)> {
+        undecoded_in([self])
     }
 
     pub fn block_at(&self, addr: u64) -> Option<&Block> {
@@ -245,6 +257,26 @@ const NORETURN: &[&str] = &[
     "_ZSt9terminatev",
 ];
 
+const UNDECODED: &str = "instructions_not_decoded";
+
+/// More unknown instructions than this in a row are taken for data. Floating-point code can be
+/// long, and the decoder knows little of it.
+const MAX_UNDECODED_RUN: usize = 64;
+
+/// (code, message) when instructions of these functions couldn't be read.
+pub fn undecoded_in<'a>(functions: impl IntoIterator<Item = &'a Function>) -> Option<(String, String)> {
+    let (mut count, mut first) = (0u64, None);
+    for f in functions {
+        count += u64::from(f.undecoded);
+        first = first.into_iter().chain(f.first_undecoded).min();
+    }
+    let first = first?;
+    Some((
+        UNDECODED.into(),
+        format!("instructions the built-in disassembler doesn't know: {count}, the first at {first:#x}; what they do, and code after them, may be missing"),
+    ))
+}
+
 fn bare(name: &str) -> &str {
     let n = name.split('@').next().unwrap_or(name);
     n.strip_prefix("__imp_").unwrap_or(n)
@@ -263,6 +295,8 @@ fn clean_code_addr(mode: Mode, addr: u64) -> u64 {
 
 struct Scan {
     insns: BTreeMap<u64, (u32, Flow)>,
+    /// Where instructions the decoder doesn't know are.
+    undecoded: BTreeSet<u64>,
     leaders: BTreeSet<u64>,
     calls: Vec<CallSite>,
     xrefs: Vec<Xref>,
@@ -640,6 +674,7 @@ impl Program {
                 format!("{} indirect jumps could not be resolved; code they reach may be missing", stats.unresolved_indirect_jumps),
             ));
         }
+        limitations.extend(undecoded_in(functions.values()));
         if stats.truncated_functions > 0 {
             limitations.push(("functions_truncated".into(), format!("{} functions hit the per-function instruction limit", stats.truncated_functions)));
         }
@@ -671,6 +706,11 @@ impl Program {
     /// list (and everything derived from it) is incomplete.
     pub fn discovery_capped(&self) -> bool {
         self.limitations.iter().any(|(c, _)| c == "function_limit" || c == "instruction_limit")
+    }
+
+    /// (code, message) when instructions of any function couldn't be read.
+    pub fn undecoded_limitation(&self) -> Option<&(String, String)> {
+        self.limitations.iter().find(|(code, _)| code == UNDECODED)
     }
 
     /// The same known targets used to stop function scanning, independent of call conditions.
@@ -882,7 +922,7 @@ fn scan_plt(img: &Image, mode: Mode, slots: &BTreeMap<u64, SlotInfo>, stubs: &mu
         let mut consts = ArmConsts::default();
         let mut stub_start = a;
         while a < end {
-            let Some(mut i) = img.decode(a, false) else {
+            let Some(mut i) = img.decode(a, false).filter(|i| i.kind != Kind::Undecoded) else {
                 // At the top of the address space the step would wrap to 0 and walk it all again.
                 let Some(next) = a.checked_add(mode.align().max(1)) else { break };
                 a = next;
@@ -912,6 +952,7 @@ fn scan_function(ctx: &Ctx<'_>, entry: u64, known: &BTreeSet<u64>) -> Scan {
     let img = ctx.img;
     let mut sc = Scan {
         insns: BTreeMap::new(),
+        undecoded: BTreeSet::new(),
         leaders: BTreeSet::new(),
         calls: Vec::new(),
         xrefs: Vec::new(),
@@ -924,6 +965,10 @@ fn scan_function(ctx: &Ctx<'_>, entry: u64, known: &BTreeSet<u64>) -> Scan {
         returns: false,
     };
     sc.leaders.insert(entry);
+    // Instructions the decoder doesn't know that lead to no code of this function: padding or data.
+    let mut data: BTreeSet<u64> = BTreeSet::new();
+    // What the function's own instructions load from beside the code.
+    let mut literals: BTreeSet<u64> = BTreeSet::new();
     let mut work = vec![entry];
     let mut consts = ArmConsts::default();
     let mut recent: VecDeque<Insn> = VecDeque::new();
@@ -933,10 +978,22 @@ fn scan_function(ctx: &Ctx<'_>, entry: u64, known: &BTreeSet<u64>) -> Scan {
     let mut proofs = Vec::new();
     while let Some(start) = work.pop() {
         let mut a = start;
+        // Instructions the decoder doesn't know (true), and padding behind them. The address is what only
+        // that one loads.
+        let mut gap: Vec<(u64, bool, Option<u64>)> = Vec::new();
         recent.clear();
         consts.reset();
         loop {
             if sc.insns.contains_key(&a) {
+                sc.undecoded.extend(gap.drain(..).filter(|g| g.1).map(|g| g.0));
+                break;
+            }
+            if data.contains(&a) {
+                // Another way to it, which stops here.
+                gap.push((a, true, None));
+                break;
+            }
+            if a != start && literals.contains(&a) {
                 break;
             }
             if sc.insns.len() >= ctx.limits.max_insns_per_function {
@@ -944,6 +1001,9 @@ fn scan_function(ctx: &Ctx<'_>, entry: u64, known: &BTreeSet<u64>) -> Scan {
                 break;
             }
             if a != entry && a != start && known.contains(&a) && !sc.leaders.contains(&a) {
+                if !gap.is_empty() {
+                    break;
+                }
                 // Fell through into another function's entry: treat as a tail.
                 sc.tails.push((recent.back().map_or(start, |i| i.addr), a));
                 break;
@@ -951,7 +1011,34 @@ fn scan_function(ctx: &Ctx<'_>, entry: u64, known: &BTreeSet<u64>) -> Scan {
             if !img.is_exec(a) {
                 break;
             }
-            let Some(mut ins) = img.decode(a, false) else { break };
+            // Behind padding stands another function, though nothing names it.
+            if !gap.is_empty() && img.read(a, 4).is_some_and(|code| arm_prologue(ctx.mode, code)) {
+                break;
+            }
+            let decoded = img.decode(a, false);
+            if let Some(i) = decoded.as_ref().filter(|i| i.kind != Kind::Undecoded) {
+                let behind = !gap.is_empty() || !sc.undecoded.is_empty();
+                if behind && i.end() <= a {
+                    // Code doesn't go on to the last address.
+                    break;
+                }
+                if !gap.is_empty() && may_be_padding(i) {
+                    gap.push((a, false, None));
+                } else {
+                    sc.undecoded.extend(gap.drain(..).filter(|g| g.1).map(|g| g.0));
+                }
+            } else if gap.len() < MAX_UNDECODED_RUN && may_hold_code(img, ctx.mode, a) {
+                gap.push((a, true, None));
+            } else {
+                break;
+            }
+            let Some(mut ins) = decoded else { break };
+            if let Some(literal) = literal_read(ctx.mode, &ins)
+                && literals.insert(literal)
+                && let Some(last) = gap.last_mut()
+            {
+                last.2 = Some(literal);
+            }
             if ctx.mode == Mode::A64 {
                 consts.apply(&mut ins);
             }
@@ -1085,6 +1172,23 @@ fn scan_function(ctx: &Ctx<'_>, entry: u64, known: &BTreeSet<u64>) -> Scan {
             }
             a = next;
         }
+        // Only the first counts: it says where reading stopped.
+        sc.undecoded.extend(gap.first().map(|g| g.0));
+        // What looked like loads there wasn't.
+        while let (Some(x), Some(first), Some(last)) = (sc.xrefs.last(), gap.first(), gap.last())
+            && (first.0..=last.0).contains(&x.from)
+        {
+            sc.xrefs.pop();
+        }
+        for (a, unknown, literal) in gap {
+            sc.insns.remove(&a);
+            if let Some(literal) = literal {
+                literals.remove(&literal);
+            }
+            if unknown {
+                data.insert(a);
+            }
+        }
     }
     // The code reads from the one address and counts from the other: they are no functions.
     let data: BTreeSet<u64> = proofs.iter().flat_map(|p| p.data).collect();
@@ -1100,6 +1204,31 @@ fn first_real(img: &Image, entry: u64) -> u64 {
         Some(i) if i.kind == Kind::Nop => i.end(),
         _ => entry,
     }
+}
+
+/// Where an ARM instruction loads a literal from, which is data and not code.
+fn literal_read(mode: Mode, i: &Insn) -> Option<u64> {
+    match mode {
+        Mode::A64 if i.kind == Kind::Load => i.ops.iter().find_map(|o| if let Op::Addr(a) = o { Some(*a) } else { None }),
+        Mode::A32 | Mode::T32 => i.refs.first().copied(),
+        _ => None,
+    }
+}
+
+/// Whether an instruction changes nothing, as those between two functions do (`nop`, `mov r0, r0`).
+fn may_be_padding(i: &Insn) -> bool {
+    match (i.kind, i.ops.as_slice()) {
+        (Kind::Nop, _) => true,
+        (Kind::Other, []) => i.flow == Flow::Next && i.writes.is_empty(),
+        (Kind::Mov, [to, from]) => to == from,
+        _ => false,
+    }
+}
+
+/// Whether bytes that aren't a known instruction can still be one. A file's headers can be mapped
+/// with its code, and a wrong stub size leads between instructions.
+fn may_hold_code(img: &Image, mode: Mode, a: u64) -> bool {
+    a.is_multiple_of(mode.align()) && (img.bin.sections.is_empty() || img.bin.section_at(a).is_some())
 }
 
 /// Recover a jump table for an indirect jump, from the instructions just before it.
@@ -1242,6 +1371,9 @@ fn build_function(entry: u64, src: &'static str, sc: Scan, xref_room: usize) -> 
         name_source: "generated",
         discovered_by: src,
         insn_count: sc.insns.len() as u32,
+        undecoded: sc.undecoded.len() as u32,
+        first_undecoded: sc.undecoded.first().copied(),
+        stopped_at: sc.undecoded.iter().filter(|a| !sc.insns.contains_key(a)).copied().collect(),
         blocks,
         calls: sc.calls,
         end,
@@ -1321,25 +1453,7 @@ fn prologue_scan(img: &Image, mode: Mode, covered: &BTreeMap<u64, u64>) -> Vec<u
                     Mode::X32 => {
                         prev_ok && (b.starts_with(&[0x55, 0x89, 0xe5]) || b.starts_with(&[0x55, 0x8b, 0xec]) || b.starts_with(&[0x8b, 0xff, 0x55, 0x8b, 0xec]))
                     }
-                    Mode::A64 => {
-                        let w = u32::from_le_bytes([
-                            b.first().copied().unwrap_or(0),
-                            b.get(1).copied().unwrap_or(0),
-                            b.get(2).copied().unwrap_or(0),
-                            b.get(3).copied().unwrap_or(0),
-                        ]);
-                        (w & 0xffc0_7fff) == 0xa980_7bfd || w == 0xd503_233f || w == 0xd503_245f || (w & 0xff80_03ff) == 0xd100_03ff
-                    }
-                    Mode::A32 => {
-                        let w = u32::from_le_bytes([
-                            b.first().copied().unwrap_or(0),
-                            b.get(1).copied().unwrap_or(0),
-                            b.get(2).copied().unwrap_or(0),
-                            b.get(3).copied().unwrap_or(0),
-                        ]);
-                        (w & 0xffff_4000) == 0xe92d_4000 // push {…, lr}
-                    }
-                    _ => false,
+                    _ => arm_prologue(mode, b),
                 };
                 if hit {
                     out.push(a);
@@ -1351,6 +1465,16 @@ fn prologue_scan(img: &Image, mode: Mode, covered: &BTreeMap<u64, u64>) -> Vec<u
         }
     }
     out
+}
+
+/// Whether `code` starts the way compilers start an ARM function.
+fn arm_prologue(mode: Mode, code: &[u8]) -> bool {
+    let Some(w) = code.first_chunk().map(|w| u32::from_le_bytes(*w)) else { return false };
+    match mode {
+        Mode::A64 => (w & 0xffc0_7fff) == 0xa980_7bfd || w == 0xd503_233f || w == 0xd503_245f || (w & 0xff80_03ff) == 0xd100_03ff,
+        Mode::A32 => (w & 0xffff_4000) == 0xe92d_4000, // push {…, lr}
+        _ => false,
+    }
 }
 
 fn pointer_scan(img: &Image, mode: Mode, limits: &Limits, functions: &BTreeMap<u64, Function>, strings: &BTreeMap<u64, usize>, xrefs: &mut Vec<Xref>) {
@@ -1411,7 +1535,7 @@ fn guess_main(img: &Image, mode: Mode, functions: &BTreeMap<u64, Function>, slot
         if mode == Mode::A64 {
             consts.apply(&mut i);
         }
-        if i.writes.iter().any(|w| w == arg) {
+        if i.kind == Kind::Undecoded || i.writes.iter().any(|w| w == arg) {
             found = i.refs.iter().copied().find(|r| functions.contains_key(r));
         }
         a = i.end();
@@ -1989,6 +2113,7 @@ mod tests {
     fn build_function_releases_excess_scan_xref_capacity() {
         let make_scan = |n: usize| Scan {
             insns: BTreeMap::new(),
+            undecoded: BTreeSet::new(),
             leaders: BTreeSet::new(),
             calls: Vec::new(),
             xrefs: (0..n as u64).map(|i| Xref { from: 0x1000 + i * 4, to: 0x2000 + i * 4, kind: XrefKind::Call }).collect(),

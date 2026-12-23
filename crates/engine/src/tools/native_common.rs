@@ -188,6 +188,15 @@ pub fn program_coverage(prog: &craft_anything_disasm::Program, mut cov: Coverage
     cov
 }
 
+/// `n` instructions, or what they do, of `f`: partial when some of the function couldn't be read.
+pub fn function_coverage(f: &Function, n: usize) -> Coverage {
+    let mut cov = Coverage::complete(n as u64);
+    if f.undecoded > 0 {
+        cov.status = craft_anything_evidence::CoverageStatus::Partial;
+    }
+    cov
+}
+
 /// Turn an analysis report into evidence.
 pub fn from_report(ctx: &Ctx<'_>, op: &str, params: Value, r: Report) -> Result<ToolOutput, ToolError> {
     Ok(ToolOutput::evidence(report_evidence(ctx, op, params, r)?))

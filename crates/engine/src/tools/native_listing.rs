@@ -539,6 +539,7 @@ fn native_functions_search(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOutpu
         .limitations(
             st.prog.limitations.iter().filter(|(c, _)| c == "function_limit" || c == "instruction_limit").map(|(c, m)| Limitation::new(c.clone(), m.clone())),
         )
+        .limitations(craft_anything_analysis::native::undecoded_anywhere(&st.prog))
         .build()?;
     Ok(ToolOutput::evidence(e))
 }
@@ -677,6 +678,7 @@ fn native_xrefs_list(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOutput, Too
         .result(json!({"address": hex(a), "name": name_of(t, &st.prog, a), "references_to": items, "total_to": to.len(), "references_from": from}))
         .summary(format!("{a:#x} is referenced from {} places and refers to {}.", to.len(), from.len()))
         .confidence(Confidence::Derived)
+        .limitations(craft_anything_analysis::native::undecoded_anywhere(&st.prog))
         .coverage(cov)
         .location(Location::address(a))
         .limitation(Limitation::new("static_references", "references made through computed pointers at run time are not seen"))

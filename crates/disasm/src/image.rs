@@ -2,7 +2,7 @@
 //! instruction decoding.
 
 use crate::DisasmError;
-use crate::decode::{Insn, Mode, decode};
+use crate::decode::{Insn, Mode, decode, undecoded};
 use craft_anything_formats::{Arch, Binary, Format, SymbolKind};
 use std::collections::BTreeMap;
 use std::sync::Arc;
@@ -100,11 +100,12 @@ impl Image {
         self.bin.is_mapped(va)
     }
 
-    /// Decode the instruction at `va`.
+    /// Decode the instruction at `va`. An ARM instruction the decoder doesn't know is one of
+    /// [`crate::Kind::Undecoded`], which keeps its place.
     pub fn decode(&self, va: u64, fmt: bool) -> Option<Insn> {
         let mode = self.mode?;
         let bytes = self.read(va, mode.max_insn_len())?;
-        decode(mode, bytes, va, fmt)
+        decode(mode, bytes, va, fmt).or_else(|| undecoded(mode, bytes, va))
     }
 
     pub fn pointer_size(&self) -> u64 {
