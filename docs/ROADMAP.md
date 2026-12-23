@@ -3429,6 +3429,11 @@ Owner: open · Status: in progress
       Real signed files: 69 still match on Linux (STATUS); none has gaps between sections
 - [x] Preserve source registers and link-register writes for AArch64 returns and authenticated control transfers.
       — claimed: Afloat16, branch bugfix/r3.11-a64-control-registers-20261110
+- [x] Follow the switches of arm64 programs. Only x86 tables were read, so the code of the cases was
+      missing from its function, or stood in made-up ones. The tables that clang, Visual C++ and GCC
+      write are read now, with as many entries as the check in front of the jump lets through; a
+      jump whose check is not found is still counted as unresolved.
+      — claimed: haranishi, branch bugfix/r3.11-arm64-switches
 - [x] AArch64 move-wide immediates lose their value: `movk w9, #0x9249, lsl #16` lifts to
       `w9 = 0x92490000;`, dropping the low half set just before, and `mov w0, #-1` (MOVN) to
       `w0 = 0;`. Keep MOVK's other bits and invert MOVN's immediate

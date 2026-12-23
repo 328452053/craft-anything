@@ -8,6 +8,7 @@
 //! never panics on hostile input.
 #![deny(clippy::unwrap_used, clippy::expect_used, clippy::panic, clippy::unimplemented, clippy::todo, clippy::unreachable)]
 
+mod a64_switch;
 pub mod arity;
 pub mod dataflow;
 pub mod decode;
