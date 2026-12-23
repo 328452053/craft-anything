@@ -2921,8 +2921,11 @@ Gaps found while using the app for real projects.
       `ControlSize`; frames with four different sides (prompt box, sidebar, workbench rails)
       still write their padding where it is used; the macOS disk image's background is still
       drawn in DM Sans and JetBrains Mono; dropdowns have no name for screen readers, only
-      their value; fields and dropdowns have no 3:1 border at rest (WCAG 1.4.11), by choice,
-      which wants a second look; a compact field is about a point taller than a button
+      their value; a compact field is about a point taller than a button
+- [x] Text fields, dropdowns and the prompt box have an edge of at least 3:1 against the page, cards,
+      side panels and raised surfaces, at rest, under the pointer and with keyboard focus (WCAG
+      1.4.11): the edge at rest was 1.3:1 to 1.5:1, by choice, and a focused dropdown's was under
+      3:1 in the dark theme (#3129)
 - [x] Theme gets a System choice, the new default, that follows the system's light or dark
       appearance and changes with it (the switches' slide to a new choice landed with #1862)
       — claimed: jgt87, branch feature/r2.9-sliding-switch-system-theme — PR #1234

@@ -150,9 +150,9 @@ pub fn show(ui: &mut Ui, text: &mut String, attachments: &[PathBuf], b: PromptBo
     let mut out = PromptOut::default();
     let id = ui.make_persistent_id(("prompt-box", b.name));
     let focused = ui.memory(|m| m.has_focus(id));
-    // The edge firms up as the box is typed in, eased like every other state.
+    // The 3:1 edge of any field; it eases to the focus colour as the box is typed in.
     let how = ui.ctx().animate_bool_with_time(id.with("focus-edge"), focused, widgets::FOCUS_FADE);
-    let stroke = egui::Stroke::new(1.0, crate::theme::mix(t.card_border, t.field_border, how));
+    let stroke = egui::Stroke::new(1.0, crate::theme::mix(t.field_border, t.accent_ink, how));
     let frame = egui::Frame::new()
         .fill(t.field)
         .stroke(stroke)
