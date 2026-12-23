@@ -2105,9 +2105,19 @@ Owner: open · Status: in progress
       on Windows (`windows_program`): Rust, Node.js, Python, Go and Make were run for real, on a Mac
       only. Also a person's own Unity project: it's opened in batch mode, which should exit with
       an error when its scripts don't compile (not run: no Unity on that machine)
-- [ ] A person's own tests that already failed before their request fail the check too, so the
-      builder is sent to fix them. If that proves a nuisance, run them once before the first turn
-      and hold it only to what it broke
+- [x] A person's own tests that already failed before their request no longer fail the check, so
+      the builder isn't sent to fix them (#3118): before its first turn on a request about a
+      person's own project, their tests run once (`baseline_own_tests`, on by default, at most 10
+      minutes) and the failing ones are kept in `inbox/own-tests-baseline.json`. After that, a test that
+      failed already is reported and not held against the build; a test that fails now and
+      didn't still is. Rust's `cargo test`, Go's `go test` and pytest name their failures; for
+      any other toolchain, and for a failure the output doesn't account for (tests that no longer
+      compile, a crash), every failure counts as before and the note says the tests were failing
+      already. Rust's tests now run with `--no-fail-fast` and Python's with `--maxfail=0`, so every test program reports and a project's own `-x` can't hide the rest
+      — claimed: Osamaali313, branch feature/r2.7-baseline-own-tests
+- [ ] Read which tests fail for the other toolchains, so a person's own failing tests are told
+      apart there too: Node.js (Jest, Vitest, Mocha and TAP each print them their own way),
+      .NET, Maven and Gradle (#3118)
 - [x] New projects build through the shared `[[toolchain]]` catalogue. Python root entrypoints,
       Go's root `main.go`, and one root `.csproj` also launch for screenshots, self-tests and Play;
       existing packaged programs, Rust, Electron and game-engine paths keep priority — PR #950

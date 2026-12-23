@@ -668,6 +668,20 @@ mod tests {
         assert!(with_setting(&s, "", json!(1)).is_err());
     }
 
+    /// R2.7: the run of a person's own tests before their request is on, and `settings_set` (the
+    /// CLI, MCP and the app's own save all take this way) turns it off.
+    #[test]
+    fn the_tests_run_before_a_request_can_be_turned_off_by_their_key() {
+        let on = Settings::default();
+        assert!(on.build.baseline_own_tests, "the default holds the build only to what it breaks");
+        let off = with_setting(&on, "build.baseline_own_tests", json!(false)).unwrap();
+        assert!(!off.build.baseline_own_tests);
+        assert!(with_setting(&on, "build.baseline_own_tests", json!("no")).is_err(), "wrong type");
+        let saved = crate::settings::read_settings(&toml::to_string(&off).unwrap()).unwrap();
+        assert!(!saved.build.baseline_own_tests, "config.toml keeps it");
+        assert!(crate::settings::read_settings("version = 3\n").unwrap().build.baseline_own_tests, "a config from before it has it on");
+    }
+
     /// R5.2: the renderer is chosen without the app, by the word the app's start reads; a word the
     /// app doesn't know is refused, and a config from before the choice draws as it always did.
     #[test]

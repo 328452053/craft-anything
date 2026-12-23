@@ -331,6 +331,11 @@ pub struct BuildSettings {
     /// and Change (R5.3). Turned off by that card's "use these for every new project"; then the
     /// build's feed names them instead.
     pub limits_before_first_build: bool,
+    /// Before a request on a project of the person's own, run its tests once and keep what failed
+    /// (R2.7). Tests that already failed then aren't held against the build, and the builder isn't
+    /// sent to fix them; a test that fails now and didn't before still is. Off, every failing
+    /// test counts as the build's, and nothing runs before the builder starts.
+    pub baseline_own_tests: bool,
 }
 
 /// An amount of dollars, or no limit. TOML has no null, so no limit is kept as the word `"none"`
@@ -387,6 +392,7 @@ impl Default for BuildSettings {
             spending_limit_usd: Some(crate::workspace::BUILD_BUDGET_USD),
             command_limit_minutes: 120,
             limits_before_first_build: true,
+            baseline_own_tests: true,
         }
     }
 }

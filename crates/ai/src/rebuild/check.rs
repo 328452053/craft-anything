@@ -8,6 +8,12 @@ use std::ffi::OsStr;
 /// Run a step of a project's build in `app`, with `env` set for it on top of ours: whether it
 /// succeeded, and what it printed.
 fn run_in(app: &Path, prog: &Path, args: &[String], minutes: u64, stop: &CheckStop, env: &[(&str, &OsStr)]) -> Result<(bool, String), ToolError> {
+    run_in_noting(app, prog, args, minutes, stop, env).map(|(ok, out, _)| (ok, out))
+}
+
+/// [`run_in`], also saying whether what it printed was cut at the limit, so that part of it is
+/// gone.
+fn run_in_noting(app: &Path, prog: &Path, args: &[String], minutes: u64, stop: &CheckStop, env: &[(&str, &OsStr)]) -> Result<(bool, String, bool), ToolError> {
     // A round with a time limit (the builder's own checks) cuts a step that would run past it,
     // instead of waiting out the step's own, much longer, deadline.
     let limit = Duration::from_secs(minutes * 60);
@@ -30,7 +36,7 @@ fn run_in(app: &Path, prog: &Path, args: &[String], minutes: u64, stop: &CheckSt
         .run()
         .map(|o| {
             let (stdout, stderr) = if o.success { (o.stdout_text(), o.stderr_text()) } else { (o.stdout_end_text(), o.stderr_end_text()) };
-            (o.success, format!("{stdout}{stderr}"))
+            (o.success, format!("{stdout}{stderr}"), o.stdout_truncated || o.stderr_truncated)
         })
 }
 
@@ -75,10 +81,22 @@ fn run_tool(
     stop: &CheckStop,
     env: &[(&str, &OsStr)],
 ) -> Result<(bool, String), ToolError> {
+    run_tool_noting(app, tool, command, minutes, stop, env).map(|(ok, out, _)| (ok, out))
+}
+
+/// [`run_tool`], also saying whether what it printed was cut (see [`run_in_noting`]).
+fn run_tool_noting(
+    app: &Path,
+    tool: &stacks::Toolchain,
+    command: &[String],
+    minutes: u64,
+    stop: &CheckStop,
+    env: &[(&str, &OsStr)],
+) -> Result<(bool, String, bool), ToolError> {
     let Some((program, args)) = tool.command(app, command) else {
         return Err(ToolError::invalid(format!("{} has no such command.", tool.name)));
     };
-    run_in(app, &program, &args, minutes, stop, env)
+    run_in_noting(app, &program, &args, minutes, stop, env)
 }
 
 /// What a Unity without a licence prints, and what to tell the person.
@@ -138,35 +156,78 @@ pub(super) enum OwnTestsOutcome {
     Skipped,
 }
 
-/// Run a person's own tests, distinguishing an intentional skip from a pass or failure.
-pub(super) fn own_tests_check(
+impl OwnTestsOutcome {
+    /// What a recorded result of the tests' check says.
+    pub(super) fn of(result: &CheckResult) -> OwnTestsOutcome {
+        match (result.skipped, result.passed) {
+            (true, _) => OwnTestsOutcome::Skipped,
+            (false, true) => OwnTestsOutcome::Passed,
+            (false, false) => OwnTestsOutcome::Failed,
+        }
+    }
+}
+
+/// What running a person's own tests came to.
+pub(super) struct OwnTestsRun {
+    pub outcome: OwnTestsOutcome,
+    /// What to tell the person and the builder about it.
+    pub note: String,
+    /// What the tests printed (the end of it, where a run sums up what failed), kept when they
+    /// failed after running to the end, and only when none of it was cut: the way to read which
+    /// tests did.
+    pub output: String,
+    /// The tests ran and said how they did. Not so when they couldn't be started or were cut
+    /// short (a time limit): a failed outcome then says nothing about which tests failed.
+    pub finished: bool,
+}
+
+/// Run a person's own tests for at most `minutes`, distinguishing an intentional skip from a
+/// pass or failure.
+pub(super) fn own_tests_run(
     app: &Path,
     tool: Option<&stacks::Toolchain>,
+    minutes: u64,
     stop: &CheckStop,
     env: &[(&str, &OsStr)],
-) -> Result<(OwnTestsOutcome, String), ToolError> {
-    let Some(tool) = tool else { return Ok((OwnTestsOutcome::Skipped, "No tests ran: Craft Anything doesn't know how to test this kind of project.".into())) };
+) -> Result<OwnTestsRun, ToolError> {
+    let says = |outcome, note: String, output: String, finished| OwnTestsRun { outcome, note, output, finished };
+    let skipped = |note: String| says(OwnTestsOutcome::Skipped, note, String::new(), true);
+    let Some(tool) = tool else { return Ok(skipped("No tests ran: Craft Anything doesn't know how to test this kind of project.".into())) };
     let says_none = |text: &str| tool.no_tests.iter().find(|n| text.contains(n.as_str())).cloned();
     if let Some(name) = &tool.test_script {
         // shortcut: `workspaces=true` in .npmrc can give a root with no script tests; they aren't
         // run, and the note says so. Read .npmrc if that turns up.
         let script = craft_anything_engine::outputs::npm_script(app, name).unwrap_or_default();
         if script.is_empty() || tool.no_tests.iter().any(|n| n == script.trim()) {
-            return Ok((OwnTestsOutcome::Skipped, format!("No tests ran: package.json has no `{name}` script to run.")));
+            return Ok(skipped(format!("No tests ran: package.json has no `{name}` script to run.")));
         }
     }
-    match run_tool(app, tool, &tool.test, 30, stop, env) {
-        Ok((true, _)) => Ok((OwnTestsOutcome::Passed, format!("`{}` passed.", tool.test.join(" ")))),
-        Ok((false, out)) => match says_none(&out).filter(|_| tool.test_script.is_none()) {
-            Some(why) => Ok((OwnTestsOutcome::Skipped, format!("No tests ran: {}.", why.trim_end_matches('.')))),
-            None => Ok((OwnTestsOutcome::Failed, format!("The project's tests failed:\n{}", last_lines(&out, 20)))),
+    match run_tool_noting(app, tool, &tool.test, minutes, stop, env) {
+        Ok((true, _, _)) => Ok(says(OwnTestsOutcome::Passed, format!("`{}` passed.", tool.test.join(" ")), String::new(), true)),
+        Ok((false, out, cut)) => match says_none(&out).filter(|_| tool.test_script.is_none()) {
+            Some(why) => Ok(skipped(format!("No tests ran: {}.", why.trim_end_matches('.')))),
+            // Output that was cut has lost some of its failures: no names are read from it.
+            None => {
+                Ok(says(OwnTestsOutcome::Failed, format!("The project's tests failed:\n{}", last_lines(&out, 20)), if cut { String::new() } else { out }, true))
+            }
         },
-        Err(e) => step_error("tests", e).map(|(_, note)| (OwnTestsOutcome::Failed, note)),
+        Err(e) => step_error("tests", e).map(|(_, note)| says(OwnTestsOutcome::Failed, note, String::new(), false)),
     }
 }
 
+/// [`own_tests_run`] with the usual time limit, for the tests of this module.
+#[cfg(test)]
+pub(super) fn own_tests_check(
+    app: &Path,
+    tool: Option<&stacks::Toolchain>,
+    stop: &CheckStop,
+    env: &[(&str, &OsStr)],
+) -> Result<(OwnTestsOutcome, String), ToolError> {
+    own_tests_run(app, tool, 30, stop, env).map(|run| (run.outcome, run.note))
+}
+
 /// The last `n` lines with something on them: where a test run sums up what failed.
-fn last_lines(out: &str, n: usize) -> String {
+pub(super) fn last_lines(out: &str, n: usize) -> String {
     let mut lines: Vec<&str> = out.lines().rev().filter(|l| !l.trim().is_empty()).take(n).collect();
     lines.reverse();
     lines.join("\n")

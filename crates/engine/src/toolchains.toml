@@ -7,7 +7,7 @@ name = "Rust"
 found_by = ["Cargo.toml"]
 sources = ["src/*.rs"]
 build = ["cargo", "build", "--quiet"]
-test = ["cargo", "test", "--quiet"]
+test = ["cargo", "test", "--quiet", "--no-fail-fast"]
 
 [[toolchain]]
 name = "Node.js"
@@ -26,7 +26,7 @@ sources = ["*.py"]
 standalone_entrypoints = true
 python_console_script = true
 build = ["python3", "-m", "compileall", "-q", "-f", "-x", '[\\/](\.?venv|node_modules|\.git)[\\/]', "."]
-test = ["python3", "-m", "pytest", "-q", "-p", "no:cacheprovider"]
+test = ["python3", "-m", "pytest", "-q", "-p", "no:cacheprovider", "--maxfail=0"]
 no_tests = ["no tests ran", "No module named pytest"]
 local_programs = [".venv/bin/python", "venv/bin/python", ".venv/Scripts/python.exe", "venv/Scripts/python.exe"]
 windows_program = "python"

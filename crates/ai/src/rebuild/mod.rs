@@ -39,6 +39,7 @@ use std::sync::{Arc, PoisonError};
 use std::time::{Duration, Instant};
 
 pub mod activity;
+mod baseline;
 mod brief;
 mod check;
 pub mod feed;
@@ -1319,6 +1320,12 @@ impl Worker {
         let mut reminded = false;
         // The builder finished and only the check didn't: the build is there to check.
         let mut only_check = carrying_on && !first && opts.message.is_none() && ws.manifest.awaiting_check;
+        // A person's own project may have tests that fail already, whatever they ask for. They are
+        // run once before the builder changes anything, so the checks hold it only to what it
+        // breaks (R2.7, #3118).
+        if ws.manifest.own_project() {
+            self.start_own_tests_baseline(ws, !only_check && baseline::begins_request(ws, new_request, kept))?;
+        }
         loop {
             if !std::mem::take(&mut only_check) {
                 progress = BuildProgress::load(&ws.root)?;
@@ -1338,6 +1345,9 @@ impl Worker {
                 };
                 self.step(ws, Step::Build, Status::Building, doing)?;
                 ws.manifest.awaiting_check = false;
+                if ws.manifest.own_project() {
+                    self.own_tests_unchecked(&ws.root)?;
+                }
                 let language_files = stacks::language_files(&ws.app_dir());
                 let reply = self.builder_turn(ws, agent.as_mut(), &prompt, deep, fresh.take(), &mut fingerprints);
                 // Kept even when the turn failed: the conversation is still worth carrying.
@@ -1352,6 +1362,13 @@ impl Worker {
                         // work before touching the record, and retain the original failure.
                         agent.stop();
                         drop(agent);
+                        // The turn ran the project's code: the record is written again, so the
+                        // next run doesn't read what that may have made of it.
+                        if ws.manifest.own_project()
+                            && let Err(e) = self.own_tests_unchecked(&ws.root)
+                        {
+                            log::warn!("couldn't write what the project's tests did before the request: {}", e.message);
+                        }
                         if self.reset_progress_after_notes
                             && let Err(reset_error) = self.progress_after_notes(ws)
                         {
