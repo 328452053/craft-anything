@@ -3364,6 +3364,11 @@ Owner: open · Status: in progress
       and the type names of its largest assembly (5,394) checked against another tool's reading of
       the same file
       — claimed: MarkusHalle, branch feature/r3.11-il2cpp-v39
+- [x] `game_archives_list` looked eight folders deep, and left out folders and files it could not
+      read, in a list said to be complete. It now walks the folder as the other tools do and names
+      what it could not read, with partial coverage. `game_unity_code_names_show` no longer says
+      that a folder has no metadata file when it could not look everywhere in it
+      — claimed: haranishi, branch bugfix/r3.11-game-folders-not-looked-at
 - [x] Bun: take each module's stored source map and bytecode out as files.
       — claimed: Afloat16, branch feature/r3.11-bun-module-payloads
 - [x] A standalone `.pyz`: a PyInstaller PYZ archive given on its own is its own packed reader

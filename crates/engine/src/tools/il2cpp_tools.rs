@@ -1,6 +1,7 @@
 //! A Unity IL2CPP game's `global-metadata.dat`: the assembly, type and method names and string
 //! literals its C# had before it was compiled to native code. Only this file is read; nothing runs.
 
+use super::artifact_tools::unlisted_note;
 use super::native_common::{DEFAULT_LIMIT, MAX_LIMIT, params_json, spec};
 use super::static_input::{builder, load_path};
 use crate::tool::{Ctx, Effects, Requires, ToolOutput, ToolSpec, Toolset, parse_params, schema_of};
@@ -84,34 +85,48 @@ fn locate(raw: &str) -> Result<(PathBuf, Vec<String>), ToolError> {
     if !path.is_dir() {
         return Ok((path, Vec::new()));
     }
-    let found = find_in(&path);
+    let (found, missed) = find_in(&path);
     let mut found = found.into_iter();
     let first = found.next().ok_or_else(|| {
-        ToolError::new(ErrorCode::NotFound, format!("There's no {FILE_NAME} under {raw}."))
+        let message = match missed {
+            Some(missed) => format!("No {FILE_NAME} was found under {raw}, but not all of it could be looked at: {missed}."),
+            None => format!("There's no {FILE_NAME} under {raw}."),
+        };
+        ToolError::new(ErrorCode::NotFound, message)
             .with_remediation("A Unity game built with IL2CPP keeps it in <Game>_Data/il2cpp_data/Metadata. A game built with Mono has its code in Managed/ instead: try managed_assembly_show on Assembly-CSharp.dll.")
     })?;
     Ok((first, found.map(|p| p.display().to_string()).collect()))
 }
 
-/// Every metadata file under `root`, nearest first. Bounded, and symbolic links aren't followed.
-fn find_in(root: &Path) -> Vec<PathBuf> {
-    let mut found = Vec::new();
+/// Every metadata file under `root`, nearest first, and what wasn't looked at, if anything.
+/// Bounded, and symbolic links aren't followed.
+fn find_in(root: &Path) -> (Vec<PathBuf>, Option<String>) {
+    let (mut found, mut unlisted) = (Vec::new(), Vec::new());
     let (mut seen, mut queue) = (0usize, VecDeque::from([(root.to_path_buf(), 0usize)]));
     while let Some((dir, depth)) = queue.pop_front() {
-        for entry in std::fs::read_dir(&dir).into_iter().flatten().flatten() {
+        let entries = std::fs::read_dir(&dir).inspect_err(|e| unlisted.push((dir.display().to_string(), e.to_string())));
+        for entry in entries.into_iter().flatten() {
             seen += 1;
             if seen > MAX_ENTRIES {
-                return found;
+                return (found, Some(format!("it holds more than {MAX_ENTRIES} files and folders")));
             }
-            let Ok(kind) = entry.file_type() else { continue };
-            if kind.is_dir() && depth < MAX_DEPTH {
+            let (entry, kind) = match entry.and_then(|entry| Ok((entry.file_type()?, entry))) {
+                Ok((kind, entry)) => (entry, kind),
+                Err(e) => {
+                    unlisted.push((dir.display().to_string(), e.to_string()));
+                    continue;
+                }
+            };
+            if kind.is_dir() && depth == MAX_DEPTH {
+                unlisted.push((entry.path().display().to_string(), format!("more than {MAX_DEPTH} folders deep")));
+            } else if kind.is_dir() {
                 queue.push_back((entry.path(), depth + 1));
             } else if kind.is_file() && entry.file_name().to_string_lossy().eq_ignore_ascii_case(FILE_NAME) {
                 found.push(entry.path());
             }
         }
     }
-    found
+    (found, unlisted_note(&unlisted))
 }
 
 /// The rows of one view that hold the filter, as a page, and how many matched.
@@ -386,8 +401,25 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         write(dir.path(), "readme.txt", b"x");
         let err = call_err(&engine(), "game_unity_code_names_show", json!({"path": dir.path()}));
-        assert!(err.message.contains("global-metadata.dat"));
+        assert!(err.message.contains("There's no global-metadata.dat"));
         assert!(err.remediation.unwrap().contains("il2cpp_data"));
+    }
+
+    /// The search passed over folders it couldn't list and said that the file isn't there.
+    #[test]
+    fn a_folder_that_wasnt_wholly_searched_isnt_said_to_have_none() {
+        use super::super::artifact_tools::walk_testing::close;
+        let dir = tempfile::tempdir().unwrap();
+        write(dir.path(), "My Game_Data/il2cpp_data/Metadata/global-metadata.dat", &sample());
+        let search = |root: &Path| call_err(&engine(), "game_unity_code_names_show", json!({"path": root})).message;
+        let deeper = tempfile::tempdir().unwrap();
+        write(deeper.path(), "1/2/3/4/5/6/My Game_Data/il2cpp_data/Metadata/global-metadata.dat", &sample());
+        let message = search(deeper.path());
+        assert!(!message.contains("There's no") && message.contains("Metadata ("), "{message}");
+        let Some(closed) = close(&dir.path().join("My Game_Data")) else { return };
+        let message = search(dir.path());
+        drop(closed);
+        assert!(!message.contains("There's no") && message.contains("My Game_Data ("), "{message}");
     }
 
     #[test]
