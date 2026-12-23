@@ -6,16 +6,25 @@
 
 use craft_anything_evidence::{ErrorCode, ToolError};
 use craft_anything_platform::process::{Process, RunningProcess, StdinMode};
+use craft_anything_platform::sync::Mutex;
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
 use std::io::{BufRead, Write};
 use std::path::PathBuf;
-use std::process::ChildStdin;
-use std::sync::mpsc::{Receiver, RecvTimeoutError, channel};
+use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, SyncSender, TrySendError, channel, sync_channel};
+use std::sync::{Arc, PoisonError};
 use std::time::{Duration, Instant};
 
 /// The protocol version we ask for; servers may answer with an older one they support.
 const PROTOCOL: &str = "2025-06-18";
+/// JSON-RPC's code for a method the other side doesn't have.
+const METHOD_NOT_FOUND: i32 = -32601;
+/// How long a remote server may take to accept our reply to a request of its own.
+const REPLY_WAIT: Duration = Duration::from_secs(30);
+/// Replies waiting for a local server to read them; more than this are dropped, as it isn't reading.
+const REPLY_QUEUE: usize = 256;
+/// Replies being posted to a remote server at once; more than this are dropped, as it isn't taking any.
+const REPLIES_AT_ONCE: usize = 32;
 /// Largest single message we accept from a server.
 const MAX_LINE: usize = 16 * 1024 * 1024;
 
@@ -195,11 +204,47 @@ fn answers(msg: &Value, id: u64) -> bool {
     msg.get("id").and_then(Value::as_u64) == Some(id) && (msg.get("result").is_some() || msg.get("error").is_some())
 }
 
+/// The reply to a request the server sends us, or `None` when `msg` isn't one. A server may ask
+/// whether we're still there (`ping`) at any time, and may wait for the reply before it goes on
+/// with our call. We declare no capabilities, so anything else (roots, sampling, elicitation) is
+/// refused by name rather than left unanswered.
+fn reply_to(msg: &Value) -> Option<Value> {
+    let method = msg.get("method")?.as_str()?;
+    let id = msg.get("id").filter(|id| id.is_string() || id.is_number())?;
+    Some(match method {
+        "ping" => json!({"jsonrpc": "2.0", "id": id, "result": {}}),
+        _ => json!({"jsonrpc": "2.0", "id": id, "error": {"code": METHOD_NOT_FOUND, "message": format!("{method} isn't supported by this client")}}),
+    })
+}
+
+/// A line for a local server's input.
+struct ToWrite {
+    /// Taken by the thread that writes it, or by a call that ends before that and withdraws it.
+    line: Arc<Mutex<Option<String>>>,
+    /// Who wants to know how the write went.
+    done: Option<Sender<std::io::Result<()>>>,
+}
+
+impl ToWrite {
+    fn new(msg: &Value, done: Option<Sender<std::io::Result<()>>>) -> ToWrite {
+        ToWrite { line: Arc::new(Mutex::new(Some(format!("{msg}\n")))), done }
+    }
+}
+
+/// The line, for the one who takes it first.
+fn take(line: &Mutex<Option<String>>) -> Option<String> {
+    line.lock().unwrap_or_else(PoisonError::into_inner).take()
+}
+
 /// A local server over stdio.
 struct Stdio {
     name: String,
     process: RunningProcess,
-    stdin: ChildStdin,
+    /// To the thread that writes to the server's input, since a server that doesn't read blocks a
+    /// write.
+    input: SyncSender<ToWrite>,
+    /// The last request was cancelled before any of it was written.
+    withdrawn: bool,
     lines: Receiver<String>,
 }
 
@@ -224,8 +269,67 @@ impl Stdio {
             p = p.cwd(dir);
         }
         let mut process = p.spawn()?;
-        let stdin = process.take_stdin().ok_or_else(|| ToolError::internal(format!("the {name} plugin has no input pipe")))?;
-        Ok(Stdio { name: name.to_string(), process, stdin, lines })
+        let mut stdin = process.take_stdin().ok_or_else(|| ToolError::internal(format!("the {name} plugin has no input pipe")))?;
+        let (input, to_write) = sync_channel::<ToWrite>(REPLY_QUEUE);
+        std::thread::Builder::new()
+            .name("mcp-stdin".into())
+            .spawn(move || {
+                for ToWrite { line, done } in to_write {
+                    let Some(line) = take(&line) else { continue };
+                    let written = stdin.write_all(line.as_bytes()).and_then(|()| stdin.flush());
+                    if let Some(done) = done {
+                        let _ = done.send(written);
+                    }
+                }
+            })
+            .map_err(|e| ToolError::internal(format!("couldn't start a thread to write to the {name} plugin: {e}")))?;
+        Ok(Stdio { name: name.to_string(), process, input, withdrawn: false, lines })
+    }
+
+    /// Write `msg` to the server, waiting for it to be taken until `deadline`, a cancellation or
+    /// the server's end. A message none of which was written by then is withdrawn, so a server that
+    /// starts reading again doesn't act on it.
+    fn send(&mut self, msg: &Value, deadline: Instant, cancelled: &dyn Fn() -> bool) -> Result<(), ToolError> {
+        let (done, written) = channel();
+        let to_write = ToWrite::new(msg, Some(done));
+        let line = to_write.line.clone();
+        let sent = self.wait_until_written(to_write, &written, deadline, cancelled);
+        self.withdrawn = sent.is_err() && take(&line).is_some();
+        sent
+    }
+
+    fn wait_until_written(
+        &mut self,
+        to_write: ToWrite,
+        written: &Receiver<std::io::Result<()>>,
+        deadline: Instant,
+        cancelled: &dyn Fn() -> bool,
+    ) -> Result<(), ToolError> {
+        let mut next = Some(to_write);
+        loop {
+            if let Some(line) = next.take()
+                && let Err(TrySendError::Full(line)) = self.input.try_send(line)
+            {
+                next = Some(line);
+            }
+            let poll = Duration::from_millis(if next.is_some() { 20 } else { 200 });
+            let sent = match written.recv_timeout(poll.min(deadline.saturating_duration_since(Instant::now()))) {
+                Ok(sent) => sent,
+                Err(RecvTimeoutError::Disconnected) => Err(std::io::ErrorKind::BrokenPipe.into()),
+                Err(RecvTimeoutError::Timeout) if cancelled() => return Err(ToolError::cancelled()),
+                Err(RecvTimeoutError::Timeout) if self.process.is_finished() => return Err(self.exited()),
+                Err(RecvTimeoutError::Timeout) if Instant::now() >= deadline => {
+                    return Err(ToolError::new(ErrorCode::TimedOut, format!("The {} plugin didn't take a message in time.", self.name)));
+                }
+                Err(RecvTimeoutError::Timeout) => continue,
+            };
+            // A write fails when the server has already exited: say what it printed instead.
+            // The supervisor may not have published the exit yet, so wait for it a moment.
+            if sent.is_err() && self.process.wait_timeout(Duration::from_millis(500)).is_some() {
+                return Err(self.exited());
+            }
+            return sent.map_err(|e| ToolError::new(ErrorCode::EngineMissing, format!("The {} plugin stopped: {e}", self.name)));
+        }
     }
 
     /// The server is gone: its exit code and the end of what it printed, when the run has them.
@@ -255,23 +359,19 @@ impl Transport for Stdio {
     }
 
     fn notify(&mut self, msg: &Value) -> Result<(), ToolError> {
-        let mut line = msg.to_string();
-        line.push('\n');
-        let sent = self
-            .stdin
-            .write_all(line.as_bytes())
-            .and_then(|()| self.stdin.flush())
-            .map_err(|e| ToolError::new(ErrorCode::EngineMissing, format!("The {} plugin stopped: {e}", self.name)));
-        // A write fails when the server has already exited: say what it printed instead.
-        // The supervisor may not have published the exit yet, so wait for it a moment.
-        if sent.is_err() && self.process.wait_timeout(Duration::from_millis(500)).is_some() {
-            return Err(self.exited());
+        if msg["method"] == "notifications/cancelled" {
+            // Best effort, so not waited for. A withdrawn request needs none.
+            if !std::mem::take(&mut self.withdrawn) {
+                let _ = self.input.try_send(ToWrite::new(msg, None));
+            }
+            return Ok(());
         }
-        sent
+        self.send(msg, Instant::now() + Duration::from_secs(30), &|| false)
     }
 
     fn request(&mut self, msg: &Value, id: u64, deadline: Instant, cancelled: &dyn Fn() -> bool) -> Result<Value, ToolError> {
-        self.notify(msg)?;
+        self.send(msg, deadline, cancelled)?;
+        let mut warned = false;
         loop {
             if cancelled() {
                 return Err(ToolError::cancelled());
@@ -286,11 +386,18 @@ impl Transport for Stdio {
                 Err(RecvTimeoutError::Timeout) => continue,
                 Err(RecvTimeoutError::Disconnected) => return Err(self.exited()),
             };
-            // Servers may log to stdout or send notifications; only our answer matters.
-            if let Ok(msg) = serde_json::from_str::<Value>(line.trim())
-                && answers(&msg, id)
-            {
+            // Servers may log to stdout or send notifications: those need nothing from us.
+            let Ok(msg) = serde_json::from_str::<Value>(line.trim()) else { continue };
+            if answers(&msg, id) {
                 return Ok(msg);
+            }
+            // Not waited for: a server that has exited or doesn't read can't take our reply, but may
+            // have answered the call.
+            if let Some(reply) = reply_to(&msg)
+                && self.input.try_send(ToWrite::new(&reply, None)).is_err()
+                && !std::mem::replace(&mut warned, true)
+            {
+                log::warn!("The {} plugin isn't taking the replies to its requests.", self.name);
             }
         }
     }
@@ -305,12 +412,15 @@ impl Drop for Stdio {
 
 /// A remote server over Streamable HTTP: each message is POSTed; a request's answer comes back as
 /// JSON or as server-sent events. The session id the server gives is sent back with each request.
+#[derive(Clone)]
 struct Http {
     name: String,
     url: String,
     https: bool,
     headers: BTreeMap<String, String>,
     session: Option<String>,
+    /// Shared with the copy that posts each reply, to count them.
+    posting: Arc<()>,
     initialized: bool,
     #[cfg(test)]
     tls: Option<ureq::tls::TlsConfig>,
@@ -334,6 +444,7 @@ impl Http {
             https,
             headers: u.headers.clone(),
             session: None,
+            posting: Arc::new(()),
             initialized: false,
             #[cfg(test)]
             tls: None,
@@ -362,6 +473,29 @@ impl Http {
             builder = builder.proxy(None).tls_config(tls.clone());
         }
         builder
+    }
+
+    /// Posts our reply to one of the server's own requests, as a message of its own, on a thread
+    /// of its own. The call goes on reading its answer meanwhile, so a server
+    /// slow to take a reply can't use up the call's time, hold up its cancellation or delay the
+    /// other replies. A reply that isn't taken is only logged, and what the server answers to one
+    /// doesn't change the session. False when too many are still being posted, also from
+    /// earlier calls.
+    fn post_reply(&self, reply: Value, deadline: Instant) -> bool {
+        // Ours, and one in the copy each thread holds.
+        if Arc::strong_count(&self.posting) > REPLIES_AT_ONCE {
+            return false;
+        }
+        let mut http = self.clone();
+        let started = std::thread::Builder::new().name("mcp-reply".into()).spawn(move || {
+            if let Err(e) = http.post(&reply, deadline.min(Instant::now() + REPLY_WAIT), &|| false) {
+                log::warn!("The {} plugin didn't take the reply to its request: {}", http.name, e.message);
+            }
+        });
+        if let Err(e) = started {
+            log::warn!("couldn't start a thread for a reply to a plugin: {e}");
+        }
+        true
     }
 
     /// POSTs `msg`, giving up at `deadline` across every redirect hop and before resending once
@@ -487,6 +621,7 @@ impl Transport for Http {
         let event_stream = resp.headers().get("content-type").and_then(|v| v.to_str().ok()).is_some_and(|t| t.starts_with("text/event-stream"));
         let unreadable =
             |e: &dyn std::fmt::Display| ToolError::new(ErrorCode::GarbledOutput, format!("The {} plugin's answer couldn't be read: {e}", self.name));
+        let mut warned = false;
         let late = || ToolError::new(ErrorCode::TimedOut, "no answer in time");
         let mut body = resp.into_body();
         if !event_stream {
@@ -511,10 +646,16 @@ impl Transport for Http {
                 data.push_str(d.strip_prefix(' ').unwrap_or(d));
                 data.push('\n');
             } else if line.is_empty() && !data.is_empty() {
-                if let Ok(m) = serde_json::from_str::<Value>(data.trim())
-                    && answers(&m, id)
-                {
-                    return Ok(m);
+                if let Ok(m) = serde_json::from_str::<Value>(data.trim()) {
+                    if answers(&m, id) {
+                        return Ok(m);
+                    }
+                    if let Some(reply) = reply_to(&m)
+                        && !self.post_reply(reply, deadline)
+                        && !std::mem::replace(&mut warned, true)
+                    {
+                        log::warn!("The {} plugin isn't taking the replies to its requests.", self.name);
+                    }
                 }
                 data.clear();
             }
@@ -830,6 +971,179 @@ mod tests {
                 .err()
                 .unwrap();
         assert!(err.message.contains("https://"));
+    }
+
+    /// The requests a server sends while it handles our call, and the replies it should get.
+    fn server_requests() -> [(Value, Value); 2] {
+        [
+            (json!({"jsonrpc": "2.0", "id": "p-1", "method": "ping"}), json!({"jsonrpc": "2.0", "id": "p-1", "result": {}})),
+            (
+                json!({"jsonrpc": "2.0", "id": 7, "method": "roots/list"}),
+                json!({"jsonrpc": "2.0", "id": 7, "error": {"code": -32601, "message": "roots/list isn't supported by this client"}}),
+            ),
+        ]
+    }
+
+    /// A local server that asks us something and answers the call only once it has our replies.
+    #[cfg(unix)]
+    #[test]
+    fn a_local_servers_own_requests_are_answered_during_a_call() {
+        let asks: String = server_requests()
+            .iter()
+            .map(|(ask, _)| format!("echo '{}'; read -r reply; echo \"$reply\" >&2; ", ask.to_string().replace('\'', "'\\''")))
+            .collect();
+        let script = format!(
+            r#"read -r init; echo '{{"jsonrpc":"2.0","id":1,"result":{{}}}}'; read -r ready; read -r call; {asks} echo '{{"jsonrpc":"2.0","id":2,"result":{{"content":[{{"type":"text","text":"done"}}]}}}}'; cat >/dev/null"#
+        );
+        let cmd = ServerCommand { command: "sh".into(), args: vec!["-c".into(), script], env: BTreeMap::new(), cwd: None };
+        let mut c = McpClient::start("demo", &cmd, Duration::from_secs(10)).unwrap();
+        let r = c.call_tool("wait", json!({}), Duration::from_secs(10), &|| false).unwrap();
+        assert_eq!(content_text(&r), "done");
+        let printed = c.transport.stop_for_output().unwrap();
+        for (_, reply) in server_requests() {
+            assert!(printed.lines().any(|l| serde_json::from_str::<Value>(l).is_ok_and(|l| l == reply)), "{reply} isn't in:\n{printed}");
+        }
+    }
+
+    /// A remote server that asks us something on the event stream of a call, and ends that stream
+    /// with the answer only once our replies have come back as messages of their own.
+    #[test]
+    fn a_remote_servers_own_requests_are_answered_during_a_call() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}/mcp", listener.local_addr().unwrap());
+        let server = std::thread::spawn(move || {
+            let accept = || {
+                let (mut s, _) = listener.accept().unwrap();
+                s.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+                let request = drain_http_request(&mut s);
+                let body: Value = serde_json::from_str(request.split_once("\r\n\r\n").unwrap().1).unwrap();
+                (s, body)
+            };
+            let (mut call, _) = accept();
+            call.write_all(b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n").unwrap();
+            let mut replies = Vec::new();
+            for (ask, _) in server_requests() {
+                call.write_all(format!("data: {ask}\n\n").as_bytes()).unwrap();
+                let (mut s, body) = accept();
+                s.write_all(b"HTTP/1.1 202 Accepted\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").unwrap();
+                replies.push(body);
+            }
+            let answer = json!({"jsonrpc": "2.0", "id": 1, "result": {"content": [{"type": "text", "text": "done"}]}});
+            call.write_all(format!("data: {answer}\n\n").as_bytes()).unwrap();
+            replies
+        });
+        let mut c = McpClient { name: "remote".into(), transport: Box::new(http_to(&url)), next_id: 1 };
+        let r = c.call_tool("wait", json!({}), Duration::from_secs(5), &|| false).unwrap();
+        assert_eq!(content_text(&r), "done");
+        assert_eq!(server.join().unwrap(), server_requests().map(|(_, reply)| reply));
+    }
+
+    /// A local server that asks us something, answers the call and exits before it can take our
+    /// reply has still answered the call.
+    #[cfg(unix)]
+    #[test]
+    fn an_answer_is_kept_when_the_server_exits_before_our_reply() {
+        let script = r#"read -r init; echo '{"jsonrpc":"2.0","id":1,"result":{}}'; read -r ready; read -r call; exec 0</dev/null; echo '{"jsonrpc":"2.0","id":"p-1","method":"ping"}'; sleep 1; echo '{"jsonrpc":"2.0","id":2,"result":{"content":[{"type":"text","text":"done"}]}}'"#;
+        let cmd = ServerCommand { command: "sh".into(), args: vec!["-c".into(), script.into()], env: BTreeMap::new(), cwd: None };
+        let mut c = McpClient::start("demo", &cmd, Duration::from_secs(10)).unwrap();
+        let r = c.call_tool("wait", json!({}), Duration::from_secs(10), &|| false).unwrap();
+        assert_eq!(content_text(&r), "done");
+    }
+
+    /// A local server that asks more than it reads the replies to, so its input fills up, still has
+    /// its answer to the call returned.
+    #[cfg(unix)]
+    #[test]
+    fn an_answer_is_kept_when_the_server_does_not_read_our_replies() {
+        let script = r#"read -r init; echo '{"jsonrpc":"2.0","id":1,"result":{}}'; read -r ready; read -r call; yes '{"jsonrpc":"2.0","id":"p-1","method":"ping"}' | head -n 5000; echo '{"jsonrpc":"2.0","id":2,"result":{"content":[{"type":"text","text":"done"}]}}'; exec sleep 60"#;
+        let cmd = ServerCommand { command: "sh".into(), args: vec!["-c".into(), script.into()], env: BTreeMap::new(), cwd: None };
+        let mut c = McpClient::start("demo", &cmd, Duration::from_secs(10)).unwrap();
+        let r = c.call_tool("wait", json!({}), Duration::from_secs(10), &|| false).unwrap();
+        assert_eq!(content_text(&r), "done");
+    }
+
+    /// A call to a local server that doesn't read it ends at its deadline or when it is cancelled.
+    #[cfg(unix)]
+    #[test]
+    fn a_call_the_server_does_not_read_ends_in_time() {
+        let script = r#"read -r init; echo '{"jsonrpc":"2.0","id":1,"result":{}}'; read -r ready; exec sleep 60"#;
+        let cmd = ServerCommand { command: "sh".into(), args: vec!["-c".into(), script.into()], env: BTreeMap::new(), cwd: None };
+        for (cancel, code) in [(true, ErrorCode::Cancelled), (false, ErrorCode::TimedOut)] {
+            let mut c = McpClient::start("demo", &cmd, Duration::from_secs(10)).unwrap();
+            let started = Instant::now();
+            let cancelled = || cancel && started.elapsed() > Duration::from_millis(300);
+            let err = c.call_tool("wait", json!({"text": "a".repeat(1024 * 1024)}), Duration::from_secs(1), &cancelled).err().unwrap();
+            assert_eq!(err.code, code, "{err:?}");
+            assert!(started.elapsed() < Duration::from_secs(if cancel { 2 } else { 5 }), "took {:?}", started.elapsed());
+        }
+    }
+
+    /// A call cancelled while its line waits behind others for a server that isn't reading is
+    /// withdrawn: once the server reads again, it gets neither that call nor a notice naming it.
+    #[cfg(unix)]
+    #[test]
+    fn a_call_cancelled_before_it_is_written_is_withdrawn() {
+        let script = r#"read -r init; echo '{"jsonrpc":"2.0","id":1,"result":{}}'; read -r ready; until [ -e go ]; do sleep 0.1; done; while read -r line; do case "$line" in *marker*|*'"requestId":3'*) echo "got $line" >&2;; *last*) echo '{"jsonrpc":"2.0","id":4,"result":{}}';; esac; done"#;
+        // The server reads on once this folder has a `go` file.
+        let dir = tempfile::tempdir().unwrap();
+        let cmd = ServerCommand { command: "sh".into(), args: vec!["-c".into(), script.into()], env: BTreeMap::new(), cwd: Some(dir.path().into()) };
+        let mut c = McpClient::start("demo", &cmd, Duration::from_secs(10)).unwrap();
+        // The first call fills the server's input, so the second waits behind it.
+        for text in ["a".repeat(256 * 1024), "marker".into()] {
+            // Counted from the first look, which comes before anything is sent.
+            let looked = std::cell::Cell::new(None);
+            let cancelled = || looked.replace(looked.get().or(Some(Instant::now()))).is_some_and(|at| at.elapsed() > Duration::from_millis(500));
+            let err = c.call_tool("wait", json!({"text": text}), Duration::from_secs(10), &cancelled).err().unwrap();
+            assert_eq!(err.code, ErrorCode::Cancelled, "{err:?}");
+        }
+        std::fs::write(dir.path().join("go"), "").unwrap();
+        c.call_tool("last", json!({}), Duration::from_secs(20), &|| false).unwrap();
+        let printed = c.transport.stop_for_output().unwrap();
+        assert!(!printed.contains("got"), "{printed}");
+    }
+
+    /// Replies still being posted for one call count against the next one's.
+    #[test]
+    fn replies_at_once_are_limited_across_calls() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let http = http_to(&format!("http://{}/mcp", listener.local_addr().unwrap()));
+        // Nothing accepts these connections, so every post stays open.
+        let posted = (0..REPLIES_AT_ONCE + 5).filter(|_| http.post_reply(json!({}), soon(Duration::from_secs(5)))).count();
+        assert_eq!(posted, REPLIES_AT_ONCE);
+    }
+
+    /// A remote server that is slow to take our reply, and answers it with an error and another
+    /// session id, neither holds up the call's answer nor changes the session.
+    #[test]
+    fn a_reply_the_server_does_not_take_leaves_the_call_and_session_alone() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}/mcp", listener.local_addr().unwrap());
+        let (answered, answer_read) = channel::<()>();
+        let server = std::thread::spawn(move || {
+            let (mut call, _) = listener.accept().unwrap();
+            drain_http_request(&mut call);
+            call.write_all(b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nMcp-Session-Id: s-1\r\nConnection: close\r\n\r\n").unwrap();
+            call.write_all(b"data: {\"jsonrpc\":\"2.0\",\"id\":\"p-1\",\"method\":\"ping\"}\n\n").unwrap();
+            let (mut reply, _) = listener.accept().unwrap();
+            let request = drain_http_request(&mut reply);
+            // Nor does a reply wait for the one before it.
+            call.write_all(b"data: {\"jsonrpc\":\"2.0\",\"id\":\"p-2\",\"method\":\"ping\"}\n\n").unwrap();
+            let (mut second, _) = listener.accept().unwrap();
+            let second = drain_http_request(&mut second);
+            assert!(second.contains("p-2"), "{second}");
+            call.write_all(b"data: {\"jsonrpc\":\"2.0\",\"id\":5,\"result\":{}}\n\n").unwrap();
+            // The reply is refused only once the call has its answer.
+            let in_time = answer_read.recv_timeout(Duration::from_secs(3)).is_ok();
+            let _ = reply.write_all(b"HTTP/1.1 400 Bad Request\r\nMcp-Session-Id: s-2\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+            (request.to_ascii_lowercase().contains("mcp-session-id: s-1"), in_time)
+        });
+        let mut http = http_to(&url);
+        let msg = json!({"jsonrpc": "2.0", "id": 5, "method": "tools/call", "params": {}});
+        let answer = http.request(&msg, 5, soon(Duration::from_secs(10)), &|| false).unwrap();
+        let _ = answered.send(());
+        assert_eq!(answer["id"], 5);
+        assert_eq!(server.join().unwrap(), (true, true), "the reply carries the session, and the answer doesn't wait for it");
+        assert_eq!(http.session.as_deref(), Some("s-1"));
     }
 
     /// Malformed or ambiguous authorities must not slip past `url_allowed`, while uppercase
