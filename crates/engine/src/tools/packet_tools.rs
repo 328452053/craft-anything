@@ -27,7 +27,7 @@ pub fn specs() -> Vec<ToolSpec> {
             "Summarize a saved pcap or pcapng capture with the built-in decoder (nothing installed): format, interfaces and link types, packet and byte counts, time span, frames per protocol, busiest addresses, conversations (flows) with packets and bytes in each direction and the application protocols seen (paged), DNS questions and answers, HTTP/1.x requests (method, Host, target; credentials removed) and TLS ClientHello server names (SNI) and ALPN. Decodes Ethernet (VLAN), raw IP, Linux cooked and loopback links; IPv4, IPv6, TCP, UDP, ICMP. Each packet is decoded on its own: no stream reassembly, no decryption.",
             "See who talked to whom in a saved network capture, and which sites were looked up.",
             Toolset::Formats,
-            e,
+            e.union(Effects::CARRIES_TARGET_CONTENT),
             Requires::Nothing,
             schema_of::<CaptureParams>,
             packets_capture_show,
@@ -38,7 +38,7 @@ pub fn specs() -> Vec<ToolSpec> {
             "List decoded fields of individual packets in a saved pcap or pcapng capture, paged: frame number, time, link, protocol stack, addresses and ports, conversation (flow) id, IP TTL, TCP flags/sequence/window, UDP and ICMP details, DNS questions and answers, HTTP/1.x request or status line with Host, TLS ClientHello SNI/ALPN/versions. Filter by protocol (e.g. dns, tls, http, tcp, udp, icmp, ipv6, arp), IP address, port, or flow id from packets_capture_show. Built-in decoder.",
             "Look at individual packets in a capture, filtered by protocol, address or port.",
             Toolset::Formats,
-            e,
+            e.union(Effects::CARRIES_TARGET_CONTENT),
             Requires::Nothing,
             schema_of::<FieldsParams>,
             packets_fields_show,
@@ -60,7 +60,7 @@ pub fn specs() -> Vec<ToolSpec> {
             "Inventories of a saved pcap or pcapng capture: packet count, protocol stacks, IPv4/IPv6 addresses with packet counts, DNS questions and the addresses answered for them, TLS server names (SNI) and HTTP request URIs (credentials removed), each with counts and limited to `limit` rows. Uses Wireshark's tshark when installed (engine=auto or tshark; full dissectors, run with a deadline and capped output) and the built-in decoder otherwise (engine=built_in forces it).",
             "List the addresses, websites and protocols found in a saved network capture.",
             Toolset::Formats,
-            Effects::NATIVE_EVIDENCE,
+            Effects::NATIVE_EVIDENCE.union(Effects::CARRIES_TARGET_CONTENT),
             Requires::Nothing,
             schema_of::<InventoryParams>,
             packets_inventory_show,
@@ -253,6 +253,7 @@ fn packets_capture_show(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOutput, 
         .authority(Authority::EarlierRecord)
         .limitations(lims)
         .coverage(cov)
+        .target_content(true)
         .location(Location::new("path", input.path.display().to_string()))
         .build()?;
     detailed(ctx, ev, p.detail, extras)
@@ -606,6 +607,7 @@ fn packets_inventory_show(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOutput
         .authority(Authority::EarlierRecord)
         .limitations(lims)
         .coverage(cov)
+        .target_content(true)
         .location(Location::new("path", input.path.display().to_string()))
         .build()?;
     detailed(ctx, ev, p.detail, json!({"engine": engine, "counts": counts}))

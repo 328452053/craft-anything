@@ -33,7 +33,11 @@ pub fn specs() -> Vec<ToolSpec> {
         summary: "Start a program (an app or a game), wait for its window, take a picture of it and close the program (Windows, macOS, and Linux with an X display). Optionally save the PNG to `output`, and the UI tree of its windows (as runtime_ui_read reads it; Windows and macOS) to `ui_tree` as JSON. It runs the program, so it needs consent.",
         beginner: "Opens a program for a few seconds and takes a picture of its window.",
         toolset: Toolset::Runtime,
-        effects: Effects::LAUNCHES_PROCESS.union(Effects::EXECUTES_FOREIGN_CODE).union(Effects::WRITES_FILESYSTEM).union(Effects::MUTATES_SESSION),
+        effects: Effects::LAUNCHES_PROCESS
+            .union(Effects::EXECUTES_FOREIGN_CODE)
+            .union(Effects::WRITES_FILESYSTEM)
+            .union(Effects::MUTATES_SESSION)
+            .union(Effects::CARRIES_TARGET_CONTENT),
         requires: Requires::Nothing,
         input_schema: schema_of::<CaptureParams>,
         run: native_window_capture,

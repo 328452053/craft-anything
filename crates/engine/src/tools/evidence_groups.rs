@@ -107,6 +107,7 @@ fn record_view(e: &Evidence) -> Value {
         "engine": e.environment.engine,
         "clean_room": e.environment.clean_room,
         "subject": e.subject.name,
+        "carries_target_content": e.carries_target_content,
         "lists": craft_anything_evidence::result_lists(&e.result),
     })
 }

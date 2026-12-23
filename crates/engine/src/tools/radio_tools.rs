@@ -22,7 +22,7 @@ pub fn specs() -> Vec<ToolSpec> {
             "Decode a saved radio recording (absolute path or the active target) with rtl_433: I/Q samples (.cu8, .cs8, .cs16, .cf32) or demodulated AM/FM (.am.s16, .fm.s16), format and sample rate read from the file name (for example g001_433.92M_250k.cu8; 250 kHz when absent) unless sample_rate is given. Returns each decoded message (device model, id, channel and readings) paged with offset/limit, plus counts by model. decoders limits decoding to those protocol numbers (see radio_decoders_list); otherwise rtl_433's default set runs. Optional engine.",
             "Find out which devices a radio recording heard and what they sent.",
             Toolset::Formats,
-            Effects::LAUNCHES_PROCESS,
+            Effects::LAUNCHES_PROCESS.union(Effects::CARRIES_TARGET_CONTENT),
             eng,
             schema_of::<DecodeParams>,
             radio_recording_decode,

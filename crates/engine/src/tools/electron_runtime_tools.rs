@@ -23,7 +23,7 @@ pub fn specs() -> Vec<ToolSpec> {
             "List the debuggable targets of an Electron app started with --remote-debugging-port (loopback), labelling renderer pages (file:// or app:// URLs) and other targets. Attach-only discovery over HTTP.",
             "See the windows inside a running Electron desktop app.",
             Toolset::Javascript,
-            Effects::NETWORK_EVIDENCE,
+            Effects::NETWORK_EVIDENCE.union(Effects::CARRIES_TARGET_CONTENT),
             Requires::Nothing,
             schema_of::<ElectronListParams>,
             js_electron_pages_list,
@@ -34,7 +34,7 @@ pub fn specs() -> Vec<ToolSpec> {
             "Passively inspect one Electron renderer page (a hostless file:// page) over CDP: frame origins, a DOM summary, parsed scripts (optionally their sources) and, opt-in, console entries. Never navigates or evaluates; values are never kept.",
             "Look inside one window of an Electron app without changing it.",
             Toolset::Javascript,
-            Effects::NETWORK_EVIDENCE,
+            Effects::NETWORK_EVIDENCE.union(Effects::CARRIES_TARGET_CONTENT),
             Requires::Nothing,
             schema_of::<ElectronInspectParams>,
             js_electron_page_show,
@@ -45,7 +45,11 @@ pub fn specs() -> Vec<ToolSpec> {
             "Launch an Electron app's own executable with a private profile and a loopback debugging port, run a short script (wait / reload / navigate / click) against its first renderer, capture network request outlines, then terminate the owned process. Executes the app and accesses the network, so it needs your approval.",
             "Start an Electron app, click through a few steps and record what it does, with your permission.",
             Toolset::Javascript,
-            Effects::EVIDENCE.union(Effects::EXECUTES_FOREIGN_CODE).union(Effects::ACCESSES_NETWORK).union(Effects::LAUNCHES_PROCESS),
+            Effects::EVIDENCE
+                .union(Effects::EXECUTES_FOREIGN_CODE)
+                .union(Effects::ACCESSES_NETWORK)
+                .union(Effects::LAUNCHES_PROCESS)
+                .union(Effects::CARRIES_TARGET_CONTENT),
             Requires::Nothing,
             schema_of::<ElectronWalkthroughParams>,
             js_electron_walkthrough_record,

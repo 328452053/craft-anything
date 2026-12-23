@@ -1479,6 +1479,10 @@ Owner: maintainers · Status: in progress
       read its per-install records and the rebuilt launcher's list, not only `LauncherInstalled.dat`
       — claimed: justinjohn0306, branch `bugfix/2980-new-epic-launcher`
 - [x] Turn off web and capture tools by default in restricted MCP mode (#856, #855).
+- [x] Tell a coding agent of every answer that repeats text from the target that it is data, not
+      instructions: 87 tools more say it, among them the lists of texts, archives, web recordings
+      and packets, and so does a saved record when it is read again.
+      — claimed: haranishi, branch bugfix/r1.6-say-what-comes-from-the-target
 - [x] Find a Unity Editor that was added to Unity Hub with "Locate" (#1077): read the Hub's own
       list of editors (`editors-v2.json`, `editors.json`), on macOS and Linux too. Unit-tested with
       both layouts of the list

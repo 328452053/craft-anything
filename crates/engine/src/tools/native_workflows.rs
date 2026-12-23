@@ -56,7 +56,7 @@ pub fn specs() -> Vec<ToolSpec> {
             "Literal text → matching strings, functions and imports → the code that uses them → the functions involved.",
             "Follow a word you see in the app to the code behind it.",
             Core,
-            trace,
+            trace.union(Effects::CARRIES_TARGET_CONTENT),
             t,
             schema_of::<TraceFeatureParams>,
             core_feature_find,
@@ -457,7 +457,8 @@ fn native_function_study(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOutput,
         .map(|(a, c)| json!({"address": hex(*a), "comment": c}))
         .collect();
     r.result["comments"] = json!(comments);
-    let e = super::native_common::report_evidence(ctx, "native_function_study", params_json(&p), r)?;
+    let mut e = super::native_common::report_evidence(ctx, "native_function_study", params_json(&p), r)?;
+    e.carries_target_content = true;
     let extras = super::native_common::counts_of(&e.result);
     super::detailed(ctx, e, p.detail, extras)
 }

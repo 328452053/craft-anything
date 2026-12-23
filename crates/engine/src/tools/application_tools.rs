@@ -27,7 +27,7 @@ pub fn specs() -> Vec<ToolSpec> {
             summary,
             beginner,
             toolset: Toolset::Application,
-            effects: Effects::EVIDENCE,
+            effects: Effects::EVIDENCE.union(Effects::CARRIES_TARGET_CONTENT),
             requires: Requires::Nothing,
             input_schema: schema,
             run,

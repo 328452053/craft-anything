@@ -22,7 +22,7 @@ pub fn specs() -> Vec<ToolSpec> {
         "Decompile a Java .class file or JAR (absolute path or the active target) to Java source with Vineflower, run as a program (its .jar with the configured Java, or a vineflower script; set its path in Settings → Engines). Without class: the decompiled source files with their line counts, paged with offset/limit (and the source itself when there is one file). With class (com.example.Foo or com/example/Foo): that class's source, paged by lines; inner classes are inside their outer class's file. Optional engine.",
         "Turn compiled Java back into readable source code.",
         Toolset::Java,
-        Effects::LAUNCHES_PROCESS | Effects::WRITES_FILESYSTEM,
+        Effects::LAUNCHES_PROCESS | Effects::WRITES_FILESYSTEM | Effects::CARRIES_TARGET_CONTENT,
         Requires::Engine("vineflower"),
         schema_of::<Params>,
         java_vineflower_decompile,

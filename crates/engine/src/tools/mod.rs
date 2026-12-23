@@ -196,7 +196,8 @@ pub enum Detail {
 /// Return a built evidence record either in full (`detail=complete`) or as the compact,
 /// summary-first body (`detail=summary`): the full record is retained in the session and the
 /// caller is pointed at `core_evidence_browse` to page it. `extras` is merged into the summary
-/// body (counts, a headline figure…); pass `Value::Null` for none.
+/// body (counts, a headline figure…); pass `Value::Null` for none. A record with text of the target
+/// has to be built with `target_content(true)`: the engine doesn't see one that is kept here.
 pub fn detailed(
     ctx: &mut crate::tool::Ctx<'_>,
     e: craft_anything_evidence::Evidence,
@@ -249,6 +250,7 @@ pub fn parse_address(s: &str) -> Result<u64, ToolError> {
 #[cfg(test)]
 mod tests {
     use super::parse_address;
+    use serde_json::json;
 
     #[test]
     fn addresses() {
@@ -260,5 +262,72 @@ mod tests {
         assert!(parse_address("0x+10").is_err());
         assert!(parse_address("+10h").is_err());
         assert!(parse_address("0x-10").is_err());
+    }
+
+    /// Text in a file may be written for the agent that reads it. An answer that repeats some says
+    /// that it comes from the target, and so do its saved record and a page of that.
+    #[test]
+    fn an_answer_with_text_of_the_target_says_so() {
+        use craft_anything_testkit::{self as kit, temp_file};
+        let e = crate::Engine::new(crate::testing::session());
+        let call = |tool: &str, params| e.call(tool, params, crate::CallOptions::new(crate::Caller::Mcp)).unwrap_or_else(|x| panic!("{tool}: {x:?}")).to_json();
+        let (program, at) = kit::elf64(kit::ElfArch::X86_64, true);
+        call("core_target_open", json!({"path": temp_file("program", &program)}));
+        let app = temp_file("notes.apk", &kit::android::notes_apk());
+        let packets = temp_file("visit.pcap", &kit::pcap::pcap(&kit::pcap::sample_frames()));
+        let request = json!({"method": "GET", "url": "https://app.test/api/notes", "headers": []});
+        let response = json!({"status": 200, "headers": [], "content": {"size": 2, "mimeType": "application/json", "text": "{}"}});
+        let entry = json!({"startedDateTime": "2026-01-01T00:00:00Z", "time": 1, "request": request, "response": response});
+        let recording = temp_file("visit.har", json!({"log": {"version": "1.2", "entries": [entry]}}).to_string().as_bytes());
+        let script = temp_file("app.js", b"fetch('/api/notes')");
+        let jar = temp_file("a.jar", &kit::java::notes_jar());
+        for (tool, params, text) in [
+            ("native_strings_browse", json!({}), kit::HELLO),
+            ("native_strings_find", json!({"pattern": "craft"}), kit::HELLO),
+            ("native_data_show", json!({"address": format!("{:#x}", at.rodata_va)}), kit::HELLO),
+            ("core_feature_find", json!({"query": "hello"}), kit::HELLO),
+            ("native_crash_show", json!({"path": temp_file("core", &kit::elf64_core(0x401000, 0))}), "--boom"),
+            ("native_pe_resources_list", json!({"path": temp_file("a.exe", &kit::pe64())}), "Craft Sample"),
+            ("native_go_binary_show", json!({"path": temp_file("go", &kit::formats::go_elf())}), "-s -w"),
+            ("formats_wasm_module_show", json!({"path": temp_file("a.wasm", &kit::formats::wasm_module())}), "rustc"),
+            ("core_archive_show", json!({"path": jar}), "MANIFEST.MF"),
+            ("apple_archive_decode", json!({"path": temp_file("a.archive", &kit::apple::keyed_archive())}), "Groceries"),
+            ("apple_nib_decode", json!({"path": temp_file("a.nib", &kit::apple::nib_archive())}), "Hello"),
+            ("apple_signature_show", json!({"path": temp_file("signed", &kit::apple::macho_signed())}), "security.network"),
+            ("android_package_show", json!({"path": app}), "com.example.notes.files"),
+            ("android_resources_read", json!({"path": app}), "Bonjour"),
+            ("android_method_show", json!({"path": app, "class_name": "com.example.notes.MainActivity", "method_name": "onCreate"}), kit::HELLO),
+            ("managed_members_list", json!({"path": temp_file("a.dll", &kit::managed::managed_assembly(2))}), "\"hi\""),
+            ("packets_capture_show", json!({"path": packets}), "example.com"),
+            ("packets_fields_show", json!({"path": packets}), "example.com"),
+            ("packets_inventory_show", json!({"path": packets, "engine": "built_in"}), "example.com"),
+            ("web_recording_show", json!({"path": recording}), "/api/notes"),
+            ("web_openapi_export", json!({"path": recording, "literal_segments": ["notes"]}), "notes"),
+            ("js_app_map", json!({"input_path": script}), "/api/notes"),
+            ("app_feature_follow", json!({"application": script, "seed": {"value": "/api/notes"}}), "/api/notes"),
+            ("native_function_instructions_list", json!({"function": "main"}), kit::HELLO),
+            ("native_function_disassemble", json!({"function": "main"}), kit::HELLO),
+            ("java_archive_show", json!({"path": jar}), "Main-Class"),
+            ("managed_assembly_show", json!({"path": temp_file("b.dll", &kit::managed::managed_assembly(2))}), ".NETCoreApp"),
+            ("managed_app_graph_build", json!({"input": temp_file("c.dll", &kit::managed::managed_assembly(2))}), ".NETCoreApp"),
+        ] {
+            let answer = call(tool, params);
+            assert!(answer["result"].to_string().contains(text), "{tool}: {answer}");
+            assert_eq!(answer["carries_target_content"], true, "{tool}");
+            let id = answer["id"].as_str().unwrap();
+            assert!(e.session().evidence(id).unwrap().carries_target_content, "{tool}");
+            let page = call("core_evidence_browse", json!({"source": {"kind": "saved", "evidence_id": id}, "show": {"kind": "summary"}}));
+            assert_eq!(page["carries_target_content"], true, "{tool}");
+        }
+        // With `detail=summary` the tool keeps the record itself.
+        for (tool, params) in [
+            ("native_function_study", json!({"function": "main", "detail": "summary"})),
+            ("packets_capture_show", json!({"path": packets, "detail": "summary"})),
+            ("packets_inventory_show", json!({"path": packets, "engine": "built_in", "detail": "summary"})),
+        ] {
+            let short = call(tool, params)["result"].take();
+            assert_eq!(short["record"]["carries_target_content"], true, "{tool}: {short}");
+            assert!(e.session().evidence(short["record"]["evidence_id"].as_str().unwrap()).unwrap().carries_target_content, "{tool}");
+        }
     }
 }

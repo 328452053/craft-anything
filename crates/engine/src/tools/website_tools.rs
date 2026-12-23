@@ -38,7 +38,8 @@ pub fn specs() -> Vec<ToolSpec> {
                 .union(Effects::EXECUTES_FOREIGN_CODE)
                 .union(Effects::ACCESSES_NETWORK)
                 .union(Effects::LAUNCHES_PROCESS)
-                .union(Effects::WRITES_FILESYSTEM),
+                .union(Effects::WRITES_FILESYSTEM)
+                .union(Effects::CARRIES_TARGET_CONTENT),
             Requires::Engine("chromium"),
             schema_of::<OpenParams>,
             web_site_open,
@@ -49,7 +50,7 @@ pub fn specs() -> Vec<ToolSpec> {
             "Record the open website into a new folder: full-page PNG screenshots at each requested width, the rendered HTML, design tokens (fonts, sizes, weights, text and background colours as hex, radii, shadows, spacing, content widths, CSS custom properties), the widths its CSS switches layout at, the layout at each width (page width, heading and text sizes, each section's padding, gap, content column and items per row), a layout outline of visible landmarks, headings, controls and images with positions, asset lists (images, stylesheets, scripts, font files, the requests it made), links and form outlines (never values). Writes capture.json and a README.md summary.",
             "Save pictures and a blueprint of a web page so it can be rebuilt.",
             Toolset::Browser,
-            Effects::EVIDENCE.union(Effects::WRITES_FILESYSTEM).union(Effects::ACCESSES_NETWORK),
+            Effects::EVIDENCE.union(Effects::WRITES_FILESYSTEM).union(Effects::ACCESSES_NETWORK).union(Effects::CARRIES_TARGET_CONTENT),
             Requires::Engine("chromium"),
             schema_of::<CaptureParams>,
             web_site_capture,
@@ -60,7 +61,11 @@ pub fn specs() -> Vec<ToolSpec> {
             "On the open website, open up to max_states of its visible menus, pop-ups, tabs and collapsed sections (aria-expanded, aria-haspopup, unselected tabs, <summary>; never form controls or submit buttons) one at a time: click it, take a screenshot, record what changed (expanded, a dialog appeared, the tab or the address changed), then put the page back. Writes state-<n>.png and states.json into a new folder. Clicking runs the site's own code, so it needs your approval.",
             "Open the site's menus, pop-ups and tabs and photograph each, so a rebuild can match them too.",
             Toolset::Browser,
-            Effects::EVIDENCE.union(Effects::WRITES_FILESYSTEM).union(Effects::EXECUTES_FOREIGN_CODE).union(Effects::ACCESSES_NETWORK),
+            Effects::EVIDENCE
+                .union(Effects::WRITES_FILESYSTEM)
+                .union(Effects::EXECUTES_FOREIGN_CODE)
+                .union(Effects::ACCESSES_NETWORK)
+                .union(Effects::CARRIES_TARGET_CONTENT),
             Requires::Engine("chromium"),
             schema_of::<StatesParams>,
             web_page_states_capture,

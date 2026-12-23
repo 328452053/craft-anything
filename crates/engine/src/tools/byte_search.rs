@@ -18,7 +18,7 @@ pub fn specs() -> Vec<ToolSpec> {
         "Find every place a byte signature or a piece of text occurs in a file (an absolute path, or the active target). `pattern` is hex byte pairs with `??` for any byte (spaces optional, e.g. `48 8B ?? 24`); `text` is searched as UTF-8 and/or UTF-16LE. Matches are ordered by file offset and paged (offset/limit); for ELF, PE and Mach-O programs each match also carries its virtual address and containing section when the bytes are mapped. Overlapping matches are all reported. At most 100000 matches are retained, in file-offset order across all queries.",
         "Find where a byte pattern or a word appears inside a file.",
         Toolset::Native,
-        Effects::EVIDENCE,
+        Effects::EVIDENCE.union(Effects::CARRIES_TARGET_CONTENT),
         Requires::Nothing,
         schema_of::<SearchBytesParams>,
         native_bytes_find,

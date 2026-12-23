@@ -22,7 +22,11 @@ pub fn specs() -> Vec<ToolSpec> {
             beginner: "Actually run the program in a safe, watched sandbox and see what it does on screen and which files it touches.",
             toolset: Toolset::Runtime,
             // Runs code from the target -> consent-gated.
-            effects: Effects::MUTATES_SESSION.union(Effects::WRITES_FILESYSTEM).union(Effects::LAUNCHES_PROCESS).union(Effects::EXECUTES_FOREIGN_CODE),
+            effects: Effects::MUTATES_SESSION
+                .union(Effects::WRITES_FILESYSTEM)
+                .union(Effects::LAUNCHES_PROCESS)
+                .union(Effects::EXECUTES_FOREIGN_CODE)
+                .union(Effects::CARRIES_TARGET_CONTENT),
             requires: Requires::Nothing,
             input_schema: schema_of::<CaptureParams>,
             run: runtime_walkthrough_record,
@@ -33,7 +37,7 @@ pub fn specs() -> Vec<ToolSpec> {
             summary: "Compare two runtime_walkthrough_record evidence records dimension by dimension (terminal, exit, filesystem, events) and report what changed. Pure; no program is run.",
             beginner: "See what differs between two runs of a program.",
             toolset: Toolset::Runtime,
-            effects: Effects::EVIDENCE,
+            effects: Effects::EVIDENCE.union(Effects::CARRIES_TARGET_CONTENT),
             requires: Requires::Nothing,
             input_schema: schema_of::<CompareParams>,
             run: runtime_captures_compare,

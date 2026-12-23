@@ -25,7 +25,7 @@ pub fn specs() -> Vec<ToolSpec> {
             "PE32/PE32+ resource tree (type → name → language) with SHA-256 of each item, icon groups, version information and the manifest. Built-in parser. Uses the active target unless path is given.",
             "See a Windows program's icons, version details and other resources.",
             Formats,
-            e,
+            e.union(Effects::CARRIES_TARGET_CONTENT),
             Requires::Nothing,
             schema_of::<PeResourcesParams>,
             native_pe_resources_list,
@@ -47,7 +47,7 @@ pub fn specs() -> Vec<ToolSpec> {
             "Read a Linux ELF core dump: the signal and its meaning, the faulting address, registers of each thread, the process name and arguments, mapped files, and which file the crash happened in.",
             "Find out why and where a program crashed.",
             Formats,
-            e,
+            e.union(Effects::CARRIES_TARGET_CONTENT),
             Requires::Nothing,
             schema_of::<CrashParams>,
             native_crash_show,
@@ -738,6 +738,7 @@ fn core_evidence_browse(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOutput, 
         .confidence(parent.confidence)
         .authority(parent.authority)
         .coverage(coverage)
+        .target_content(parent.carries_target_content)
         .link(parent.id.clone())
         .build()?;
     Ok(ToolOutput::evidence(e))

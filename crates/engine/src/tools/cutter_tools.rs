@@ -33,7 +33,7 @@ pub fn specs() -> Vec<ToolSpec> {
             "Run one read-only Rizin command in a shared Cutter session (port, default 9090) and return its text, paged by lines: information (i…), printing and disassembly (p…, x…), analysis (a…), search (/…), seek (s…), flags (f…), comments (C…), types (t…) and help (?…). Writes, shell escapes, scripts, debugging, pipes and chaining are refused. Analysis and seek commands change what the Cutter window shows, as if typed in its console.",
             "Ask a Cutter window you've shared for information.",
             Toolset::Native,
-            Effects::ACCESSES_NETWORK | Effects::MUTATES_TARGET,
+            Effects::ACCESSES_NETWORK | Effects::MUTATES_TARGET | Effects::CARRIES_TARGET_CONTENT,
             Requires::Nothing,
             schema_of::<CommandParams>,
             native_cutter_command_run,

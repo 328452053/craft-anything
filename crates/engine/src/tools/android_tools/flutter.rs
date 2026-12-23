@@ -39,7 +39,7 @@ pub fn specs() -> Vec<ToolSpec> {
             "Read a Flutter app's compiled Dart library (libapp.so, from an APK or directly): the dynamic symbols for the VM and isolate snapshots (from section headers or, for stripped images, PT_DYNAMIC with DT_HASH/DT_GNU_HASH), snapshot headers (kind, version hash, features), and a byte scan of the isolate snapshot for package:/dart: URIs and identifier tokens (tokens paged with offset/limit).",
             "Peek inside a Flutter app's compiled Dart code to see its packages and names.",
             Toolset::Android,
-            Effects::EVIDENCE,
+            Effects::EVIDENCE.union(Effects::CARRIES_TARGET_CONTENT),
             Requires::Nothing,
             schema_of::<DartAotParams>,
             android_dart_snapshot_show,

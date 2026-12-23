@@ -24,7 +24,7 @@ pub fn specs() -> Vec<ToolSpec> {
             summary: "Content-addressed inventory of a ZIP/APK/IPA/JAR, Electron ASAR, app bundle or folder: every file with size, kind, role and sha256; nested archives opened to a bounded depth; ASAR integrity hashes and ZIP CRCs checked. Paged (offset/limit).",
             beginner: "List everything packed inside an app or archive, with a fingerprint for each file.",
             toolset: Toolset::Core,
-            effects: Effects::EVIDENCE,
+            effects: Effects::EVIDENCE.union(Effects::CARRIES_TARGET_CONTENT),
             requires: Requires::Nothing,
             input_schema: schema_of::<InspectArtifactParams>,
             run: core_archive_show,

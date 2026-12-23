@@ -25,7 +25,8 @@ pub fn specs() -> Vec<ToolSpec> {
                 .union(Effects::MUTATES_TARGET)
                 .union(Effects::ACCESSES_NETWORK)
                 .union(Effects::MAY_DISCARD_DATA)
-                .union(Effects::LAUNCHES_PROCESS),
+                .union(Effects::LAUNCHES_PROCESS)
+                .union(Effects::CARRIES_TARGET_CONTENT),
             Requires::Nothing,
             schema_of::<ExecutionParams>,
             web_coverage_measure,
@@ -36,7 +37,7 @@ pub fn specs() -> Vec<ToolSpec> {
             "Resolve a CSS selector on one page and list the DOM event listeners registered on that element: event type, capture/passive/once flags and the handler's script location (URL, line, column). No handler source is read.",
             "See what events an element on a web page reacts to.",
             Toolset::Browser,
-            Effects::NETWORK_EVIDENCE.union(Effects::LAUNCHES_PROCESS),
+            Effects::NETWORK_EVIDENCE.union(Effects::LAUNCHES_PROCESS).union(Effects::CARRIES_TARGET_CONTENT),
             Requires::Nothing,
             schema_of::<ListenersParams>,
             web_listeners_list,
@@ -47,7 +48,7 @@ pub fn specs() -> Vec<ToolSpec> {
             "Fetch the scripts a live page has loaded and build their ES module import graph: each script and the specifiers it imports, resolved to URLs where relative, with bare specifiers reported as needing an import map. Static reading of the live sources; nothing is executed.",
             "Map which script imports which on a running web page.",
             Toolset::Browser,
-            Effects::NETWORK_EVIDENCE.union(Effects::LAUNCHES_PROCESS),
+            Effects::NETWORK_EVIDENCE.union(Effects::LAUNCHES_PROCESS).union(Effects::CARRIES_TARGET_CONTENT),
             Requires::Nothing,
             schema_of::<ModuleImportsParams>,
             web_modules_trace,
