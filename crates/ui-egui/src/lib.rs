@@ -1925,8 +1925,10 @@ impl CraftApp {
                 }
                 // The AI that was picked didn't start (it may be turned off), so the error is the
                 // answer; an AI is set up, so the built-in engines' "no AI brain" line would be wrong.
+                // It never got the message, so the attached item waits for the next one.
                 Err(e) => {
                     self.state.chat.push(ChatItem::Error { message: e.message, remediation: e.remediation, log: None });
+                    self.state.chat_attachment = attachment;
                     return;
                 }
             }
@@ -4067,6 +4069,42 @@ mod notice_tests {
         fn is_busy(&self) -> bool {
             false
         }
+    }
+
+    /// An AI that passes on each message it is sent.
+    struct Heard(std::sync::mpsc::Sender<String>);
+
+    impl Conversation for Heard {
+        fn send(&mut self, text: &str) {
+            self.0.send(text.to_string()).unwrap();
+        }
+        fn poll(&mut self) -> Vec<AgentEvent> {
+            Vec::new()
+        }
+        fn answer_consent(&mut self, _call_id: &str, _allow: bool) {}
+        fn stop(&mut self) {}
+        fn is_busy(&self) -> bool {
+            false
+        }
+    }
+
+    /// The message never reached an AI that couldn't start, so asking again once it works must
+    /// still say which saved finding the question is about.
+    #[test]
+    fn an_attached_finding_waits_for_an_ai_that_could_not_start() {
+        let finding = state::ChatAttachment { evidence_id: "ev-7".into(), operation: "native_function_pseudocode".into(), label: "main".into(), item: None };
+        let mut app = demo::app(demo::engine(Mode::Experienced, true));
+        app.state.backend = Some("Not set up".into());
+        app.state.chat_attachment = Some(finding.clone());
+        app.send("What calls this?", false);
+        assert!(matches!(app.state.chat.last(), Some(ChatItem::Error { .. })), "{:?}", app.state.chat);
+        assert_eq!(app.state.chat_attachment.as_ref(), Some(&finding));
+
+        let (tx, heard) = std::sync::mpsc::channel();
+        app.conversation = Some(Box::new(Heard(tx)));
+        app.send("What calls this?", false);
+        assert!(heard.try_recv().unwrap().contains(&finding.evidence_id));
+        assert_eq!(app.state.chat_attachment, None, "it goes with one message");
     }
 
     #[test]
