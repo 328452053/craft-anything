@@ -2086,6 +2086,107 @@ fn a_picture_reaches_each_api_the_way_it_expects() {
     assert_eq!(seen[1].body["messages"][0]["content"][1], json!({"type": "text", "text": note}));
 }
 
+/// Real pictures of every kind a model is shown, each of one colour, so what an API is sent can be
+/// decoded and told apart: whole, of the kind it says it is, and in its place among the text,
+/// beside pictures whose bytes went when the conversation was saved.
+#[test]
+fn real_pictures_reach_each_api_whole_and_in_their_place() {
+    use crate::model::{Block, Effort, Msg, Speaker, Stop, TurnRequest};
+    use base64::Engine as _;
+    use image::ImageFormat;
+    let kinds = [
+        ("red.png", ImageFormat::Png, [220u8, 20, 20]),
+        ("green.jpg", ImageFormat::Jpeg, [20, 220, 20]),
+        ("blue.webp", ImageFormat::WebP, [20, 20, 220]),
+        ("yellow.gif", ImageFormat::Gif, [220, 220, 20]),
+    ];
+    let files = kinds.map(|(_, format, colour)| {
+        let mut file = std::io::Cursor::new(Vec::new());
+        image::DynamicImage::from(image::RgbImage::from_pixel(16, 16, image::Rgb(colour))).write_to(&mut file, format).unwrap();
+        file.into_inner()
+    });
+    let picture = |i: usize| Block::image(kinds[i].0, &files[i]).unwrap();
+    let text = |t: &str| Block::Text { text: t.into() };
+    let user = |blocks| Msg { role: Speaker::User, blocks };
+    // What a picture's bytes hold, in the words `expected` uses.
+    let seen_as = |media_type: &str, data: &str| {
+        let bytes = base64::engine::general_purpose::STANDARD.decode(data).unwrap();
+        let format = image::guess_format(&bytes).unwrap();
+        assert_eq!(format.to_mime_type(), media_type);
+        let pixel = image::load_from_memory_with_format(&bytes, format).unwrap().to_rgb8().get_pixel(8, 8).0;
+        let near = |c: [u8; 3]| c.iter().zip(pixel).all(|(a, b)| a.abs_diff(b) <= 8);
+        let i = kinds.iter().position(|(_, f, colour)| *f == format && near(*colour)).unwrap_or_else(|| panic!("{format:?} {pixel:?}"));
+        assert!(bytes == files[i], "{} is not whole", kinds[i].0);
+        kinds[i].0.to_string()
+    };
+
+    // Saved with two of the pictures and resumed, so only their names are left; the other two are new.
+    let dir = tempfile::tempdir().unwrap();
+    let transcript = dir.path().join("transcript.json");
+    let earlier = user(vec![text("First "), picture(0), text(" then "), picture(1), text(".")]);
+    crate::context::save(&transcript, std::slice::from_ref(&earlier), true).unwrap();
+    let mut resumed = crate::context::load(&transcript, true).unwrap().remove(0);
+    let live = user(vec![picture(3), text("A"), picture(2), picture(1), text("B"), picture(0)]);
+    let all_live = ["yellow.gif", "A", "blue.webp", "green.jpg", "B", "red.png"].map(String::from).to_vec();
+    resumed.blocks.extend([picture(2), text("Now."), picture(3)]);
+    let [red, green] = ["red.png", "green.jpg"].map(Block::image_note);
+    let mixed = [format!("First {red} then {green}."), "blue.webp".into(), "Now.".into(), "yellow.gif".into()].to_vec();
+
+    // The parts of the message sent, neighbouring text joined: APIs differ in how they split it.
+    let parts = |content: &Value| {
+        let mut out: Vec<(bool, String)> = Vec::new();
+        for part in content.as_array().unwrap() {
+            let (is_text, said) = match part["type"].as_str().unwrap() {
+                "text" => (true, part["text"].as_str().unwrap().to_string()),
+                "image_url" => {
+                    let url = part["image_url"]["url"].as_str().unwrap().strip_prefix("data:").unwrap();
+                    let (media_type, data) = url.split_once(";base64,").unwrap();
+                    (false, seen_as(media_type, data))
+                }
+                "image" => (false, seen_as(part["source"]["media_type"].as_str().unwrap(), part["source"]["data"].as_str().unwrap())),
+                other => panic!("{other}"),
+            };
+            match out.last_mut() {
+                Some((true, before)) if is_text => before.push_str(&said),
+                _ => out.push((is_text, said)),
+            }
+        }
+        out.into_iter().map(|(_, said)| said).collect::<Vec<_>>()
+    };
+    let messages = [(live, all_live), (resumed, mixed)];
+    let request = |message| TurnRequest {
+        system: "S",
+        messages: std::slice::from_ref(message),
+        tools: &[],
+        effort: Effort::Low,
+        max_tokens: 100,
+        tag: Default::default(),
+    };
+
+    let reply = (200, "text/event-stream", chat_sse(&[json!({"choices":[{"delta":{"content":"Done."},"finish_reason":"stop"}]})]));
+    let (url, seen) = mock(vec![reply.clone(), reply]);
+    let mut model = openai::OpenAi::compatible("Local", &url, None, "scripted");
+    for (i, (message, expected)) in messages.iter().enumerate() {
+        model.turn(&request(message), &mut |_| {}, &Stop::default()).unwrap();
+        assert_eq!(parts(&seen.lock().unwrap()[i].body["messages"].as_array().unwrap().last().unwrap()["content"]), *expected);
+    }
+
+    let reply = sse(&[
+        json!({"type":"message_start","message":{"model":"claude-opus-5-5","usage":{"input_tokens":10,"output_tokens":1}}}),
+        json!({"type":"content_block_start","index":0,"content_block":{"type":"text","text":""}}),
+        json!({"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"Done."}}),
+        json!({"type":"message_delta","delta":{"stop_reason":"end_turn"},"usage":{"output_tokens":2}}),
+        json!({"type":"message_stop"}),
+    ]);
+    let reply = (200, "text/event-stream", reply);
+    let (url, seen) = mock(vec![reply.clone(), reply]);
+    let mut model = anthropic::Anthropic::new(Some(&url), "sk-test-123".into(), "claude-opus-5-5");
+    for (i, (message, expected)) in messages.iter().enumerate() {
+        model.turn(&request(message), &mut |_| {}, &Stop::default()).unwrap();
+        assert_eq!(parts(&seen.lock().unwrap()[i].body["messages"][0]["content"]), *expected);
+    }
+}
+
 #[test]
 fn a_message_without_a_picture_is_sent_as_before() {
     use crate::model::{Block, Msg, Speaker};

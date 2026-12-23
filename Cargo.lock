@@ -1425,6 +1425,7 @@ dependencies = [
  "craft-anything-testkit",
  "dirs 6.0.0",
  "icu_locale_core",
+ "image",
  "keyring",
  "log",
  "rcgen",

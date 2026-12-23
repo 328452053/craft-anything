@@ -42,6 +42,8 @@ keyring = { version = "3", default-features = false, features = ["apple-native"]
 keyring = { version = "3", default-features = false, features = ["windows-native"] }
 
 [dev-dependencies]
+# Makes the test pictures and decodes what was sent (the version the engine's tests use).
+image = { version = "0.25", default-features = false, features = ["png", "jpeg", "webp", "gif"] }
 rcgen = { version = "0.14", default-features = false, features = ["crypto", "ring", "pem"] }
 rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
 tempfile = "3"
