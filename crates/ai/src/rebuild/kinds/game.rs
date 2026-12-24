@@ -49,6 +49,26 @@ fn says_play(request: &str) -> bool {
         })
 }
 
+/// What comes before an engine's name in a request for it. "To" needs a port before it, as for the
+/// languages in stacks.toml: a car is "left to rust".
+const ASKED_WITH: [&str; 15] = [
+    "in",
+    "with",
+    "using",
+    "port it to",
+    "port this to",
+    "from python to",
+    "from go to",
+    "from golang to",
+    "from java to",
+    "from javascript to",
+    "from typescript to",
+    "from node to",
+    "from csharp to",
+    "from dotnet to",
+    "from electron to",
+];
+
 pub struct GameKind;
 
 impl GameKind {
@@ -120,16 +140,20 @@ impl TargetKind for GameKind {
         game::Builder::for_game(made).stack()
     }
 
-    /// An engine named in the request ("…in Rust", "with Godot"), as whole words.
+    /// An engine named in the request ("…in Rust", "with Godot", "port it to Rust"), as whole words.
+    /// Rust is also a language: a Rust library the request names too ("in Rust with Bevy") says more.
     fn named_stack(&self, cx: &DetectCx) -> Option<&'static str> {
         game::Builder::ALL
             .into_iter()
             .find(|b| {
                 let n = b.name().to_lowercase();
                 let short = n.split(' ').next().unwrap_or(&n).to_string();
-                [&n, &short].iter().any(|w| ["in", "with", "using"].iter().any(|p| cx.words.contains(&format!(" {p} {w} "))))
+                [&n, &short].iter().any(|w| ASKED_WITH.iter().any(|p| cx.words.contains(&format!(" {p} {w} "))))
             })
-            .map(game::Builder::stack)
+            .map(|b| {
+                let library = (b == game::Builder::Rust).then(|| stacks::asked_for_among(&cx.words, stacks::is_rust)).flatten();
+                library.map_or(b.stack(), |s| s.name.as_str())
+            })
     }
 
     fn studies_folder(&self) -> bool {

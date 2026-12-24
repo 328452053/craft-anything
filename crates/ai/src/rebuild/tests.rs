@@ -60,6 +60,9 @@ fn stack_choice() {
     assert_eq!(choose("A snake game using unity", &TargetRef::None).1, "Unity");
     assert_eq!(choose("A pirate game in rustic colours", &TargetRef::None).1, "Unity", "a word that only starts like an engine doesn't count");
     assert_eq!(choose("A racing game, made in Rust.", &TargetRef::None).1, "Rust + macroquad");
+    assert_eq!(choose("A racing game in Rust with Bevy", &TargetRef::None), ("game", "Bevy"), "the library says more than its language");
+    assert_eq!(choose("Rewrite my game made with Phaser in Rust with Bevy", &TargetRef::None), ("game", "Bevy"), "the one it moves away from doesn't");
+    assert_eq!(choose("A racing game in Rust, with React for the menus", &TargetRef::None).1, "Rust + macroquad", "not another language's library");
     assert_eq!(choose("a landing page for my bakery", &TargetRef::None).0, "website");
     // The request names how to build: that wins over every kind's default.
     assert_eq!(choose("A notes app in Electron", &TargetRef::None), ("app", "Electron"));
@@ -542,9 +545,12 @@ fn an_engine_default_still_follows_what_the_request_asks_for() {
     assert_eq!(stack("A console program that prints a multiplication table", "rust"), "Rust (console)");
     assert_eq!(stack("A command-line tool that renames photos", "rust"), "Rust (console)");
     assert_eq!(stack("A notes app", "rust"), "Rust + egui (eframe)");
+    assert_eq!(stack("A snake game with Bevy", "rust"), "Bevy");
     // Anything else keeps the engine's game default.
     assert_eq!(stack("Make something", "rust"), "Rust + macroquad");
     assert_eq!(stack("A snake game", "rust"), "Rust + macroquad");
+    assert_eq!(stack("A snake game with Phaser", "rust"), "Rust + macroquad", "not another language's library");
+    assert_eq!(stack("My snake game is made with Phaser. Rewrite it using Bevy", "rust"), "Bevy");
     assert_eq!(stack("A snake game", "unreal"), "Unreal Engine");
     assert_eq!(stack("A snake game", "godot"), "Godot");
     // A stack named in full is kept as it is.
