@@ -2,7 +2,7 @@
 //! program's signature block, AI model headers. Also pairing the functions of two builds, and
 //! writing pseudo-C to a folder across several runs. Nothing here executes the target.
 
-use super::native_common::{CtxControl, disasm_err, native, page, params_json, select_document, spec, user_names};
+use super::native_common::{CtxControl, disasm_err, native, page, params_json, select_document, spec, unread_symbols, user_names};
 use super::static_input::{self, builder, format_err};
 use super::{Detail, detailed};
 use crate::tool::{Ctx, Effects, Requires, ToolOutput, ToolSpec, Toolset, parse_params, schema_of};
@@ -285,6 +285,8 @@ struct ImportFacts {
     libraries: BTreeMap<String, BTreeSet<String>>,
     bound_modules: Value,
     truncated: bool,
+    /// Some of the list couldn't be read; the notes say what.
+    unread: bool,
     notes: Vec<String>,
 }
 
@@ -369,6 +371,9 @@ fn macho_import_facts(data: &[u8], b: &Binary) -> ImportFacts {
             bound: false,
         });
     }
+    let unread = unread_symbols(b, "imports");
+    f.unread = !unread.is_empty();
+    f.notes.extend(unread);
     f
 }
 
@@ -420,7 +425,7 @@ fn native_library_calls_list(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOut
         .confidence(Confidence::Observed)
         .authority(Authority::OriginalFiles)
         .target_content(true)
-        .coverage(page_coverage(cov, facts.truncated))
+        .coverage(page_coverage(cov, facts.truncated || facts.unread))
         .location(Location::new("path", input.path.display().to_string()));
     if facts.truncated {
         e = e.limitation(Limitation::new("list_capped", "The file declares more imports than are kept from one file; the list stops there."));
@@ -1402,6 +1407,22 @@ mod tests {
         // A file that isn't a program.
         let p = temp_file("t.txt", b"just some words");
         assert!(!call_err(&e, "native_library_calls_list", json!({"path": p})).message.is_empty());
+    }
+
+    #[test]
+    fn a_macho_symbol_without_a_readable_name_is_missing_out_loud() {
+        // `_helper` becomes an undefined symbol whose name lies outside the file.
+        let mut data = craft_anything_testkit::macho64();
+        data[0x2010..0x2014].copy_from_slice(&u32::MAX.to_le_bytes());
+        data[0x2014] = 1;
+        let p = temp_file("m", &data);
+        let e = engine();
+        for id in ["native_library_calls_list", "apple_macho_show"] {
+            let v = call(&e, id, json!({"path": p}));
+            assert_eq!(v["result"]["imports"].as_array().unwrap().iter().map(|i| &i["name"]).collect::<Vec<_>>(), ["_puts"], "{id}");
+            assert_eq!(v["coverage"]["status"], "partial", "{id}");
+            assert!(limitation(&v, "reader_notes").is_some(), "{id}: {}", v["limitations"]);
+        }
     }
 
     #[test]

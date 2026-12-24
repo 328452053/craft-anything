@@ -8,7 +8,7 @@ use crate::tool::{CancelToken, Ctx, Progress, ProgressFn, ToolOutput};
 use craft_anything_analysis::native::Report;
 use craft_anything_disasm::{Control, DisasmError, Function, Image, Limits, Program};
 use craft_anything_evidence::{Coverage, ErrorCode, EvidenceBuilder, ToolError};
-use craft_anything_formats::Arch;
+use craft_anything_formats::{Arch, Binary};
 use serde_json::Value;
 use std::collections::BTreeMap;
 use std::sync::Arc;
@@ -163,6 +163,11 @@ pub fn page<T: serde::Serialize>(items: &[T], offset: usize, limit: usize) -> (V
     let slice: Vec<Value> = items.iter().skip(offset).take(limit).map(|x| serde_json::to_value(x).unwrap_or(Value::Null)).collect();
     let cov = Coverage::page(slice.len() as u64, total as u64, offset as u64);
     (slice, cov)
+}
+
+/// What couldn't be read of the imports or exports the parser took from the symbol table.
+pub fn unread_symbols(b: &Binary, list: &str) -> Vec<String> {
+    b.warnings.iter().filter(|w| w.strip_prefix(list).is_some_and(|rest| rest.starts_with(": "))).cloned().collect()
 }
 
 /// Start an evidence record about the active target.

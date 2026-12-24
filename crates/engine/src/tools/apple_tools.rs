@@ -4,7 +4,7 @@
 //! works on any host.
 
 use super::artifact_tools::{WalkOptions, rel_to, unlisted_limitation, walk_dir};
-use super::native_common::{page, spec};
+use super::native_common::{page, spec, unread_symbols};
 use super::static_input::{self, Input, builder, format_err};
 use crate::target::TargetKind;
 use crate::tool::{Ctx, Effects, Requires, ToolOutput, ToolSpec, Toolset, parse_params, schema_of};
@@ -388,7 +388,12 @@ fn apple_macho_show(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOutput, Tool
     };
     let total = n_imp.max(n_exp);
     let limit = p.limit.clamp(1, super::native_common::MAX_LIMIT);
-    let coverage = Coverage::page(imports.len().max(exports.len()) as u64, total as u64, p.offset as u64);
+    let mut coverage = Coverage::page(imports.len().max(exports.len()) as u64, total as u64, p.offset as u64);
+    let unread: Vec<String> = bin.iter().flat_map(|b| ["imports", "exports"].map(|list| unread_symbols(b, list))).flatten().collect();
+    if !unread.is_empty() {
+        coverage.status = CoverageStatus::Partial;
+        lims.push(Limitation::new("reader_notes", unread.join("; ")));
+    }
     if !deps.warnings.is_empty() {
         lims.push(Limitation::new("load_command_warnings", deps.warnings.join("; ")));
     }

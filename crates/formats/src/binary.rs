@@ -726,19 +726,23 @@ fn parse_object(data: &[u8], slice_offset: u64) -> Result<Binary, FormatError> {
     }
     collect_symbols(&file, &mut b);
     // Imports and exports.
-    match file.imports() {
-        Ok(list) => {
-            for imp in list.into_iter().take(MAX_IMPORTS) {
-                let lib = String::from_utf8_lossy(imp.library()).into_owned();
-                b.imports.push(Import {
-                    name: String::from_utf8_lossy(imp.name()).into_owned(),
-                    library: if lib.is_empty() { None } else { Some(lib) },
-                    ordinal: None,
-                    slot: None,
-                });
+    match &file {
+        object::File::MachO32(f) => crate::macho::imports(f, &mut b),
+        object::File::MachO64(f) => crate::macho::imports(f, &mut b),
+        _ => match file.imports() {
+            Ok(list) => {
+                for imp in list.into_iter().take(MAX_IMPORTS) {
+                    let lib = String::from_utf8_lossy(imp.library()).into_owned();
+                    b.imports.push(Import {
+                        name: String::from_utf8_lossy(imp.name()).into_owned(),
+                        library: if lib.is_empty() { None } else { Some(lib) },
+                        ordinal: None,
+                        slot: None,
+                    });
+                }
             }
-        }
-        Err(e) => b.warnings.push(format!("imports: {e}")),
+            Err(e) => b.warnings.push(format!("imports: {e}")),
+        },
     }
     match file.exports() {
         Ok(list) => {

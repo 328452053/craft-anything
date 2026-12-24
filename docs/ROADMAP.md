@@ -4165,6 +4165,11 @@ Owner: open · Status: in progress
       — claimed: Afloat16, branch bugfix/r3.12-macho-function-starts-payload-boundary-20261105
 - [x] Apply one indirect-import budget across all Mach-O sections and report when repeated table references exhaust it.
       — claimed: Afloat16, branch bugfix/r3.12-macho-indirect-global-budget-20261109
+- [x] One symbol that a Mach-O file looks up while it runs (`-undefined dynamic_lookup`, or in the
+      program that loads a plug-in) emptied its whole list of imports, and the answer still said it
+      was complete. Every undefined symbol is listed now, with its library where the file names one,
+      and a symbol whose own name cannot be read is counted in a note
+      — claimed: haranishi, branch bugfix/r3.12-macho-imports-looked-up-at-run-time
 - [x] A Mach-O executable's entry point comes from the segment whose file bytes hold its
       `LC_MAIN` offset. A segment with no file bytes, such as a `__DATA` that holds only
       zero-fill sections, records file offset 0 like `__TEXT`, and the entry was placed in that
