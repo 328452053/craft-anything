@@ -1318,10 +1318,8 @@ impl<'s> FactVisitor<'s> {
         let lower = s.get(..8).unwrap_or(s).to_ascii_lowercase();
         if lower.starts_with("http://") || lower.starts_with("https://") || lower.starts_with("wss://") || lower.starts_with("ws://") {
             // Literal URLs anywhere count as weak endpoint evidence.
-            if !self.facts.endpoints.iter().any(|e| e.url == s) && self.facts.endpoints.len() < MAX_LIST {
-                let function = self.current_fn();
-                let line = self.line(offset);
-                self.facts.endpoints.push(Endpoint { api: "literal".into(), method: None, url: s.to_string(), literal: true, line, offset, function });
+            if !self.facts.endpoints.iter().any(|e| e.url == s) {
+                self.add_endpoint("literal", None, s.to_string(), true, offset);
             }
         }
     }

@@ -441,9 +441,9 @@ fn js_app_map(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOutput, ToolError>
     // A folder that couldn't be listed holds files never counted, so the count can't be complete (#294).
     let unlisted = lims.iter().any(|l| l.code == "unlisted_folders");
     let truncated = lims.iter().any(|l| l.code == "truncated");
-    // A graph cut by its node or edge cap, or a module whose fact lists were cut, is not complete
-    // either, whatever the module page shows.
-    let capped_graph = lims.iter().any(|l| matches!(l.code.as_str(), "node_cap" | "edge_cap" | "facts_truncated"));
+    // A graph cut by its node or edge cap, a full list, or a module whose fact lists were cut, is not
+    // complete either, whatever the module page shows.
+    let capped_graph = lims.iter().any(|l| matches!(l.code.as_str(), "node_cap" | "edge_cap" | "list_cap" | "facts_truncated"));
     let mut coverage = if complete_modules {
         Coverage {
             status: if read >= listed && !unlisted {
@@ -810,5 +810,30 @@ mod tests {
         let r = call(&e, "js_app_map", json!({"input_path": dir.path()})).unwrap();
         assert!(r["limitations"].as_array().unwrap().iter().any(|l| l["code"] == "facts_truncated"), "{r}");
         assert_eq!(r["coverage"]["status"], "partial", "{r}");
+    }
+
+    /// Each list of a map that holds no more rows is named with the number left out, and the map is
+    /// partial. A list that is just full isn't.
+    #[test]
+    fn an_app_map_with_a_full_list_is_partial_and_counts_what_is_left_out() {
+        let e = Engine::new(crate::testing::session());
+        let lines = ["fetch('/x');\n", "app.get('/x', f);\n", "gql`query Q{a}`;\n", "localStorage.getItem('x');\n", "eval(x);\n"];
+        let map = |last: [usize; 5]| {
+            let dir = tempfile::tempdir().unwrap();
+            let source = |times: [usize; 5]| lines.iter().zip(times).map(|(line, n)| line.repeat(n)).collect::<String>();
+            fx::write_files(dir.path(), &[("a.js", source([5000; 5])), ("b.js", source([5000; 5])), ("c.js", source(last))]).unwrap();
+            call(&e, "js_app_map", json!({"input_path": dir.path()})).unwrap()
+        };
+        let full = map([0; 5]);
+        let cut = map([1, 2, 3, 4, 5]);
+        for list in ["endpoints", "routes", "api_operations", "storage", "effects"] {
+            assert_eq!(full["result"][list].as_array().map(Vec::len), Some(10_000), "{list}");
+            assert_eq!(cut["result"][list], full["result"][list], "{list}");
+        }
+        let note = |r: &Value| r["limitations"].as_array().unwrap().iter().find(|l| l["code"] == "list_cap").map(|l| l["message"].to_string());
+        assert_eq!((note(&full), &full["coverage"]["status"]), (None, &json!("complete")));
+        let said = note(&cut).unwrap();
+        assert!(["endpoints (1)", "routes (2)", "api_operations (3)", "storage (4)", "effects (5)"].iter().all(|list| said.contains(list)), "{said}");
+        assert_eq!(cut["coverage"]["status"], "partial");
     }
 }

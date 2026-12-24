@@ -118,14 +118,17 @@ fn ipc_exposed_and_literal_endpoints_report_truncation_at_max_list_boundary() {
         let _ = writeln!(url_src, "const u{i} = \"https://ex.test/p/{i}\";");
     }
     url_src.push_str("const dup = \"https://ex.test/p/0\";\n");
-    let url_exact = analyze("url_exact.js", &url_src, &lexer_limits()).facts;
-    assert_eq!(url_exact.endpoints.len(), 5_000);
-    assert!(!url_exact.truncated.contains(&"endpoints".to_string()), "duplicate URL at cap must not mark endpoints truncated: {:?}", url_exact.truncated);
+    let mut url_over_src = url_src.clone();
+    url_over_src.push_str("const u5000 = \"https://ex.test/p/5000\";\n");
+    for limits in [lexer_limits(), Limits::default()] {
+        let url_exact = analyze("url_exact.js", &url_src, &limits).facts;
+        assert_eq!(url_exact.endpoints.len(), 5_000);
+        assert!(!url_exact.truncated.contains(&"endpoints".to_string()), "duplicate URL at cap must not mark endpoints truncated: {:?}", url_exact.truncated);
 
-    url_src.push_str("const u5000 = \"https://ex.test/p/5000\";\n");
-    let url_over = analyze("url_over.js", &url_src, &lexer_limits()).facts;
-    assert_eq!(url_over.endpoints.len(), 5_000);
-    assert!(url_over.truncated.contains(&"endpoints".to_string()));
+        let url_over = analyze("url_over.js", &url_over_src, &limits).facts;
+        assert_eq!(url_over.endpoints.len(), 5_000);
+        assert!(url_over.truncated.contains(&"endpoints".to_string()));
+    }
 }
 
 /// Ordinary imports, IPC channels, and bundler markers in lexer fallback retain existing behavior.

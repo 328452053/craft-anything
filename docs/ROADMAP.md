@@ -4827,6 +4827,10 @@ Owner: open · Status: in progress
       and record `strings`, `ipc`, `exposed`, and literal `endpoints` in `truncated` when capped in
       JavaScript lexer fallback facts.
       — claimed: Plastic-time, branch bugfix/r3.12-js-fallback-caps-and-truncation
+- [x] An application graph counts the rows that its lists of endpoints, routes, API operations,
+      storage uses and effects leave out past 10,000 each, reports them as `list_cap`, and
+      `js_app_map` is partial then.
+      — claimed: haranishi, branch bugfix/r3.12-app-graph-lists-cut
 - [x] Update or invalidate tracked JavaScript constants and module aliases on reassignment,
       compound/update operations, destructuring or loop bindings, and conditional or loop writes
       so later calls do not report stale literal endpoints or module calls.

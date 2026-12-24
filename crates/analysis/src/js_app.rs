@@ -528,6 +528,18 @@ fn module_id(path: &str) -> String {
     format!("module:{path}")
 }
 
+/// Most rows kept of each list that shows where something is used: endpoints, routes and the like.
+const MAX_ROWS: usize = 10_000;
+
+/// Adds a row to one of these lists, or counts it under the list's name when the list is full.
+fn push_row(out: &mut Vec<Value>, dropped: &mut BTreeMap<&'static str, usize>, list: &'static str, row: impl FnOnce() -> Value) {
+    if out.len() < MAX_ROWS {
+        out.push(row());
+    } else {
+        *dropped.entry(list).or_default() += 1;
+    }
+}
+
 fn fn_id(module: &str, name: &str, line: u32) -> String {
     format!("fn:{module}#{name}@{line}")
 }
@@ -781,6 +793,7 @@ pub fn analyze_application(input: &AppInput, opts: &AppOptions, cancelled: &dyn 
 
     // ---- per-module facts into the graph ----
     let mut channels: BTreeMap<String, IpcChannel> = BTreeMap::new();
+    let mut dropped_rows: BTreeMap<&'static str, usize> = BTreeMap::new();
     let mut exposed_keys: Vec<ExposedKey> = Vec::new();
     let mut bundlers: BTreeSet<String> = BTreeSet::new();
     let mut dynamic_channels = 0usize;
@@ -951,33 +964,29 @@ pub fn analyze_application(input: &AppInput, opts: &AppOptions, cancelled: &dyn 
             };
             let eid = b.node(format!("endpoint:{label}"), "endpoint", label.clone(), None, None, json!({"api": e.api, "literal": e.literal}));
             b.edge(Some(&fnode(e.function.as_deref())), eid.as_deref(), if e.api == "literal" { "mentions" } else { "requests" });
-            if g.endpoints.len() < 10_000 {
-                g.endpoints.push(json!({"url": e.url, "method": e.method, "api": e.api, "literal": e.literal, "module": m, "line": e.line, "function": e.function, "role": role}));
-            }
+            let row = || json!({"url": e.url, "method": e.method, "api": e.api, "literal": e.literal, "module": m, "line": e.line, "function": e.function, "role": role});
+            push_row(&mut g.endpoints, &mut dropped_rows, "endpoints", row);
         }
         for r in &f.routes {
             let rid = b.node(format!("route:{}", r.path), "route", r.path.clone(), Some(m), Some(r.line), json!({"source": r.source, "method": r.method}));
             b.edge(Some(&mid), rid.as_deref(), "declares-route");
-            if g.routes.len() < 10_000 {
-                g.routes.push(json!({"path": r.path, "source": r.source, "method": r.method, "module": m, "line": r.line}));
-            }
+            let row = || json!({"path": r.path, "source": r.source, "method": r.method, "module": m, "line": r.line});
+            push_row(&mut g.routes, &mut dropped_rows, "routes", row);
         }
         for o in &f.api_operations {
-            if g.api_operations.len() < 10_000 {
-                g.api_operations.push(json!({"protocol": o.protocol, "kind": o.kind, "name": o.name, "url": o.url, "literal": o.literal, "source": o.source, "confidence": "inferred", "module": m, "line": o.line, "function": o.function, "role": role}));
-            }
+            let row = || json!({"protocol": o.protocol, "kind": o.kind, "name": o.name, "url": o.url, "literal": o.literal, "source": o.source, "confidence": "inferred", "module": m, "line": o.line, "function": o.function, "role": role});
+            push_row(&mut g.api_operations, &mut dropped_rows, "api_operations", row);
         }
-        for (list, kind, out) in [(&f.storage, "storage", &mut g.storage), (&f.effects, "effect", &mut g.effects)] {
-            for u in list {
+        for (uses, kind, list, out) in [(&f.storage, "storage", "storage", &mut g.storage), (&f.effects, "effect", "effects", &mut g.effects)] {
+            for u in uses {
                 let label = match &u.arg {
                     Some(a) if kind == "storage" => format!("{} {a}", u.api),
                     _ => u.api.clone(),
                 };
                 let nid = b.node(format!("{kind}:{label}"), kind, label, None, None, Value::Null);
                 b.edge(Some(&fnode(u.function.as_deref())), nid.as_deref(), "uses");
-                if out.len() < 10_000 {
-                    out.push(json!({"api": u.api, "arg": u.arg, "module": m, "line": u.line, "function": u.function, "role": role}));
-                }
+                let row = || json!({"api": u.api, "arg": u.arg, "module": m, "line": u.line, "function": u.function, "role": role});
+                push_row(out, &mut dropped_rows, list, row);
             }
         }
         for e in &f.events {
@@ -1228,6 +1237,10 @@ pub fn analyze_application(input: &AppInput, opts: &AppOptions, cancelled: &dyn 
                 b.max_nodes.saturating_mul(4)
             ),
         ));
+    }
+    if !dropped_rows.is_empty() {
+        let lists: Vec<String> = dropped_rows.iter().map(|(list, n)| format!("{list} ({n})")).collect();
+        g.limitations.push(("list_cap".into(), format!("Each list holds {MAX_ROWS} rows at most. Rows left out: {}.", lists.join(", "))));
     }
     let lexed = g.modules.iter().filter(|m| m.parse_mode == Some(js::ParseMode::Lexer)).count();
     if lexed > 0 {
