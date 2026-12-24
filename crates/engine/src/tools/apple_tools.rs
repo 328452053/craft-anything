@@ -919,16 +919,24 @@ fn apple_archive_decode(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOutput, 
         return Err(ToolError::invalid("limit must be 1–20000"));
     }
     let inp = static_input::load(ctx, p.path.as_deref(), 256 << 20)?;
-    let v = plist::parse(&inp.bytes).map_err(|e| format_err(e, "a property list"))?;
+    let mut v = plist::parse(&inp.bytes).map_err(|e| format_err(e, "a property list"))?;
+    let values = keyed_archive::take_top_values(&mut v);
     let a = keyed_archive::from_owned_plist(v).map_err(|e| format_err(e, "a keyed archive"))?;
-    let (root_name, root) = a.root(p.root.as_deref()).ok_or_else(|| {
-        ToolError::invalid(format!(
-            "no $top entry {:?}; entries are {}",
-            p.root.as_deref().unwrap_or("root"),
-            a.top.iter().map(|(k, _)| k.as_str()).collect::<Vec<_>>().join(", ")
-        ))
-    })?;
-    let tree = a.project(root);
+    let wanted = p.root.as_deref().unwrap_or("root");
+    let object = a.root(p.root.as_deref());
+    let value = values.iter().find(|(k, _)| k == wanted).or_else(|| values.first().filter(|_| p.root.is_none() && object.is_none()));
+    let (root_name, root, tree) = match (value, object) {
+        (Some((name, value)), _) => (name.clone(), None, a.project_value(value)),
+        (None, Some((name, object))) => (name, Some(object), a.project(object)),
+        (None, None) => {
+            let names = a.top.iter().map(|(k, _)| k.as_str()).chain(values.iter().map(|(k, _)| k.as_str()));
+            return Err(ToolError::invalid(format!("no $top entry {wanted:?}; entries are {}", names.collect::<Vec<_>>().join(", "))));
+        }
+    };
+    let top_value = |(name, value): &(String, plist::Value)| match value {
+        plist::Value::Integer(_) | plist::Value::Real(_) | plist::Value::Bool(_) => json!({"name": name, "value": value.to_json()}),
+        _ => json!({"name": name, "note": "a value of its own; pass this name as `root` to read it"}),
+    };
     let total = a.objects.len();
     let page_rows = a.rows_page(p.offset, p.limit);
     let mut classes: BTreeMap<&str, usize> = BTreeMap::new();
@@ -942,12 +950,12 @@ fn apple_archive_decode(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOutput, 
         inp.name,
         if a.archiver.is_empty() { "an unnamed archiver" } else { a.archiver.as_str() },
         total,
-        a.class_name(root).unwrap_or("a plain value")
+        root.and_then(|object| a.class_name(object)).unwrap_or("a plain value")
     );
     let mut b = builder(ctx, "apple_archive_decode", inp.subject.clone(), json!({"path": inp.path, "root": root_name, "offset": p.offset, "limit": p.limit}))
         .result(json!({
             "path": inp.path, "archiver": a.archiver, "version": a.version.map(plist::int_json),
-            "top": a.top.iter().map(|(k, v)| json!({"name": k, "object": v})).collect::<Vec<_>>(),
+            "top": a.top.iter().map(|(k, v)| json!({"name": k, "object": v})).chain(values.iter().map(top_value)).collect::<Vec<_>>(),
             "root": root_name, "root_object": root, "tree": tree, "class_counts": classes,
             "objects_total": total, "objects": page_rows,
         }))
@@ -1774,6 +1782,35 @@ mod tests {
         assert_eq!(k["result"]["objects"].as_array().unwrap().len(), 3);
         assert_eq!(k["coverage"]["next_offset"], 3);
         assert!(call_err(&e, "apple_archive_decode", json!({"path": ka, "root": "nope"})).message.contains("root"));
+    }
+
+    /// `encodeInteger:forKey:` on the archiver itself puts the number in `$top`, not among the objects.
+    #[test]
+    fn a_value_the_archiver_was_given_itself_is_read() {
+        let e = Engine::new(crate::testing::session());
+        let archive = |top: Vec<(&str, fx::P)>| {
+            let fx::P::Dict(mut entries) = fx::keyed_archive_value() else { panic!("a dictionary") };
+            entries.retain(|(k, _)| k != "$top");
+            entries.push(("$top".into(), fx::dict(top)));
+            tmp("values.archive", &fx::to_bplist(&fx::P::Dict(entries)))
+        };
+        let path = archive(vec![("version", fx::P::Int(42)), ("root", fx::P::Uid(1))]);
+        let r = call(&e, "apple_archive_decode", json!({"path": path}))["result"].clone();
+        assert_eq!((&r["top"], &r["tree"]["title"]), (&json!([{"name": "root", "object": 1}, {"name": "version", "value": 42}]), &json!("Groceries")));
+        assert_eq!(call(&e, "apple_archive_decode", json!({"path": path, "root": "version"}))["result"]["tree"], 42);
+        assert!(call_err(&e, "apple_archive_decode", json!({"path": path, "root": "nope"})).message.ends_with("root, version"));
+        let path = archive(vec![("flag", fx::P::Bool(true))]);
+        assert_eq!(call(&e, "apple_archive_decode", json!({"path": path}))["result"]["tree"], true);
+        // The entry `root` is the one to start from, also when it is a value. Data isn't listed twice.
+        let path = archive(vec![("other", fx::P::Uid(1)), ("root", fx::P::Data(vec![7; 3]))]);
+        let r = call(&e, "apple_archive_decode", json!({"path": path}))["result"].clone();
+        assert_eq!((&r["root"], &r["tree"]["$data"], r["top"].to_string().contains("BwcH")), (&json!("root"), &json!("BwcH"), false));
+        // A list leads to its objects, and stops where a saved answer couldn't be read back.
+        let path = archive(vec![("list", (0..140).fold(fx::P::Uid(1), |inner, _| fx::P::Array(vec![inner])))]);
+        let deep = call(&e, "apple_archive_decode", json!({"path": path}));
+        assert!(serde_json::from_str::<serde_json::Value>(&deep.to_string()).is_ok_and(|read| read["result"]["tree"][0][0].is_array()));
+        let path = archive(vec![("list", fx::P::Array(vec![fx::P::Uid(1)]))]);
+        assert_eq!(call(&e, "apple_archive_decode", json!({"path": path}))["result"]["tree"][0]["title"], "Groceries");
     }
 
     #[test]

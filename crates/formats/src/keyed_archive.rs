@@ -71,6 +71,16 @@ pub fn from_owned_plist(mut v: Value) -> Result<KeyedArchive, FormatError> {
     Ok(archive)
 }
 
+/// Takes the `$top` entries that are a value and not an object out of an archive's plist:
+/// `encodeInteger:forKey:` and the like put it there when called on the archiver itself.
+pub fn take_top_values(v: &mut Value) -> Vec<(String, Value)> {
+    let Value::Dict(entries) = v else { return Vec::new() };
+    let Some((_, Value::Dict(top))) = entries.iter_mut().find(|(k, _)| k == "$top") else { return Vec::new() };
+    let (objects, values) = std::mem::take(top).into_iter().partition(|(_, v)| uid_of(v).is_some());
+    *top = objects;
+    values
+}
+
 /// Parse bytes (binary or XML plist) as a keyed archive.
 pub fn parse(data: &[u8]) -> Result<KeyedArchive, FormatError> {
     from_owned_plist(plist::parse(data)?)
@@ -153,8 +163,16 @@ impl KeyedArchive {
 
     /// Project the object graph below `idx` into JSON. Inline containers beyond the depth limit become `{"$note": "projection limit"}`.
     pub fn project(&self, idx: u64) -> Json {
-        let mut p = Projector { a: self, expanded: HashSet::new(), nodes: 0, bytes_left: MAX_REFERENCED_BYTES };
-        p.uid(idx, 0)
+        self.projector().uid(idx, 0)
+    }
+
+    /// The same for a value that stands in `$top` itself.
+    pub fn project_value(&self, value: &Value) -> Json {
+        self.projector().value(value, 0)
+    }
+
+    fn projector(&self) -> Projector<'_> {
+        Projector { a: self, expanded: HashSet::new(), nodes: 0, bytes_left: MAX_REFERENCED_BYTES }
     }
 }
 
@@ -171,6 +189,15 @@ fn collect_uids(v: &Value, out: &mut Vec<u64>, depth: usize) {
         Value::Dict(d) => d.iter().for_each(|(_, x)| collect_uids(x, out, depth + 1)),
         _ => {}
     }
+}
+
+/// The items of an ordered set, which has them as `NS.object.0`, `NS.object.1`, … in any order.
+/// One with something else than a number comes last.
+fn numbered(set: &Value) -> Vec<&Value> {
+    let Value::Dict(d) = set else { return Vec::new() };
+    let mut items: Vec<(u64, &Value)> = d.iter().filter_map(|(k, v)| Some((k.strip_prefix("NS.object.")?.parse().unwrap_or(u64::MAX), v))).collect();
+    items.sort_by_key(|(n, _)| *n);
+    items.into_iter().map(|(_, v)| v).collect()
 }
 
 struct Projector<'a> {
@@ -271,21 +298,29 @@ impl<'a> Projector<'a> {
         let c = class.unwrap_or("");
         match c {
             "NSArray" | "NSMutableArray" | "NSSet" | "NSMutableSet" | "NSOrderedSet" | "NSMutableOrderedSet" => {
-                let items = self.list(obj.get("NS.objects"), depth);
+                let items = match obj.get("NS.objects") {
+                    None => numbered(obj).into_iter().map(|v| self.value(v, depth)).collect(),
+                    list => self.list(list, depth),
+                };
                 return json!({"$class": c, "$index": idx, "items": items});
             }
             "NSDictionary" | "NSMutableDictionary" => {
                 let keys = self.list(obj.get("NS.keys"), depth);
                 let vals = self.list(obj.get("NS.objects"), depth);
-                let mut m = Map::new();
-                for (k, v) in keys.into_iter().zip(vals) {
-                    let key = match k {
-                        Json::String(s) => s,
-                        other => other.to_string(),
-                    };
-                    m.insert(key, v);
+                let counts = (keys.len(), vals.len());
+                let text = |key: &Json| key.as_str().map_or_else(|| key.to_string(), str::to_string);
+                let entries = if counts.0 == counts.1 && keys.iter().map(text).collect::<HashSet<_>>().len() == keys.len() {
+                    keys.iter().map(text).zip(vals).collect()
+                } else {
+                    // Keys that read the same, such as 1 and "1", or one without a partner.
+                    let (mut keys, mut vals) = (keys.into_iter(), vals.into_iter());
+                    (0..counts.0.max(counts.1)).map(|_| json!({"key": keys.next(), "value": vals.next()})).collect::<Json>()
+                };
+                let mut dictionary = json!({"$class": c, "$index": idx, "entries": entries});
+                if counts.0 != counts.1 {
+                    dictionary["$note"] = json!(format!("keys: {}, values: {}", counts.0, counts.1));
                 }
-                return json!({"$class": c, "$index": idx, "entries": m});
+                return dictionary;
             }
             "NSString" | "NSMutableString" => {
                 if let Some(s) = obj.get("NS.string") {

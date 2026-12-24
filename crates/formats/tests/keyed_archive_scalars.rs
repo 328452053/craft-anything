@@ -10,6 +10,41 @@ fn class_dict(name: &str) -> Value {
     Value::Dict(vec![("$classname".into(), Value::String(name.into()))])
 }
 
+/// What object 1 of an archive with these objects reads as.
+fn project(objects: Vec<Value>) -> serde_json::Value {
+    let objects = [vec![Value::String("$null".into())], objects].concat();
+    KeyedArchive { archiver: "NSKeyedArchiver".into(), version: None, top: vec![("root".into(), 1)], objects }.project(1)
+}
+
+/// An ordered set has a key for each item, and a property list keeps its keys in no order.
+#[test]
+fn an_ordered_set_lists_its_items_by_their_number() {
+    for class in ["NSOrderedSet", "NSMutableOrderedSet"] {
+        // The first one has no number: it isn't left out, but comes last.
+        let mut set = vec![("$class".into(), Value::Uid(2)), ("NS.object.end".into(), Value::Integer(11))];
+        set.extend([10, 2, 0, 9, 1, 3, 4, 5, 6, 7, 8].map(|n| (format!("NS.object.{n}"), Value::Integer(n))));
+        assert_eq!(project(vec![Value::Dict(set), class_dict(class)])["items"], json!([0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11]), "{class}");
+    }
+}
+
+/// The number 1 and the text "1" are two keys of a dictionary.
+#[test]
+fn dictionary_keys_that_read_the_same_are_all_kept() {
+    let dictionary = |second: &str, values: &[&str]| {
+        let keys = Value::Array(vec![Value::Integer(1), Value::String(second.into())]);
+        let values = Value::Array(values.iter().map(|value| Value::String((*value).into())).collect());
+        let dictionary = Value::Dict(vec![("NS.keys".into(), keys), ("NS.objects".into(), values), ("$class".into(), Value::Uid(2))]);
+        project(vec![dictionary, class_dict("NSDictionary")])
+    };
+    assert_eq!(dictionary("1", &["int", "text"])["entries"], json!([{"key": 1, "value": "int"}, {"key": "1", "value": "text"}]));
+    assert_eq!(dictionary("2", &["int", "text"])["entries"], json!({"1": "int", "2": "text"}));
+    assert_eq!(dictionary("2", &["int", "text"]).get("$note"), None);
+    // A damaged one keeps what has no partner, and says so.
+    let damaged = dictionary("2", &["int"]);
+    assert_eq!((&damaged["entries"], &damaged["$note"]), (&json!([{"key": 1, "value": "int"}, {"key": "2", "value": null}]), &json!("keys: 2, values: 1")));
+    assert_eq!(dictionary("2", &["int", "text", "more"])["entries"][2], json!({"key": null, "value": "more"}));
+}
+
 /// Inline `NS.string` and `Value::Real` `NS.time` continue to project as expected.
 #[test]
 fn inline_nsstring_and_real_nsdate_continue_to_project() {
