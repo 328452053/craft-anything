@@ -105,7 +105,7 @@ impl SpendWatch {
     /// The cap the agent's last turn was given, in dollars, when it was given one.
     fn cap_usd(&self) -> Option<f64> {
         let cents = self.cap.as_ref()?.load(Ordering::SeqCst);
-        (cents != NO_SPENDING_CAP).then(|| cents as f64 / 100.0)
+        (cents != NO_SPENDING_CAP).then_some(cents as f64 / 100.0)
     }
 
     /// A coding agent on a key with less than a cent of the limit left: its next turn (or retry)

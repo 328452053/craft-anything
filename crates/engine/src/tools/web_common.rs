@@ -1271,6 +1271,24 @@ pub fn png_artifact(bytes: &[u8]) -> Result<Value, ToolError> {
     }))
 }
 
+/// The last lines a launched browser wrote to stderr, for a failure's message.
+#[derive(Clone, Default)]
+struct StderrTail(std::sync::Arc<craft_anything_platform::sync::Mutex<std::collections::VecDeque<String>>>);
+
+impl StderrTail {
+    fn push(&self, line: &str) {
+        let mut q = self.0.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        if q.len() >= 20 {
+            q.pop_front();
+        }
+        q.push_back(line.chars().take(400).collect());
+    }
+
+    fn lines(&self) -> Vec<String> {
+        self.0.lock().unwrap_or_else(std::sync::PoisonError::into_inner).iter().cloned().collect()
+    }
+}
+
 #[cfg(test)]
 mod tests {
     /// The dialogs a page opened are reported with the first line of their message and the answer
@@ -1733,23 +1751,5 @@ mod tests {
         assert_eq!(perceptual_similarity(&stripes, &img(100, 120, &|_, _| 0)), 0.0, "different sizes");
         let big = img(2000, 40, &|x, _| (x % 256) as u8);
         assert!(perceptual_similarity(&big, &big) > 0.999, "shrunk before comparing");
-    }
-}
-
-/// The last lines a launched browser wrote to stderr, for a failure's message.
-#[derive(Clone, Default)]
-struct StderrTail(std::sync::Arc<craft_anything_platform::sync::Mutex<std::collections::VecDeque<String>>>);
-
-impl StderrTail {
-    fn push(&self, line: &str) {
-        let mut q = self.0.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-        if q.len() >= 20 {
-            q.pop_front();
-        }
-        q.push_back(line.chars().take(400).collect());
-    }
-
-    fn lines(&self) -> Vec<String> {
-        self.0.lock().unwrap_or_else(std::sync::PoisonError::into_inner).iter().cloned().collect()
     }
 }
