@@ -78,6 +78,12 @@ pub struct ModelChoice {
     pub picked: String,
     /// What the list starts on.
     pub start: Start,
+    /// The list was asked for with nothing typed: a card whose key is in the environment.
+    pub wanted: bool,
+    /// The typing field has the keyboard focus: the list that takes its place gets it.
+    field_focused: bool,
+    /// The typing field takes the keyboard focus, from a link that is gone once it is pressed.
+    pub focus_field: bool,
     /// "Custom model or alias…" is chosen.
     pub custom: bool,
     /// What was typed for it (also used when there is no list).
@@ -98,9 +104,22 @@ impl ModelChoice {
         self.awaiting.is_some()
     }
 
+    /// Whether there is something to ask about, so that a card shows its model control.
+    pub fn shown(&self) -> bool {
+        self.typed.is_some()
+    }
+
     /// The model to add the AI with: the listed one picked, or what was typed. Empty: none chosen.
     pub fn chosen(&self) -> &str {
         if self.custom || self.models.is_empty() { self.typed_model.trim() } else { self.picked.trim() }
+    }
+
+    /// The link that asks for the list was pressed: ask with nothing typed, so with the key in the
+    /// environment, and without the wait that typing gets. Also once more, after a list didn't come.
+    pub fn want(&mut self, ask: Ask) {
+        self.wanted = true;
+        self.asked = None;
+        self.typed = Some((ask, f64::NEG_INFINITY));
     }
 
     /// Forget the list (the inputs no longer name anything to ask).
@@ -254,10 +273,17 @@ pub(crate) fn drive(app: &mut CraftApp, ui: &Ui, slot: &Slot, ask: Option<Ask>, 
 pub(crate) fn model_picker(ui: &mut Ui, id_salt: impl std::hash::Hash + std::fmt::Debug, choice: &mut ModelChoice, width: f32) -> egui::Rect {
     let field = |ui: &mut Ui, text: &mut String, name: &str, hint: &str, w: f32| {
         let r = ui.add(widgets::field(ui, text, hint).desired_width(w));
-        widgets::named(r, name).rect
+        widgets::named(r, name)
     };
     if choice.models.is_empty() {
-        return field(ui, &mut choice.typed_model, "Model", "model name", width);
+        let r = field(ui, &mut choice.typed_model, "Model", "model name", width);
+        // So a list that comes doesn't put a model of its own in the place of the one that stands here.
+        choice.custom = !choice.typed_model.trim().is_empty();
+        if std::mem::take(&mut choice.focus_field) {
+            r.request_focus();
+        }
+        choice.field_focused = r.has_focus();
+        return r.rect;
     }
     let gap = ui.spacing().item_spacing.x;
     let combo_w = if choice.custom { ((width - gap) / 2.0).max(60.0) } else { width };
@@ -283,7 +309,8 @@ pub(crate) fn model_picker(ui: &mut Ui, id_salt: impl std::hash::Hash + std::fmt
             custom = true;
         }
     });
-    let rect = widgets::named(r.response, "Model").rect;
+    let list = widgets::named(r.response, "Model");
+    let rect = list.rect;
     if let Some(m) = pick {
         choice.picked = m;
         choice.custom = false;
@@ -291,8 +318,9 @@ pub(crate) fn model_picker(ui: &mut Ui, id_salt: impl std::hash::Hash + std::fmt
     if custom {
         choice.custom = true;
     }
-    if choice.custom {
-        field(ui, &mut choice.typed_model, "Custom model", "model name", combo_w);
+    let takes_over = if choice.custom { field(ui, &mut choice.typed_model, "Custom model", "model name", combo_w) } else { list };
+    if std::mem::take(&mut choice.field_focused) {
+        takes_over.request_focus();
     }
     rect
 }
@@ -314,18 +342,15 @@ pub fn row_label(id: &str, note: Option<&ListedModel>) -> String {
 }
 
 /// One line that always keeps its height: the models being looked for, how many were found, or
-/// why not; `test` (a test's outcome) takes the line when there is one.
-pub(crate) fn status_line(ui: &mut Ui, choice: &ModelChoice, test: Option<&TestLine>) {
-    let width = ui.available_width();
-    status_line_w(ui, choice, test, width, false);
-}
-
-/// [`status_line`] in a given width, so it can share a row with buttons. `checkpoints` counts what
-/// was found as ComfyUI checkpoints rather than models.
+/// why not; `test` (a test's outcome) takes the line when there is one. In a given width, so it can
+/// share a row with buttons. `checkpoints` counts what was found as ComfyUI checkpoints rather than
+/// models.
 pub(crate) fn status_line_w(ui: &mut Ui, choice: &ModelChoice, test: Option<&TestLine>, width: f32, checkpoints: bool) {
     let t = Tokens::get(ui.ctx());
     let (rect, _) = ui.allocate_exact_size(Vec2::new(width.max(0.0), STATUS_H), egui::Sense::hover());
     let mut line = ui.new_child(egui::UiBuilder::new().max_rect(rect).layout(egui::Layout::left_to_right(egui::Align::Center)));
+    // It answers what was typed or pressed elsewhere, so it is announced too.
+    ui.ctx().accesskit_node_builder(line.unique_id(), |node| node.set_live(egui::accesskit::Live::Polite));
     let small = |text: String, color| egui::Label::new(egui::RichText::new(text).size(crate::theme::CAPTION).color(color)).truncate();
     let loading = |ui: &mut Ui, text: &str| {
         ui.add(widgets::Spinner::new().size(crate::theme::CAPTION).color(t.accent));

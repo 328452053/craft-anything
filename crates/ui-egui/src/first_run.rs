@@ -366,7 +366,8 @@ fn brain_card(app: &mut CraftApp, ui: &mut Ui, d: &Detected) {
                 app.choose_backend(Some(name.clone()));
             }
         } else if !d.needs_key && widgets::primary(&mut row, "Use this").clicked() {
-            app.add_backend(d.suggestion.clone(), None);
+            let config = crate::settings_ui::card_config(app, d);
+            app.add_backend(config, None);
         }
 
         let left = row.available_rect_before_wrap();

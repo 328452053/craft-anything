@@ -947,9 +947,10 @@ been run live.
       its models load from its model list, a custom model or alias can be typed, and Test checks it
       before adding; key cards pick their model from the service's list instead of a fixed one, and
       each added AI has a Test button (claimed: ghzgod, branch feature/r5.4-endpoint-models)
-- [ ] An OpenRouter card that is ready because `OPENROUTER_API_KEY` is set adds the default model
+- [x] An OpenRouter card that is ready because `OPENROUTER_API_KEY` is set adds the default model
       with no picker; offer the service's model list there too, read with the environment key
       (found in review of #845; the saved row's Change… picks one after adding)
+      — claimed: haranishi, branch feature/r5.4-models-with-the-environment-key
 - [x] Pictures from your own ComfyUI server: pick it as the picture model, give its address, pick a
       checkpoint from the server's list (or an API-format workflow file), and Test checks the server
       before a build spends anything; no key, no cost (claimed: ghzgod, branch feature/r5.4-comfyui-pictures)

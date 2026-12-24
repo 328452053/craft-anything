@@ -983,7 +983,7 @@ screen reader test was made.
   Copilot builds, model discovery and real-account session
   resume were confirmed by the person using the app. Other agent programs
   without an adapter get plain text in and out. API-key
-  backends (Anthropic, OpenRouter, OpenAI, Gemini through a Google AI Studio key, local; Detect offers an OpenRouter card that takes a key and then a model picked from the ones it lists, or any id typed, with free and no-tool models marked; a Custom endpoint tab (first run and Settings) takes a service or address, lists its models as you type, and can Test it before Add, as can each added AI and `ai models` / `ai test`; a backend chosen as the Extractor takes a Deep-mode game's own files out into `app/Original/` after the study) build with our own loop and the Build tools,
+  backends (Anthropic, OpenRouter, OpenAI, Gemini through a Google AI Studio key, local; Detect offers an OpenRouter card that takes a key and then a model picked from the ones it lists, or any id typed, with free and no-tool models marked; a card that is ready by a key in the environment lists its service's models after Choose a model; a Custom endpoint tab (first run and Settings) takes a service or address, lists its models as you type, and can Test it before Add, as can each added AI and `ai models` / `ai test`; a backend chosen as the Extractor takes a Deep-mode game's own files out into `app/Original/` after the study) build with our own loop and the Build tools,
   trim and summarise long conversations and keep them in `transcript.json`, resumed only in the
   mode that saved it (one saved before the mode was kept counts as Deep); no live API build has
   been run yet.
