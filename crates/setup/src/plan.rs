@@ -1,6 +1,6 @@
 //! Plan what setup would change, apply it transactionally, and uninstall what we own.
 
-use crate::clients::{Client, Format, Host, SERVER_NAME, clients, is_owned_entry};
+use crate::clients::{Client, Format, Host, SERVER_NAME, clients, command_keeping_args, is_owned_entry};
 use crate::config;
 use crate::skill;
 use craft_anything_evidence::{ErrorCode, ToolError};
@@ -175,7 +175,6 @@ pub fn inspect_client(c: &Client, command: &[String]) -> Action {
         a.remediation = c.manual.map(str::to_string);
         return a;
     }
-    let desired = c.desired_entry(command);
     let text = match read_text(&c.config) {
         Ok(t) => t,
         Err(e) => {
@@ -195,6 +194,10 @@ pub fn inspect_client(c: &Client, command: &[String]) -> Action {
             a.remediation = Some(format!("Fix or move {} (it was left untouched), then run setup again.", c.config.display()));
             return a;
         }
+    };
+    let desired = match &existing {
+        Some(e) => c.desired_entry(&command_keeping_args(command, e)),
+        None => c.desired_entry(command),
     };
     if existing.as_ref().is_some_and(|e| c.entry_is_current(e, &desired)) && !config::is_disabled(c, &base) {
         a.old_text = text;

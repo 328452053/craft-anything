@@ -269,6 +269,16 @@ pub fn entry_command(entry: &serde_json::Value) -> Option<Vec<String>> {
     }
 }
 
+/// The command an entry of ours should hold when `command` is registered again: the arguments the
+/// person added after `mcp` (`--all-tools`, `--restricted`) stay, unless `command` brings its own.
+pub fn command_keeping_args(command: &[String], existing: &serde_json::Value) -> Vec<String> {
+    let mut kept = command.to_vec();
+    if command.len() == 2 && is_owned_entry(existing) {
+        kept.extend(entry_command(existing).into_iter().flatten().skip(2));
+    }
+    kept
+}
+
 /// True when an entry launches our own CLI's MCP server (so we may update or remove it).
 pub fn is_owned_entry(entry: &serde_json::Value) -> bool {
     let Some(cmd) = entry_command(entry) else { return false };

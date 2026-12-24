@@ -1,7 +1,7 @@
 //! `doctor`: read-only health checks for the install, app registrations, skills, engines and the
 //! MCP server itself.
 
-use crate::clients::{Format, Host, clients, entry_command, is_owned_entry};
+use crate::clients::{Format, Host, clients, command_keeping_args, entry_command, is_owned_entry};
 use crate::config;
 use crate::skill::{self, SkillState};
 use serde::{Deserialize, Serialize};
@@ -142,7 +142,7 @@ pub fn doctor(host: &Host, req: &DoctorRequest) -> DoctorReport {
                     .fix(format!("{setup_cmd} (replaces it)"))
             }
             Ok(Some(e)) => {
-                let desired = cli.as_ref().map(|p| c.desired_entry(&[p.display().to_string(), "mcp".into()]));
+                let desired = cli.as_ref().map(|p| c.desired_entry(&command_keeping_args(&[p.display().to_string(), "mcp".into()], &e)));
                 // The app starts a bare name from PATH, so look for it there (and in the usual
                 // install folders), not in doctor's own folder.
                 let program_ok = entry_command(&e).and_then(|v| v.into_iter().next()).is_some_and(|p| {

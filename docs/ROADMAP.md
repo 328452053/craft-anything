@@ -1973,11 +1973,13 @@ Owner: open · Status: in progress
       shows how; find where the app lives on macOS and Linux
 - [x] Apply repeated client selections and aliases once, preserving their first selection order.
       — claimed: Plastic-time, branch rrfz/bugfix-r2.2-deduplicate-clients
-- [ ] `setup` writes the plain `mcp` command, so it drops an `--all-tools` an entry already has, and
+- [x] `setup` writes the plain `mcp` command, so it drops an `--all-tools` an entry already has, and
       `doctor` then calls that entry "a different copy or shape of the command" and suggests the very
       command that breaks it. The installed skill now warns against running `setup` on such an entry;
-      `doctor` and `setup` should keep the person's extra arguments instead
+      `doctor` and `setup` should keep the person's extra arguments instead. Done: both keep what
+      follows `mcp`, `--restricted` included, for every app; the skill's warning is gone
       — claimed: 18923837179wjt-dot, branch fix/setup-skill-warns-before-setup-drops-all-tools
+      — claimed: haranishi, branch bugfix/r2.2-setup-keeps-arguments
 - [x] Windows: a `.cmd` that only runs one `.exe` by its full path (`"C:\…\codex.exe" %*`, written
       by hand or by another tool) was started through `cmd.exe`, which refuses an argument with a
       line break ("batch file arguments are invalid"), expands `%` and caps the line at 8191

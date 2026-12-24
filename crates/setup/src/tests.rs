@@ -309,6 +309,43 @@ fn foreign_entry_with_our_name_is_replaced_but_not_uninstalled() {
     assert!(p.actions[0].reason.as_deref().unwrap_or_default().contains("replaced"));
 }
 
+/// The arguments a person added after `mcp` outlive a new program path, whatever the app's file
+/// format or entry shape, and aren't what makes an entry out of date. Losing `--restricted` would
+/// turn the tools that act on the machine back on.
+#[test]
+fn setup_and_doctor_keep_the_arguments_added_after_mcp() {
+    let fx = fixture();
+    std::fs::create_dir_all(fx.host.home.join(".config/opencode")).unwrap(); // its command is one array
+    let ids = ["claude_code", "codex", "hermes", "opencode"];
+    let ours: Vec<Client> = clients(&fx.host).into_iter().filter(|c| ids.contains(&c.id)).collect();
+    assert_eq!(ours.len(), ids.len());
+    let added = ["mcp", "--restricted", "--inbox", "/in box"].map(String::from);
+    let old: Vec<String> = [vec!["/old/craft-anything-cli".to_string()], added.to_vec()].concat();
+    for c in &ours {
+        let text = std::fs::read_to_string(&c.config).unwrap_or_default();
+        std::fs::write(&c.config, config::set_entry(c, &text, &c.desired_entry(&old)).unwrap()).unwrap();
+    }
+
+    let p = plan(&fx.host, &req(&fx, &ids)).unwrap();
+    assert_eq!(p.actions.iter().filter(|a| a.action == ActionKind::Update).count(), ids.len(), "the program moved");
+    assert_eq!(apply(&p).status, "configured");
+
+    let current: Vec<String> = [vec![fx.cli.display().to_string()], added.to_vec()].concat();
+    for c in &ours {
+        let entry = config::read_entry(c, &read(&c.config)).unwrap().unwrap();
+        assert_eq!(clients::entry_command(&entry).unwrap(), current, "{}", c.id);
+    }
+    assert!(plan(&fx.host, &req(&fx, &ids)).unwrap().actions.iter().all(|a| a.action == ActionKind::AlreadyCurrent));
+    let rep = doctor(
+        &fx.host,
+        &DoctorRequest { cli_path: Some(fx.cli.clone()), clients: ids.map(String::from).to_vec(), self_test: false, engines: false, ..Default::default() },
+    );
+    for c in &ours {
+        let check = rep.checks.iter().find(|x| x.name == format!("registration:{}", c.id)).unwrap();
+        assert_eq!(check.status, CheckStatus::Ok, "{check:?}");
+    }
+}
+
 /// When the CLI has moved, setup changes the program in our entry and nothing else a person has
 /// there, as they wrote it: losing `env` can turn restricted mode off.
 #[test]
