@@ -302,6 +302,7 @@ pub fn enrich(data: &[u8], b: &mut Binary) {
                 break;
             };
             if delta == 0 {
+                b.function_starts_complete = true;
                 break;
             }
             let Some(next) = addr.checked_add(delta) else {

@@ -3430,6 +3430,11 @@ Owner: open · Status: in progress
       addresses across `noreturn` symbols, exports, stripped entry points, code pointers, and data
       pointer scans without cross-matching odd byte offsets on byte-addressed ISAs.
       — claimed: Plastic-time, branch bugfix/r3.11-thumb-symbol-and-pointer-targets
+- [x] A plain number, or the base of a switch's jump table, that happened to be an address in the
+      code became a function that does not exist, and cut the real one around it short. In an image
+      that can be moved a number is now only a number, a switch keeps its table and its cases, and
+      where a Mach-O file lists its functions no others are made up next to them.
+      — claimed: haranishi, branch bugfix/r3.11-no-functions-from-constants
 - [x] Record `Align(PC, 4) + disp` data/import references on ARM32 and Thumb `[pc, #off]` literal loads, populate `Flow::IndirectJump { slot }` on `ldr pc, [pc, #off]` GOT/IAT thunks, and keep 32-bit dereference widths in pseudo-C.
       — claimed: Plastic-time, branch bugfix/r3.11-arm-pc-literal-refs
 - [x] A program's own function called `err`, `exit` or like another C function that never returns
