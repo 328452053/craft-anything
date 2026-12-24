@@ -3420,6 +3420,11 @@ Owner: open · Status: in progress
       — claimed: Plastic-time, branch bugfix/r3.11-pseudo-call-arg-deps
 - [x] Keep assignments to indirect-call target, memory-base, and pointer-authentication modifier registers out of folded callee argument lists in pseudo-C.
       — claimed: Plastic-time, branch bugfix/r3.11-pseudo-indirect-call-target
+- [x] Read the `switch` of a 64-bit Windows program built with Visual C++: its table counts from the
+      image base, often behind a table of bytes, and the function ended at the jump. Its cases, with
+      their calls and texts, belong to it now. A table whose length no check in sight gives is read
+      as far as its entries lead to code, without those outside of the function.
+      — claimed: haranishi, branch bugfix/r3.11-visual-cpp-switches
 - [x] Pass an argument register used as a memory-indirect call's base as the call's argument, keep the static address of A32 PC-relative stores, and give import tail calls through `ldr pc`/`jmp [slot]` their register arguments and a `Pseudo.calls` entry.
       — claimed: Plastic-time, branch bugfix/r3.11-pseudo-call-args
 - [x] Keep a memory-indirect call's base argument after an earlier read of it, keep argument loads before stores that may overwrite what they read, stop recording a store's source register as an assignment in pseudo-C, and record A32 `STRB`/`STRH`/`STRD` source registers as read (#2114 follow-up, #2119).

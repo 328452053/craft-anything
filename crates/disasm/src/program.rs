@@ -1,7 +1,7 @@
 //! Whole-program analysis: function discovery, basic blocks and control flow, jump tables,
 //! cross-references, strings and their uses, import thunks, and the call graph.
 
-use crate::decode::{ArmConsts, Flow, Insn, Kind, Mode, Op};
+use crate::decode::{ArmConsts, Flow, Insn, Kind, Mode, Op, canonical_reg};
 use crate::image::Image;
 use crate::{Control, DisasmError};
 use craft_anything_formats::hex_addr;
@@ -987,9 +987,12 @@ fn scan_function(ctx: &Ctx<'_>, entry: u64, known: &BTreeSet<u64>) -> Scan {
     let mut recent: VecDeque<Insn> = VecDeque::new();
     let mut it = crate::decode::ItBlock::default();
     let first = first_real(img, entry);
-    // Where each branch leads to and where it stands, for the arm64 switches.
+    // Where each branch leads to and where it stands, for the switches of arm64 and of Visual C++.
     let mut branches: BTreeSet<(u64, u64)> = BTreeSet::new();
     let mut proofs = Vec::new();
+    // The check and the jump of each switch of Visual C++.
+    let mut checks: Vec<(u64, u64)> = Vec::new();
+    let visual_cpp = ctx.mode == Mode::X64 && img.bin.format == Format::Pe;
     while let Some(start) = work.pop() {
         let mut a = start;
         // Instructions the decoder doesn't know (true), and padding behind them. The address is what only
@@ -1070,20 +1073,28 @@ fn scan_function(ctx: &Ctx<'_>, entry: u64, known: &BTreeSet<u64>) -> Scan {
                 }
             }
             let next = ins.end();
-            // The table of an arm64 switch, with all of its cases.
-            let mut a64 = None;
-            if ctx.mode == Mode::A64 {
+            // The table of an arm64 or Visual C++ switch, and whether the check in front of the jump says that these are
+            // all of its cases.
+            let mut switch = None;
+            let mut cases_missing = false;
+            if ctx.mode == Mode::A64 || visual_cpp {
                 if let Flow::Jump { target } | Flow::Cond { target } = ins.flow {
                     branches.insert((target, a));
                 }
                 // Real cases are code of their own, so more references than instructions come from a made-up file.
-                if ins.flow == (Flow::IndirectJump { slot: None })
-                    && sc.xrefs.len() < ctx.limits.max_insns_per_function
-                    && let Some((jt, proof)) = crate::a64_switch::find(img, entry, &sc.insns, &branches, &ins)
-                {
-                    branches.extend(jt.targets.iter().map(|&t| (t, a)));
-                    a64 = Some((jt, true));
-                    proofs.push(proof);
+                if ins.flow == (Flow::IndirectJump { slot: None }) && sc.xrefs.len() < ctx.limits.max_insns_per_function {
+                    if visual_cpp {
+                        if let Some((jt, check)) = image_base_table(img, &recent, &ins) {
+                            let whole = matches!(check, Some((_, true)));
+                            cases_missing = check.is_some() && !whole;
+                            checks.extend(check.filter(|_| whole).map(|(check, _)| (check, a)));
+                            switch = Some((jt, whole));
+                        }
+                    } else if let Some((jt, proof)) = crate::a64_switch::find(img, entry, &sc.insns, &branches, &ins) {
+                        branches.extend(jt.targets.iter().map(|&t| (t, a)));
+                        switch = Some((jt, true));
+                        proofs.push(proof);
+                    }
                 }
             }
             match ins.flow {
@@ -1144,7 +1155,7 @@ fn scan_function(ctx: &Ctx<'_>, entry: u64, known: &BTreeSet<u64>) -> Scan {
                             sc.thunk_of = Some(si.name.clone());
                         }
                         sc.calls.push(CallSite { site: a, target: None, import: Some(si.name.clone()), indirect: true });
-                    } else if let Some((mut jt, whole)) = a64.or_else(|| Some((jump_table(img, &recent, &ins)?, false))) {
+                    } else if let Some((mut jt, whole)) = switch.or_else(|| Some((jump_table(img, &recent, &ins)?, false))) {
                         // A switch stays inside its own function: entries outside the known
                         // function starts around the jump were read past the table's end. With a
                         // check in front every entry is a case, wherever the compiler put it.
@@ -1152,6 +1163,9 @@ fn scan_function(ctx: &Ctx<'_>, entry: u64, known: &BTreeSet<u64>) -> Scan {
                             let lo = known.range(..=a).next_back().copied().unwrap_or(entry).min(entry);
                             let hi = known.range(a.saturating_add(1)..).next().copied().unwrap_or(u64::MAX);
                             jt.targets.retain(|&t| t >= lo && t < hi);
+                        }
+                        if visual_cpp {
+                            branches.extend(jt.targets.iter().map(|&t| (t, a)));
                         }
                         for &t in &jt.targets {
                             sc.xrefs.push(Xref { from: a, to: t, kind: XrefKind::Jump });
@@ -1164,9 +1178,10 @@ fn scan_function(ctx: &Ctx<'_>, entry: u64, known: &BTreeSet<u64>) -> Scan {
                                 work.push(t);
                             }
                         }
-                        if jt.targets.is_empty() {
+                        if jt.targets.is_empty() || cases_missing {
                             sc.unresolved += 1;
-                        } else {
+                        }
+                        if !jt.targets.is_empty() {
                             sc.jump_tables.push(jt);
                         }
                     } else {
@@ -1218,6 +1233,10 @@ fn scan_function(ctx: &Ctx<'_>, entry: u64, known: &BTreeSet<u64>) -> Scan {
     sc.code_ptrs.retain(|p| !data.contains(p));
     let mut steps = sc.insns.len().saturating_mul(8);
     sc.unresolved += proofs.iter().filter(|p| !p.holds(img, entry, &sc.insns, &branches, &mut steps)).count() as u32;
+    // When a branch leads to between the check of a switch and its jump, the check says nothing about the values that come
+    // that way. The cases it lets through stay, but there may be more.
+    let entered = |&&(check, jmp): &&(u64, u64)| branches.range((check + 1, 0)..=(jmp, u64::MAX)).next().is_some();
+    sc.unresolved += checks.iter().filter(entered).count() as u32;
     sc
 }
 
@@ -1292,6 +1311,88 @@ fn jump_table(img: &Image, recent: &VecDeque<Insn>, jmp: &Insn) -> Option<JumpTa
         return None;
     }
     read_table(img, jmp.addr, table, 4, bound, move |v| table.wrapping_add(v as u32 as i32 as i64 as u64))
+}
+
+/// A `switch` as Visual C++ writes it for x64: `mov ecx, [rdx + rax*4 + T]; add rcx, rdx; jmp rcx`. `rdx` holds the image
+/// base, and T and the entries count from there. When many values share a case, a table of bytes in front of it says
+/// which entry each value takes: `movzx eax, byte [rdx + rax + I]`. With a check in front that limits the value, also says
+/// where that stands, and whether these are all the cases that it lets through.
+fn image_base_table(img: &Image, recent: &VecDeque<Insn>, jmp: &Insn) -> Option<(JumpTable, Option<(u64, bool)>)> {
+    let base = img.bin.image_base;
+    let at = |rva: i64| u64::try_from(rva).ok().and_then(|r| base.checked_add(r));
+    let reg = |i: &Insn, n: usize| if let Some(Op::Reg(r)) = i.ops.get(n) { Some(canonical_reg(r)) } else { None };
+    // Whether it's all of a register, not only `cl` or `cx`. `ecx` counts: writing it clears the rest.
+    let full = |i: &Insn, n: usize| matches!(i.ops.get(n), Some(Op::Reg(r)) if r.starts_with('e') || r.starts_with('r') && !r.ends_with(['w', 'l']));
+    // A function called may change the flags and the registers that it needn't keep.
+    let call = |i: &Insn| matches!(i.flow, Flow::Call { .. } | Flow::IndirectCall { .. });
+    let writes = |i: &Insn, r: &str| i.writes.iter().any(|w| w == r) || call(i) && matches!(r, "rax" | "rcx" | "rdx" | "r8" | "r9" | "r10" | "r11");
+    // The last instruction before the `end`th that writes a register.
+    let writer = |r: &str, end: usize| (0..end).rev().find_map(|n| recent.get(n).filter(|i| writes(i, r)).map(|i| (n, i)));
+    // How many values of a register reach the `end`th instruction, by the `cmp` and `ja` or the mask in front of it, and
+    // where that check stands.
+    let values = |mut r: String, end: usize| {
+        let mut above = false;
+        for i in recent.iter().take(end).rev() {
+            let own = full(i, 0) && reg(i, 0).as_ref() == Some(&r);
+            match (i.mnemonic.as_str(), i.ops.get(1)) {
+                (op @ ("cmp" | "and"), Some(Op::Imm(n @ 0..4096))) if own && (above || op == "and") => {
+                    return usize::try_from(n + 1).ok().map(|n| (n, i.addr));
+                }
+                ("mov" | "movsxd", Some(Op::Reg(from))) if own && full(i, 1) => r = canonical_reg(from),
+                ("cdqe", _) => {}
+                _ if writes(i, &r) => return None,
+                // The branch goes by the flags of the last instruction in front of it that sets them, and keeps no value
+                // away from the jump when it leads there itself.
+                _ => {
+                    let here = matches!(i.flow, Flow::Cond { target } if target > i.addr && target <= jmp.addr);
+                    above = i.cond.as_ref().map_or(above && !i.sets_flags && !call(i), |c| *c == crate::decode::Cond::Above && !here);
+                }
+            }
+        }
+        None
+    };
+
+    // Whether a register can hold the image base at the `end`th instruction: often it's set far in front.
+    let is_base =
+        |r: &str, end: usize| writer(r, end).is_none_or(|(_, i)| matches!(i.ops.get(1), Some(Op::Mem(m)) if i.kind == Kind::Lea && m.addr == Some(base)));
+
+    let to = reg(jmp, 0)?;
+    // `adc` is an addition too, but of one more when the last comparison says so, and `add ecx, edx` loses the upper half.
+    let (add, sum) = writer(&to, recent.len()).filter(|(_, i)| i.mnemonic == "add" && matches!(i.ops.first(), Some(Op::Reg(r)) if *r == to))?;
+    let other = reg(sum, 1)?;
+    // One of the two is the entry, the other holds the image base.
+    let (load, entry) = [(&to, &other), (&other, &to)].into_iter().filter(|(_, b)| is_base(b, add)).find_map(|(r, _)| {
+        let (n, i) = writer(r, add)?;
+        match i.ops.get(1) {
+            Some(Op::Mem(m)) if i.mnemonic == "mov" && m.size == 4 && m.scale == 4 && m.base.as_ref().is_some_and(|b| is_base(&canonical_reg(b), n)) => {
+                Some((n, m))
+            }
+            _ => None,
+        }
+    })?;
+    let index = canonical_reg(entry.index.as_deref()?);
+    // The entries that the values which reach the jump take, and where the check stands.
+    let taken = values(index.clone(), load).map(|(n, check)| ((0..n).collect(), check)).or_else(|| {
+        let (n, i) = writer(&index, load)?;
+        let Some(Op::Mem(m)) = i.ops.get(1).filter(|_| i.mnemonic == "movzx" && full(i, 0)) else { return None };
+        let (one, two) = (canonical_reg(m.base.as_deref()?), canonical_reg(m.index.as_deref()?));
+        let (known, check) = [(&one, &two), (&two, &one)].into_iter().filter(|(b, _)| is_base(b, n)).find_map(|(_, value)| values(value.clone(), n))?;
+        let bytes = img.read(at(m.disp)?, known).filter(|b| m.size == 1 && m.scale == 1 && b.len() == known)?;
+        Some((bytes.iter().map(|&b| usize::from(b)).collect::<BTreeSet<_>>(), check))
+    });
+    let table = at(entry.disp)?;
+    let case = |n: usize| {
+        let distance = img.read(table.checked_add(n as u64 * 4)?, 4)?.try_into().ok()?;
+        Some(base.wrapping_add(u64::from(u32::from_le_bytes(distance)))).filter(|&t| img.is_exec(t))
+    };
+    let mut targets: Vec<u64> = match &taken {
+        Some((entries, _)) => entries.iter().take(1024).map_while(|&n| case(n)).collect(),
+        None => (0..256).map_while(case).collect(),
+    };
+    let check = taken.map(|(entries, check)| (check, entries.len() == targets.len()));
+    targets.sort_unstable();
+    targets.dedup();
+    (!targets.is_empty()).then_some((JumpTable { site: jmp.addr, table, entry_size: 4, targets }, check))
 }
 
 fn read_table(img: &Image, site: u64, table: u64, size: u8, bound: usize, decode: impl Fn(u64) -> u64) -> Option<JumpTable> {
@@ -1989,6 +2090,176 @@ mod tests {
         let p = Program::analyze(&raw, &Limits::default(), &NoControl).unwrap();
         let at = |a: u64| p.strings.iter().find(|s| s.addr == a).map(|s| s.text.as_str());
         assert_eq!((at(0x1010), at(0x1015)), (Some("Hello"), Some("World")), "{:?}", p.strings);
+    }
+
+    /// The targets of the `switch` that `code` ends with, at 0x1000 in a program for Windows whose
+    /// image base is 0x10000. The cases are `ret`s from 0x1080 on, the default is the one at 0x108f.
+    /// `entries` are at 0x1100, `bytes` at 0x1180, and another function starts at 0x10c0.
+    fn image_base_switch(code: &[u8], entries: &[u32], bytes: &[u8]) -> Vec<u64> {
+        image_base_switch_and_case(code, entries, bytes, &[]).0
+    }
+
+    /// The program for it, with `case` at 0x1080.
+    fn image_base_program(code: &[u8], entries: &[u32], bytes: &[u8], case: &[u8]) -> (Image, Program) {
+        let mut text = vec![0xcc; 0x200.max(0x100 + entries.len() * 4)];
+        text[..code.len()].copy_from_slice(code);
+        text[0x80..0xe0].fill(0xc3);
+        text[0x80..0x80 + case.len()].copy_from_slice(case);
+        for (i, t) in entries.iter().enumerate() {
+            text[0x100 + i * 4..0x104 + i * 4].copy_from_slice(&t.to_le_bytes());
+        }
+        text[0x180..0x180 + bytes.len()].copy_from_slice(bytes);
+        let mut bin = craft_anything_formats::Binary::raw(craft_anything_formats::Arch::X86_64, 0x11000, text.len() as u64, 0);
+        (bin.format, bin.image_base, bin.function_starts) = (Format::Pe, 0x10000, vec![0x110c0]);
+        let image = Image::from_binary(Arc::from(text), bin);
+        let p = Program::analyze(&image, &Limits::default(), &NoControl).unwrap();
+        (image, p)
+    }
+
+    /// The targets with `case`, and how many jumps count as unresolved.
+    fn image_base_switch_and_case(code: &[u8], entries: &[u32], bytes: &[u8], case: &[u8]) -> (Vec<u64>, u32) {
+        let (_, p) = image_base_program(code, entries, bytes, case);
+        let f = p.functions.get(&0x11000).unwrap();
+        let targets: Vec<u64> = f.jump_tables.iter().flat_map(|t| &t.targets).map(|t| t - 0x10000).collect();
+        assert!(targets.iter().all(|t| f.contains(t + 0x10000)), "{:?}", f.blocks);
+        (targets, f.unresolved_indirect_jumps)
+    }
+
+    /// `ja` to the default, the image base in `rdx`, and the jump: what the switches below share.
+    const JA: [u8; 6] = [0x0f, 0x87, 0x86, 0, 0, 0];
+    const JUMP: [u8; 12] = [0x8b, 0x8c, 0x82, 0x00, 0x11, 0, 0, 0x48, 0x01, 0xd1, 0xff, 0xe1];
+
+    #[test]
+    fn a_visual_cpp_switch_has_the_cases_its_code_lets_through() {
+        // Entries of the next table follow, so one read too many shows.
+        let entries: Vec<u32> = (0x1080..0x1088).collect();
+        let cases = |n: u64| (0x1080..0x1080 + n).collect::<Vec<_>>();
+        let image_base = |at: u8| [0x48, 0x8d, 0x15, 0xf9 - at, 0xef, 0xff, 0xff];
+        let switch = |code: &[&[u8]]| image_base_switch(&code.concat(), &entries, &[1, 0, 1, 0, 7]);
+
+        // cmp ecx, 2; ja; movsxd rax, ecx
+        assert_eq!(switch(&[&[0x83, 0xf9, 2], &JA, &[0x48, 0x63, 0xc1], &image_base(12), &JUMP]), cases(3));
+        // The same, then cmp ecx, 1; je; mov eax, ecx: one value more is tested, not the range.
+        let one = [0x83, 0xf9, 1, 0x0f, 0x84, 0x7d, 0, 0, 0, 0x89, 0xc8];
+        assert_eq!(switch(&[&[0x83, 0xf9, 2], &JA, &one, &image_base(20), &JUMP]), cases(3));
+        // cmp ecx, 3; ja; movsxd rax, ecx; movzx eax, byte [rdx + rax + 0x1180]: 1, 0, 1, 0
+        let look_up = [0x0f, 0xb6, 0x84, 0x02, 0x80, 0x11, 0, 0];
+        assert_eq!(switch(&[&[0x83, 0xf9, 3], &JA, &[0x48, 0x63, 0xc1], &image_base(12), &look_up, &JUMP]), cases(2));
+        // The same and cmp eax, 2; ja behind it: the program looks the number up itself, in a table of its own.
+        assert_eq!(switch(&[&[0x83, 0xf9, 3], &JA, &[0x48, 0x63, 0xc1], &image_base(12), &look_up, &[0x83, 0xf8, 2, 0x77, 0x6d], &JUMP]), cases(3));
+        // cmp ecx, 2; ja; and the distance added to r8, which holds the image base too. If it holds the address of the
+        // table instead, it's another kind of table.
+        let other = |to: [u8; 4]| [&JUMP[..7], &[0x4c, 0x8d, 0x05], &to, &[0x4c, 0x01, 0xc1, 0xff, 0xe1]].concat();
+        let two = |to| switch(&[&[0x83, 0xf9, 2], &JA, &[0x48, 0x63, 0xc1], &image_base(12), &other(to)]);
+        assert_eq!(two([0xdf, 0xef, 0xff, 0xff]), cases(3));
+        assert_eq!(two([0xdf, 0, 0, 0]), cases(0));
+        // and ecx, 1; mov eax, [rdx + rcx*4 + 0x1100]; add rdx, rax; jmp rdx
+        let mask = [0x8b, 0x84, 0x8a, 0x00, 0x11, 0, 0, 0x48, 0x01, 0xc2, 0xff, 0xe2];
+        assert_eq!(switch(&[&[0x83, 0xe1, 1], &image_base(3), &mask]), cases(2));
+        // cmp ebx, 2; ja; call; movsxd rax, ebx: the function called keeps `rbx`.
+        assert_eq!(switch(&[&[0x83, 0xfb, 2], &JA, &[0xe8, 0xb2, 0, 0, 0], &[0x48, 0x63, 0xc3], &image_base(17), &JUMP]), cases(3));
+        // cmp ecx, 2; ja, and a call between the load and the addition. The function called keeps `rbx` and `rsi`:
+        // lea rbx, [image base]; mov esi, [rbx + rax*4 + 0x1100]; call; add rsi, rbx; jmp rsi. But not `rdx` and `rcx`.
+        let copy = [0x48, 0x63, 0xc1];
+        let call = [0xe8, 0xa1, 0, 0, 0];
+        let load = [0x48, 0x8d, 0x1d, 0xed, 0xef, 0xff, 0xff, 0x8b, 0xb4, 0x83, 0, 0x11, 0, 0];
+        assert_eq!(switch(&[&[0x83, 0xf9, 2], &JA, &copy, &load, &call, &[0x48, 0x01, 0xde, 0xff, 0xe6]]), cases(3));
+        assert_eq!(switch(&[&[0x83, 0xf9, 2], &JA, &copy, &image_base(12), &JUMP[..7], &call, &JUMP[7..]]), cases(0));
+        // adc rcx, rdx: one more than the entry says when a comparison left it so. add ecx, edx: without the upper half.
+        for sum in [&[0x48, 0x11, 0xd1][..], &[0x01, 0xd1]] {
+            assert_eq!(switch(&[&[0x83, 0xf9, 2], &JA, &copy, &image_base(12), &JUMP[..7], sum, &JUMP[10..]]), cases(0), "{sum:x?}");
+        }
+
+        // What doesn't limit the value: then every entry that leads somewhere counts.
+        let twice = [&look_up[..3], &[0x42], &look_up[4..]].concat();
+        let unknown: [(&str, Vec<u8>); 7] = [
+            ("cmp ecx, 1; cmp edx, 7; ja: a check of another value", [&[0x83, 0xf9, 1, 0x83, 0xfa, 7], &JA[..], &copy, &image_base(15)].concat()),
+            ("cmp cl, 2; ja: the rest of ecx can be anything", [&[0x80, 0xf9, 2], &JA[..], &copy, &image_base(12)].concat()),
+            ("and cl, 1", [&[0x80, 0xe1, 1], &copy[..], &image_base(6)].concat()),
+            ("cmp ecx, 2; ja; call: the function called may change it", [&[0x83, 0xf9, 2], &JA[..], &[0xe8, 0xb2, 0, 0, 0], &copy, &image_base(17)].concat()),
+            (
+                "cmp ebx, 2; call; ja: the flags are of the function called",
+                [&[0x83, 0xfb, 2, 0xe8, 0xb8, 0, 0, 0, 0x0f, 0x87, 0x81, 0, 0, 0][..], &[0x48, 0x63, 0xc3], &image_base(17)].concat(),
+            ),
+            ("cmp ecx, 2; ja to the next instruction", [&[0x83, 0xf9, 2], &JA[..2], &[0; 4], &copy, &image_base(12)].concat()),
+            ("cmp ecx, 1; ja; movzx eax, byte [rdx + rax*2 + 0x1180]", [&[0x83, 0xf9, 1], &JA[..], &copy, &image_base(12), &twice].concat()),
+        ];
+        for (what, code) in unknown {
+            assert_eq!(switch(&[&code, &JUMP]), cases(8), "{what}");
+        }
+    }
+
+    #[test]
+    fn a_way_around_the_check_of_a_visual_cpp_switch_is_said() {
+        // movsxd rax, ecx; lea rdx, [image base]
+        let copy = |at: u8| [0x48, 0x63, 0xc1, 0x48, 0x8d, 0x15, 0xf6 - at, 0xef, 0xff, 0xff];
+        // cmp ecx, 2; ja
+        let check = [&[0x83, 0xf9, 2], &JA[..], &copy(9), &JUMP].concat();
+        // test edx, edx; jz; cmp ecx, 2; ja: the first branch leads behind the second one.
+        let skipped = [&[0x85, 0xd2, 0x74, 9, 0x83, 0xf9, 2], &JA[..], &copy(13), &JUMP].concat();
+        for (how, code, first, case, unresolved) in [
+            ("a case that leads back to the check", &check, 0x1080, [0xe9, 0x7b, 0xff, 0xff, 0xff], 0),
+            ("a case that leads back behind the `ja`", &check, 0x1080, [0xe9, 0x84, 0xff, 0xff, 0xff], 1),
+            ("a case that is the instruction behind the `ja`", &check, 0x1009, [0xc3; 5], 1),
+            ("a branch over the check", &skipped, 0x1080, [0xc3; 5], 1),
+        ] {
+            let switch = image_base_switch_and_case(code, &[first, 0x1088, 0x1089, 0x108a], &[], &case);
+            assert_eq!(switch, (vec![u64::from(first), 0x1088, 0x1089], unresolved), "{how}");
+        }
+        // It is one jump, also when a case is missing as well.
+        let switch = image_base_switch_and_case(&check, &[0x1080, 0, 0x1089], &[], &[0xe9, 0x84, 0xff, 0xff, 0xff]);
+        assert_eq!(switch, (vec![0x1080], 1));
+    }
+
+    #[test]
+    fn a_visual_cpp_switch_that_lacks_a_case_says_so() {
+        let switch = |check: &[u8], look_up: &[u8], entries: &[u32], bytes: &[u8]| {
+            let load = [0x48, 0x63, 0xc1, 0x48, 0x8d, 0x15, 0xf0 - check.len() as u8, 0xef, 0xff, 0xff];
+            image_base_switch_and_case(&[check, &JA, &load, look_up, &JUMP].concat(), entries, bytes, &[])
+        };
+        // cmp ecx, 1; ja; movzx eax, byte [rdx + rax + 0x1180]: the second entry leads nowhere, which matters when a value takes it.
+        let bytes = |b: &[u8]| switch(&[0x83, 0xf9, 1], &[0x0f, 0xb6, 0x84, 0x02, 0x80, 0x11, 0, 0], &[0x1080, 0, 0x1082], b);
+        assert_eq!(bytes(&[0, 2]), (vec![0x1080, 0x1082], 0));
+        assert_eq!(bytes(&[0, 1]), (vec![0x1080], 1));
+        // cmp ecx, 2; ja: an entry that leads nowhere ends the table.
+        let plain = |entries: &[u32]| switch(&[0x83, 0xf9, 2], &[], entries, &[]);
+        assert_eq!(plain(&[0x1080, 0x1081, 0]), (vec![0x1080, 0x1081], 1));
+        assert_eq!(plain(&[0x1080, 0, 0x1082]), (vec![0x1080], 1));
+        // cmp ecx, 1023; ja and cmp ecx, 1024; ja: no more than 1024 entries are read.
+        let long = |last: u8, high: u8| switch(&[0x81, 0xf9, last, high, 0, 0], &[], &[0x1080; 1025], &[]);
+        assert_eq!((long(0xff, 3), long(0, 4)), ((vec![0x1080], 0), (vec![0x1080], 1)));
+    }
+
+    #[test]
+    fn a_case_behind_the_next_function_counts_when_the_number_of_cases_is_known() {
+        let entries = [0x1080, 0x1081, 0x10d0, 0];
+        let load = [0x48, 0x63, 0xc1, 0x48, 0x8d, 0x15, 0xed, 0xef, 0xff, 0xff];
+        // cmp ecx, 2; ja
+        let known = [&[0x83, 0xf9, 2], &JA[..], &load, &JUMP].concat();
+        assert_eq!(image_base_switch(&known, &entries, &[]), [0x1080, 0x1081, 0x10d0]);
+        // cmp ecx, 3; ja: the fourth entry leads nowhere, so this isn't the whole table.
+        let short = [&[0x83, 0xf9, 3], &JA[..], &load, &JUMP].concat();
+        assert_eq!(image_base_switch(&short, &entries, &[]), [0x1080, 0x1081]);
+        // Nine bytes of `nop` instead: the table may as well have been read past its end, so nothing says that a case is
+        // missing. But a far entry isn't the end.
+        let unknown = [&[0x90; 9][..], &load, &JUMP].concat();
+        assert_eq!(image_base_switch_and_case(&unknown, &entries, &[], &[]), (vec![0x1080, 0x1081], 0));
+        assert_eq!(image_base_switch(&unknown, &[0x1080, 0x10d0, 0x1081, 0], &[]), [0x1080, 0x1081]);
+    }
+
+    /// The pseudo-C had the other cases only, as if they were all.
+    #[test]
+    fn a_case_that_is_another_functions_entry_is_in_the_pseudo_c() {
+        // cmp ecx, 2; ja: two cases here, or one, or none, and the function at 0x10c0.
+        let code = [&[0x83, 0xf9, 2], &JA[..], &[0x48, 0x63, 0xc1, 0x48, 0x8d, 0x15, 0xed, 0xef, 0xff, 0xff], &JUMP].concat();
+        for entries in [[0x1080, 0x10c0, 0x1081], [0x1080, 0x10c0, 0x1080], [0x10c0; 3]] {
+            let (image, p) = image_base_program(&code, &entries, &[], &[]);
+            let c = crate::pseudo::lift(&image, &p, p.functions.get(&0x11000).unwrap(), &|_| None);
+            let (_, switch) = c.text.split_once("switch (rcx) {").unwrap_or_else(|| panic!("{}", c.text));
+            assert!(entries.iter().all(|t| switch.matches(&format!("case_{:x}:", t + 0x10000)).count() == 1), "{}", c.text);
+            assert!(switch.split_once("case_110c0:").unwrap().1.trim_start().starts_with("return sub_110c0(); /* tail call */\n"), "{}", c.text);
+            assert_eq!(c.calls, ["sub_110c0"]);
+        }
     }
 
     #[test]

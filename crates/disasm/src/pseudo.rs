@@ -1493,6 +1493,9 @@ enum Edge {
 struct Emitter<'a> {
     g: &'a Graph,
     code: &'a [BlockCode],
+    /// Per block, the cases of its `switch` that are another function's entry, with that one's name:
+    /// they have no block here.
+    elsewhere: &'a [Vec<(u64, String)>],
     emitted: Vec<bool>,
     lines: Vec<Line>,
     labels: BTreeSet<u64>,
@@ -1598,9 +1601,10 @@ impl Emitter<'_> {
             self.pending_label = Some(start);
         }
         let succs = self.g.succs.get(cur).cloned().unwrap_or_default();
+        let elsewhere = self.elsewhere.get(cur).map_or(&[][..], Vec::as_slice);
         match succs.as_slice() {
-            [] => None,
-            [s] => match self.edge(*s) {
+            [] if elsewhere.is_empty() => None,
+            [s] if elsewhere.is_empty() => match self.edge(*s) {
                 Edge::Continue => {
                     self.push(indent, "continue;");
                     None
@@ -1642,6 +1646,10 @@ impl Emitter<'_> {
                                 }
                             }
                         }
+                    }
+                    for (at, name) in elsewhere {
+                        self.push(indent + 1, format!("case_{at:x}:"));
+                        self.push(indent + 2, format!("return {name}(); /* tail call */"));
                     }
                     self.push(indent, "}");
                     return self.g.ipdom.get(cur).copied().flatten().filter(|j| !self.emitted.get(*j).copied().unwrap_or(true));
@@ -1891,6 +1899,16 @@ pub fn lift(img: &Image, prog: &Program, f: &Function, names: &dyn Fn(u64) -> Op
             lifter.block(v, edge, stack_is_frame, &carried)
         })
         .collect();
+    let elsewhere: Vec<Vec<(u64, String)>> = f
+        .blocks
+        .iter()
+        .map(|b| {
+            let entries = b.succs.iter().filter(|s| f.tail_calls.contains(s));
+            entries.map(|&s| (s, lifter.addr_name(s).unwrap_or_else(|| format!("sub_{s:x}")))).collect()
+        })
+        .collect();
+    let room = 512usize.saturating_sub(lifter.calls.len());
+    lifter.calls.extend(elsewhere.iter().flatten().take(room).map(|(_, name)| name.clone()));
     let structured_ok = n <= MAX_STRUCTURED_BLOCKS;
     let graph = if structured_ok {
         build_graph(f)
@@ -1900,6 +1918,7 @@ pub fn lift(img: &Image, prog: &Program, f: &Function, names: &dyn Fn(u64) -> Op
     let mut emitter = Emitter {
         g: &graph,
         code: &codes,
+        elsewhere: &elsewhere,
         emitted: vec![false; n],
         lines: Vec::new(),
         labels: BTreeSet::new(),
