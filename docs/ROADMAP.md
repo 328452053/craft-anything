@@ -4283,6 +4283,10 @@ Owner: open · Status: in progress
       — claimed: Chr0mium24, branch bugfix/r3.12-swift-demangle-prop-wrapper
 - [x] Require a complete Cargo package version before a registry or vendor path becomes Rust dependency evidence.
       — claimed: Afloat16, branch bugfix/r3.12-rust-dependency-versions
+- [x] The crate list of a Rust binary (`native_rust_binary_show`, `symbols.crates`) holds crates
+      only. A method on a type without a crate gave rows such as `u8 as t` and `char>`: `<u8 as
+      t::Go>::go` counts for `t` now, the crate with the `impl`.
+      — claimed: haranishi, branch bugfix/r3.12-rust-crates-of-impls
 - [x] Swift symbols name the right generic parameter in an associated type. `Qy` numbers its
       parameter the way `q` does (`Qy_` is the second parameter `B`, `Qy0_` the third), but the
       demangler read `Qy_` as `A`, so `Swift.Zip2Sequence.Iterator.next()` returned
