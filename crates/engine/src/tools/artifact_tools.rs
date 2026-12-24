@@ -803,8 +803,10 @@ fn inventory_path_unlisted(path: &Path, limits: InvLimits, cancel: &CancelToken)
                     inv.inv.truncated |= walked.truncated;
                     unlisted.extend(walked.unlisted.into_iter().map(|(rel, e)| (format!("{name}.unpacked/{rel}"), e)));
                     for f in walked.files.iter().take(limits.max_entries) {
-                        if let Ok(b) = std::fs::read(&f.abs) {
-                            inv.add_file(&format!("{name}.unpacked/{}", f.rel), &b, 0).map_err(|_| ToolError::cancelled())?;
+                        let shown = format!("{name}.unpacked/{}", f.rel);
+                        match std::fs::read(&f.abs) {
+                            Ok(b) => inv.add_file(&shown, &b, 0).map_err(|_| ToolError::cancelled())?,
+                            Err(e) => inv.add_marker(&shown, "unread", 0, Some(e.to_string())),
                         }
                     }
                 }
@@ -1397,6 +1399,22 @@ mod tests {
         assert_eq!(std::fs::read_to_string(out.join("main.js")).unwrap(), fx::MAIN_JS);
         assert_eq!(x["result"]["files_written"], 5);
         std::fs::remove_dir_all(out).unwrap();
+    }
+
+    /// A file kept beside an ASAR that couldn't be read was left out of the list.
+    #[test]
+    fn a_file_beside_an_asar_that_cant_be_read_is_listed_as_unread() {
+        let dir = tempfile::tempdir().unwrap();
+        let (asar, beside) = (dir.path().join("app.asar"), dir.path().join("app.asar.unpacked/native.node"));
+        std::fs::write(&asar, fx::asar(&[("main.js", b"1")])).unwrap();
+        std::fs::create_dir_all(beside.parent().unwrap()).unwrap();
+        std::fs::write(&beside, b"native").unwrap();
+        let Some(closed) = walk_testing::close(&beside) else { return };
+        let listed = call(&Engine::new(crate::testing::session()), "core_archive_show", json!({"path": asar}));
+        drop(closed);
+        let listed = listed.unwrap();
+        let entry = listed["result"]["entries"].as_array().unwrap().iter().find(|e| e["path"] == "app.asar.unpacked/native.node");
+        assert!(entry.is_some_and(|e| e["kind"] == "unread" && e.to_string().contains("os error")), "{listed}");
     }
 
     #[test]

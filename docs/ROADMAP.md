@@ -3599,6 +3599,13 @@ Owner: open · Status: in progress
       cases are tested (the unreadable file through `walk_testing::close`, now also for a file; run
       on macOS only, the Windows path is untried)
       — claimed: mansur-akhmadi, branch bugfix/r3.11-reconstruction-check-cut-coverage
+- [x] Files that could not be read were left out without a word: a wrong path in `source_paths` of
+      `js_app_map`, with an answer said to be complete, the source map beside a script, a file
+      missing beside an ASAR, a locked file in `app_source_import`, in the source folder of
+      `js_source_bundle_compare` and beside an ASAR in `core_archive_show`. A path that was given
+      is now an error, as the path of the app itself is; the others are named with the reason, and
+      an app map or a comparison without them is partial
+      — claimed: haranishi, branch bugfix/r3.11-name-files-that-cannot-be-read
 - [x] `managed_reconstruction_check` caps actual source reads with the regular-file reader: a
       single file gets 64 MiB, and each directory file gets only the remaining aggregate budget,
       even if it grows after inventory or during the read. A size refusal stops reading and keeps

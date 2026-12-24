@@ -1,7 +1,7 @@
 //! JavaScript applications: static analysis of Electron apps (ASAR or unpacked), web bundles and
 //! Node packages into an application graph, and reconciling that graph with runtime captures.
 
-use super::artifact_tools::{WALK_CUT_NOTE, WalkOptions, abs_path, env, is_path_input, read_capped, resolve_evidence_input, walk_dir};
+use super::artifact_tools::{WALK_CUT_NOTE, WalkOptions, abs_path, env, is_path_input, read_capped, resolve_evidence_input, unread_files_note, walk_dir};
 use crate::tool::{Ctx, Effects, Requires, ToolOutput, ToolSpec, Toolset, parse_params, schema_of};
 use craft_anything_analysis::js_app::{AppFile, AppGraph, AppInput, AppOptions, analyze_application, in_node_modules, is_script};
 use craft_anything_analysis::js_trace::{RuntimeScript, reconcile, runtime_scripts_from};
@@ -169,6 +169,17 @@ impl Budget {
     }
 }
 
+/// Read a file an ASAR keeps beside itself, or say why it can't be. Its size there is only the
+/// archive's word for it.
+fn read_unpacked(root: &std::path::Path, name: &str, max: u64) -> Result<Vec<u8>, String> {
+    let file = super::artifact_tools::safe_components(name)?.iter().fold(root.to_path_buf(), |dir, part| dir.join(part));
+    match std::fs::symlink_metadata(&file) {
+        Ok(m) if !m.is_file() => Err("not a regular file".into()),
+        Ok(_) => read_capped(&file, max).map_err(|e| e.message),
+        Err(e) => Err(e.to_string()),
+    }
+}
+
 /// Read an input into files for the analyser. Returns the input, its subject, integrity problems
 /// and the folders that couldn't be listed as (path, reason), plus whether a listing was cut short.
 #[allow(clippy::type_complexity)]
@@ -180,6 +191,7 @@ pub(crate) fn load_app_input(ctx: &Ctx<'_>, p: &AnalyzeParams) -> Result<(AppInp
     let mut input = AppInput { label: label.clone(), ..Default::default() };
     let mut integrity = Vec::new();
     let mut unlisted = Vec::new();
+    let mut unread = Vec::new();
     let mut listing_truncated = false;
     let format = match p.format {
         InputFormat::Auto if meta.is_dir() => InputFormat::Directory,
@@ -241,7 +253,7 @@ pub(crate) fn load_app_input(ctx: &Ctx<'_>, p: &AnalyzeParams) -> Result<(AppInp
                 if wanted(&f.rel, p.include_node_modules) && budget.admit(f.size) {
                     match std::fs::read(&f.abs) {
                         Ok(b) => input.files.push(AppFile { path: f.rel.clone(), bytes: b }),
-                        Err(e) => input.notes.push(format!("{}: {e}", f.rel)),
+                        Err(e) => unread.push((f.rel.clone(), e.to_string())),
                     }
                 }
             }
@@ -272,12 +284,16 @@ pub(crate) fn load_app_input(ctx: &Ctx<'_>, p: &AnalyzeParams) -> Result<(AppInp
                     continue;
                 }
                 if e.unpacked {
-                    if let Ok(comps) = super::artifact_tools::safe_components(&e.path) {
-                        let src = comps.iter().fold(unpacked_root.clone(), |acc, c| acc.join(c));
-                        if std::fs::symlink_metadata(&src).is_ok_and(|m| m.is_file())
-                            && let Ok(b) = std::fs::read(&src)
-                        {
+                    // The total counts the file as it is, not as long as the archive says.
+                    let others = budget.bytes.saturating_sub(e.size);
+                    match read_unpacked(&unpacked_root, &e.path, p.max_file_bytes.min(p.max_total_bytes.saturating_sub(others))) {
+                        Ok(b) => {
+                            budget.bytes = others.saturating_add(b.len() as u64);
                             input.files.push(AppFile { path: e.path.clone(), bytes: b });
+                        }
+                        Err(why) => {
+                            budget.bytes = others;
+                            unread.push((e.path.clone(), why));
                         }
                     }
                     continue;
@@ -331,14 +347,16 @@ pub(crate) fn load_app_input(ctx: &Ctx<'_>, p: &AnalyzeParams) -> Result<(AppInp
             subject = Subject { kind: "script".into(), sha256: Some(sha256_hex(&bytes)), name: Some(label.clone()) };
             input.listing.push((label.clone(), bytes.len() as u64));
             // A sibling source map is worth reading.
-            let map = path.with_file_name(format!("{label}.map"));
+            let map_name = format!("{label}.map");
+            let map = path.with_file_name(&map_name);
             if let Ok(m) = std::fs::symlink_metadata(&map)
                 && m.is_file()
-                && m.len() <= p.max_file_bytes
-                && let Ok(mb) = std::fs::read(&map)
             {
-                input.listing.push((format!("{label}.map"), mb.len() as u64));
-                input.files.push(AppFile { path: format!("{label}.map"), bytes: mb });
+                input.listing.push((map_name.clone(), m.len()));
+                match read_capped(&map, p.max_file_bytes) {
+                    Ok(mb) => input.files.push(AppFile { path: map_name, bytes: mb }),
+                    Err(e) => unread.push((map_name, e.message)),
+                }
             }
             input.files.push(AppFile { path: label, bytes });
         }
@@ -361,18 +379,20 @@ pub(crate) fn load_app_input(ctx: &Ctx<'_>, p: &AnalyzeParams) -> Result<(AppInp
             for f in &walked.files {
                 let rel = format!("{base}/{}", f.rel);
                 input.listing.push((rel.clone(), f.size));
-                if wanted(&rel, p.include_node_modules)
-                    && budget.admit(f.size)
-                    && let Ok(b) = std::fs::read(&f.abs)
-                {
-                    input.files.push(AppFile { path: rel, bytes: b });
+                if wanted(&rel, p.include_node_modules) && budget.admit(f.size) {
+                    match std::fs::read(&f.abs) {
+                        Ok(b) => input.files.push(AppFile { path: rel, bytes: b }),
+                        Err(e) => unread.push((rel, e.to_string())),
+                    }
                 }
             }
-        } else if let Ok(b) = read_capped(&ep, p.max_file_bytes) {
+        } else {
+            let b = read_capped(&ep, p.max_file_bytes)?;
             input.listing.push((base.clone(), b.len() as u64));
             input.files.push(AppFile { path: base, bytes: b });
         }
     }
+    input.notes.extend(unread_files_note(&unread));
     if budget.skipped > 0 {
         input.notes.push(format!("{} file(s) were listed but not read because of the size or count limits", budget.skipped));
     }
@@ -792,6 +812,61 @@ mod tests {
         let forced = call(&e, "js_app_map", json!({"input_path": main, "format": "directory"}));
         assert!(forced.is_err(), "a regular file read as a folder is an error: {forced:?}");
         assert_eq!(call(&e, "js_app_map", json!({"input_path": bundle})).unwrap()["result"], readable["result"]);
+    }
+
+    /// A source path with a typo, a file missing beside an ASAR and one without permission in an
+    /// extra folder made a smaller graph without a word.
+    #[test]
+    fn a_file_that_cant_be_read_is_said() {
+        use super::super::artifact_tools::walk_testing::close;
+        let dir = tempfile::tempdir().unwrap();
+        let write = |rel: &str, bytes: &[u8]| {
+            let path = dir.path().join(rel);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(&path, bytes).unwrap();
+            path
+        };
+        let (main, extra) = (write("main.js", b"console.log('main');\n"), write("extras/extra.js", b"console.log('extra');\n"));
+        let e = Engine::new(crate::testing::session());
+        let missing = call(&e, "js_app_map", json!({"input_path": main, "source_paths": [dir.path().join("extars.js")]})).unwrap_err();
+        assert!(missing.message.contains("extars.js"), "{}", missing.message);
+
+        let said = |v: &Value, name: &str| {
+            assert_eq!(v["coverage"]["status"], "partial", "{v}");
+            v["limitations"].as_array().unwrap().iter().any(|l| l["message"].as_str().unwrap().contains(&format!("{name} (")))
+        };
+        // Two files are kept beside the archive: this text is as long as the offsets it replaces.
+        let small = b"exports.bridge = 1;\n";
+        let mut asar = fx::asar(&[("main.js", &[b' '; 1000]), ("native/bridge.js", small), ("native/next.js", small)]);
+        for offset in [br#""offset":"1000""#, br#""offset":"1020""#] {
+            let at = asar.windows(15).position(|w| w == offset).unwrap();
+            asar[at..at + 15].copy_from_slice(br#""unpacked":true"#);
+        }
+        let asar = write("app.asar", &asar);
+        assert!(said(&call(&e, "js_app_map", json!({"input_path": asar})).unwrap(), "native/bridge.js"));
+        // Both are longer than the archive says.
+        for (name, long) in [("bridge", 1400), ("next", 1290)] {
+            write(&format!("app.asar.unpacked/native/{name}.js"), &vec![b' '; long]);
+        }
+        assert!(said(&call(&e, "js_app_map", json!({"input_path": asar, "max_file_bytes": 1350})).unwrap(), "native/bridge.js"));
+        assert!(said(&call(&e, "js_app_map", json!({"input_path": asar, "max_total_bytes": 3500})).unwrap(), "native/next.js"));
+        // One that doesn't fit takes no room from the next.
+        let tight = call(&e, "js_app_map", json!({"input_path": asar, "max_total_bytes": 2300})).unwrap();
+        assert!(said(&tight, "native/bridge.js") && !said(&tight, "native/next.js"), "{tight}");
+        assert_eq!(call(&e, "js_app_map", json!({"input_path": asar})).unwrap()["coverage"]["status"], "complete");
+        // The source map beside a script.
+        write("main.js.map", &[b' '; 60]);
+        assert!(said(&call(&e, "js_app_map", json!({"input_path": main, "max_file_bytes": 50})).unwrap(), "main.js.map"));
+        std::fs::remove_file(dir.path().join("main.js.map")).unwrap();
+
+        let Some(closed) = close(&extra) else { return };
+        let inside = call(&e, "js_app_map", json!({"input_path": main, "source_paths": [dir.path().join("extras")]}));
+        let named = call(&e, "js_app_map", json!({"input_path": main, "source_paths": [extra]}));
+        let itself = call(&e, "js_app_map", json!({"input_path": dir.path().join("extras")}));
+        drop(closed);
+        assert!(said(&itself.unwrap(), "extra.js"));
+        assert!(said(&inside.unwrap(), "extras/extra.js"));
+        assert!(named.unwrap_err().message.contains("extra.js"));
     }
 
     /// A graph cut by its edge cap is partial, with the cap named.

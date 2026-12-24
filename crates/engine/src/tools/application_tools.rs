@@ -455,6 +455,7 @@ fn source_graph_from_path(ctx: &Ctx<'_>, p: &ImportSourceParams) -> Result<Walke
         &ctx.cancel,
     )?;
     let mut files = Vec::new();
+    let mut unread = Vec::new();
     let mut total = 0u64;
     let mut over = false;
     for f in &w.files {
@@ -465,16 +466,21 @@ fn source_graph_from_path(ctx: &Ctx<'_>, p: &ImportSourceParams) -> Result<Walke
             over = true;
             continue;
         }
-        if let Ok(b) = std::fs::read(&f.abs) {
-            total += b.len() as u64;
-            files.push((f.rel.clone(), b));
+        match std::fs::read(&f.abs) {
+            Ok(b) => {
+                total += b.len() as u64;
+                files.push((f.rel.clone(), b));
+            }
+            Err(e) => unread.push((f.rel.clone(), e.to_string())),
         }
     }
     let label = root.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
     let cancel = ctx.cancel.clone();
     let graph = build_source_graph(&label, &files, w.ignored, w.truncated || over, &craft_anything_js::Limits::default(), &move || cancel.is_cancelled())
         .map_err(|_| ToolError::cancelled())?;
-    Ok(WalkedSource { graph, skipped_gitignores: w.skipped_gitignores, walk_gaps: unlisted_limitation(&w.unlisted).into_iter().collect() })
+    let unread = super::artifact_tools::unread_files_note(&unread).map(|note| Limitation::new("unread_files", note));
+    let walk_gaps = unlisted_limitation(&w.unlisted).into_iter().chain(unread).collect();
+    Ok(WalkedSource { graph, skipped_gitignores: w.skipped_gitignores, walk_gaps })
 }
 
 fn app_source_import(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOutput, ToolError> {
@@ -493,7 +499,7 @@ fn app_source_import(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOutput, Too
     .confidence(Confidence::Observed)
     .authority(craft_anything_evidence::Authority::Reasoning)
     .coverage(Coverage {
-        status: if g.truncated { CoverageStatus::Partial } else { CoverageStatus::Complete },
+        status: if g.truncated || !walk_gaps.is_empty() { CoverageStatus::Partial } else { CoverageStatus::Complete },
         examined: Some(g.files.len() as u64),
         total: None,
         next_offset: None,
@@ -537,8 +543,7 @@ fn default_rows() -> usize {
 /// sections and the row cap into the evidence as uncertainty rather than absent sources.
 fn compare_source_to_bundle_tool(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOutput, ToolError> {
     let p: SourceBundleParams = parse_params(params)?;
-    let mut walk_gaps = Vec::new();
-    let (src, sid, skipped_gitignores) = if let Some(path) = is_path_input(&p.source) {
+    let (src, sid, skipped_gitignores, walk_gaps) = if let Some(path) = is_path_input(&p.source) {
         let ip = ImportSourceParams {
             path: path.into(),
             respect_gitignore: true,
@@ -547,14 +552,14 @@ fn compare_source_to_bundle_tool(ctx: &mut Ctx<'_>, params: Value) -> Result<Too
             max_file_bytes: default_src_file_bytes(),
             max_total_bytes: default_src_total(),
         };
-        let WalkedSource { graph, skipped_gitignores, walk_gaps: gaps } = source_graph_from_path(ctx, &ip)?;
-        walk_gaps = gaps;
-        (graph, None, skipped_gitignores)
+        let WalkedSource { graph, skipped_gitignores, walk_gaps } = source_graph_from_path(ctx, &ip)?;
+        (graph, None, skipped_gitignores, walk_gaps)
     } else {
         let ev = resolve_evidence_input(ctx, &p.source, &["app_source_import"])?;
         let g: SourceGraph =
             serde_json::from_value(ev.result.clone()).map_err(|e| ToolError::invalid(format!("evidence {} has no source graph: {e}", ev.id)))?;
-        (g, Some(ev.id), Vec::new())
+        let walk_gaps: Vec<Limitation> = ev.limitations.iter().filter(|l| matches!(l.code.as_str(), "unlisted_folders" | "unread_files")).cloned().collect();
+        (g, Some(ev.id), Vec::new(), walk_gaps)
     };
     let (app, aid) = load_graph(ctx, &p.application)?;
     let max_rows = p.max_rows.clamp(1, 100_000);
@@ -618,7 +623,7 @@ fn compare_source_to_bundle_tool(ctx: &mut Ctx<'_>, params: Value) -> Result<Too
     if let Some(l) = skipped_gitignores_limitation(&skipped_gitignores) {
         b = b.limitation(l);
     }
-    // A source folder read on the spot: what its walk couldn't list was never compared.
+    // What the walk of the source folder couldn't list or read was never compared.
     if !walk_gaps.is_empty() {
         b = b.coverage(Coverage { status: CoverageStatus::Partial, ..Default::default() });
     }
@@ -1101,6 +1106,29 @@ mod tests {
         assert_names_unlisted(&import, "closed");
         assert_names_unlisted(&comparison, "closed");
         assert_eq!(comparison["result"]["summary"]["source_scripts"], 1, "{comparison}");
+    }
+
+    /// A source file that couldn't be read was left out of an import said to be complete, and of a
+    /// comparison without a word.
+    #[test]
+    fn a_source_file_that_cant_be_read_is_named_with_its_reason() {
+        use super::super::artifact_tools::walk_testing::close;
+        let dir = tempfile::tempdir().unwrap();
+        let (src, dist) = (dir.path().join("reference"), dir.path().join("dist"));
+        fx::write_files(&src, &[("src/kept.js", "exports.kept = 1;".to_string()), ("src/closed.js", "exports.closed = 1;".to_string())]).unwrap();
+        fx::write_files(&dist, &[("main.js", "console.log(1);\n".to_string())]).unwrap();
+        let e = Engine::new(crate::testing::session());
+        let Some(closed) = close(&src.join("src/closed.js")) else { return };
+        let import = call(&e, "app_source_import", json!({"path": src}));
+        let comparison = call(&e, "js_source_bundle_compare", json!({"source": src, "application": dist}));
+        drop(closed);
+        let import = import.unwrap();
+        let later = call(&e, "js_source_bundle_compare", json!({"source": import, "application": dist}));
+        for evidence in [import, comparison.unwrap(), later.unwrap()] {
+            assert_eq!(evidence["coverage"]["status"], "partial", "{evidence}");
+            let unread = evidence["limitations"].as_array().unwrap().iter().find(|l| l["code"] == "unread_files");
+            assert!(unread.is_some_and(|l| l["message"].as_str().unwrap().contains("src/closed.js (")), "{evidence}");
+        }
     }
 
     #[test]
