@@ -196,7 +196,7 @@ pub fn feed(app: &mut CraftApp, ctx: &egui::Context, input: &mut egui::RawInput)
         }
     }
     let command = command_held(ctx, input);
-    insert(&mut input.events, &edits, command, clipboard_text);
+    insert(input, &edits, command, clipboard_text);
 }
 
 /// Cmd was held for the frame about to start: a shortcut, not the mouse, picked the item. The last
@@ -207,11 +207,11 @@ fn command_held(ctx: &egui::Context, input: &egui::RawInput) -> bool {
 }
 
 /// Puts what `edits`' shortcuts send through egui-winit ahead of the frame's events, in the order
-/// they were picked. The menu takes a shortcut's press, but its release still reaches egui and may
-/// be queued already: a Cmd+V release seen before the paste reads as a pasted picture
+/// they were picked. The menu takes a shortcut's press. Its release reached egui before 0.37, and
+/// may have been queued already: a Cmd+V release seen before the paste reads as a pasted picture
 /// ([`crate::paste`]). With Cmd up (`command`), Paste was picked with the mouse and no release
-/// follows it, so one is added: else the next Cmd+V of a picture would read as this text paste's.
-fn insert(events: &mut Vec<egui::Event>, edits: &[Edit], command: bool, clipboard: impl Fn() -> Option<String>) {
+/// follows it, so one is added: else the next Cmd+V's would read as this text paste's.
+fn insert(input: &mut egui::RawInput, edits: &[Edit], command: bool, clipboard: impl Fn() -> Option<String>) {
     let cmd = egui::Modifiers::MAC_CMD | egui::Modifiers::COMMAND;
     let key = |key, modifiers| [true, false].map(|pressed| egui::Event::Key { key, physical_key: None, pressed, repeat: false, modifiers }).to_vec();
     let mut sent = Vec::new();
@@ -222,18 +222,22 @@ fn insert(events: &mut Vec<egui::Event>, edits: &[Edit], command: bool, clipboar
             Edit::SelectAll => sent.extend(key(egui::Key::A, cmd)),
             Edit::Cut => sent.push(egui::Event::Cut),
             Edit::Copy => sent.push(egui::Event::Copy),
-            // Like egui-winit: no text on the clipboard, nothing pasted.
             Edit::Paste => {
                 if let Some(text) = clipboard().map(|t| t.replace("\r\n", "\n")).filter(|t| !t.is_empty()) {
                     sent.push(egui::Event::Paste(text));
                     if !command {
                         sent.push(egui::Event::Key { key: egui::Key::V, physical_key: None, pressed: false, repeat: false, modifiers: egui::Modifiers::NONE });
                     }
+                } else if input.focused {
+                    // Like egui-winit: no text, so its picture. Empty here, since the clipboard is
+                    // read on a worker, which says so when it holds none ([`crate::paste`]). Not
+                    // with another of the app's windows in front: this one's boxes weren't meant.
+                    sent.push(egui::Event::PasteImage(Default::default()));
                 }
             }
         }
     }
-    events.splice(0..0, sent);
+    input.events.splice(0..0, sent);
 }
 
 /// The clipboard's text; `None` when it holds none or can't be read.
@@ -314,7 +318,7 @@ mod tests {
 
     /// Picks `edits` in one frame, by their shortcuts (`command` held) or the mouse.
     fn picks(h: &mut egui_kittest::Harness<'static, (String, usize)>, edits: &[Edit], command: bool, clipboard: Option<&str>) -> Option<String> {
-        insert(&mut h.input_mut().events, edits, command, || clipboard.map(str::to_owned));
+        insert(h.input_mut(), edits, command, || clipboard.map(str::to_owned));
         h.step();
         let copied = h.output().platform_output.commands.iter().find_map(|c| match c {
             egui::OutputCommand::CopyText(t) => Some(t.clone()),
@@ -361,12 +365,32 @@ mod tests {
         let mut h = text_box("");
         pick(&mut h, Edit::Paste, Some("hi"));
         assert_eq!(h.state().0, "hi");
-        // Cmd+V with only a picture on the clipboard: the menu pastes no text, the release follows.
+        // Cmd+V with only a picture on the clipboard, and a release after it, as before egui 0.37.
         picks(&mut h, &[Edit::Paste], true, None);
         let release = egui::Event::Key { key: egui::Key::V, physical_key: None, pressed: false, repeat: false, modifiers: egui::Modifiers::COMMAND };
         h.input_mut().events.push(release);
         h.run();
         assert_eq!(h.state().1, 1, "the picture is looked for");
+    }
+
+    /// #847: with only a picture on the clipboard, Paste asks for it by mouse as by Cmd+V, and an
+    /// earlier copy or text paste, which no key release follows, doesn't stand in its way.
+    #[test]
+    fn pasting_with_no_text_on_the_clipboard_asks_for_its_picture() {
+        for command in [false, true] {
+            let mut h = text_box("note");
+            picks(&mut h, &[Edit::Copy], command, None);
+            picks(&mut h, &[Edit::Paste], command, None);
+            assert_eq!(h.state(), &("note".to_owned(), 1), "after a copy, command: {command}");
+            picks(&mut h, &[Edit::Paste], command, Some("hi"));
+            assert_eq!(h.state().1, 1, "text is only typed, command: {command}");
+            picks(&mut h, &[Edit::Paste], command, None);
+            assert_eq!(h.state().1, 2, "after a text paste, command: {command}");
+            // The activity log's window is in front: the box behind it isn't where it goes.
+            h.input_mut().focused = false;
+            picks(&mut h, &[Edit::Paste], command, None);
+            assert_eq!(h.state().1, 2, "in another window, command: {command}");
+        }
     }
 
     /// Cmd and the Paste shortcut can both arrive between two frames, while the last frame saw no
@@ -378,7 +402,7 @@ mod tests {
         let cmd = egui::Modifiers::MAC_CMD | egui::Modifiers::COMMAND;
         h.input_mut().events.push(egui::Event::ModifiersChanged(cmd));
         let command = command_held(&h.ctx, h.input());
-        insert(&mut h.input_mut().events, &[Edit::Paste], command, || Some("hi".to_owned()));
+        insert(h.input_mut(), &[Edit::Paste], command, || Some("hi".to_owned()));
         h.step();
         let release = egui::Event::Key { key: egui::Key::V, physical_key: None, pressed: false, repeat: false, modifiers: cmd };
         h.input_mut().events.push(release);
@@ -396,7 +420,7 @@ mod tests {
         let release = egui::Event::Key { key: egui::Key::V, physical_key: None, pressed: false, repeat: false, modifiers: cmd };
         h.input_mut().events.extend([egui::Event::ModifiersChanged(cmd), release, egui::Event::ModifiersChanged(egui::Modifiers::NONE)]);
         let command = command_held(&h.ctx, h.input());
-        insert(&mut h.input_mut().events, &[Edit::Paste], command, || Some("hi".to_owned()));
+        insert(h.input_mut(), &[Edit::Paste], command, || Some("hi".to_owned()));
         h.run();
         assert_eq!(h.state().0, "hi");
         assert_eq!(h.state().1, 0, "no picture is looked for");

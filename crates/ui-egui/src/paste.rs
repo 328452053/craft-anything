@@ -1,9 +1,11 @@
-//! Pictures pasted with Ctrl+V (Cmd+V on a Mac) into a prompt box that takes attachments.
+//! Pictures pasted with Ctrl+V (Cmd+V on a Mac), or with Paste in a menu, into a prompt box that
+//! takes attachments.
 //!
-//! egui-winit turns the paste shortcut (Ctrl+V, Shift+Insert on Windows, a Paste key) into a text
-//! paste and drops the press when the clipboard holds no text, so a copied screenshot never reaches
-//! egui. The key's release still does: one released with no press egui saw, and no text pasted, is
-//! a paste of something that isn't text.
+//! egui-winit answers the paste shortcut (Ctrl+V, Shift+Insert on Windows, a Paste key) and a
+//! menu's Paste with the clipboard's text, else with its picture as [`egui::Event::PasteImage`],
+//! which text boxes leave alone. Since egui 0.37 that is all it sends: the shortcut's press and its
+//! release both stay with egui-winit. Before, the release came through and no picture did, so one
+//! released with no press egui saw, and nothing pasted, is a paste of something that isn't text too.
 //! The clipboard is then read on a worker ([`read_pictures`]): copied picture files are attached
 //! as they are, and a copied image is saved as a PNG first.
 
@@ -18,8 +20,8 @@ struct Watch {
     /// A paste key went down where egui saw it (typing a "v"), or egui-winit made it a copy or a
     /// cut (Ctrl+Insert): its release is no paste.
     down: bool,
-    /// Text was pasted since: the clipboard's text was the paste.
-    text_pasted: bool,
+    /// The clipboard's text or picture was pasted since: the key's release is no paste of its own.
+    pasted: bool,
     /// Ctrl (Cmd on a Mac) was held since the last paste key came up: a V released after another
     /// program's shortcut (Win+V, the clipboard history) isn't a paste.
     command: bool,
@@ -33,25 +35,26 @@ struct Watch {
 const PASTE_KEYS: [egui::Key; 3] = [egui::Key::V, egui::Key::Insert, egui::Key::Paste];
 
 /// What `events` mean, after `before`, with `held` the modifiers this pass: a paste of something
-/// other than text happened when a paste key came up after its shortcut's modifier was held,
-/// without egui having seen the key go down or seen any text pasted.
+/// other than text happened when egui-winit sent a picture, or when a paste key came up after its
+/// shortcut's modifier was held, without egui having seen the key go down or anything pasted.
 fn step(before: Watch, events: &[egui::Event], held: egui::Modifiers) -> Watch {
     let mut w = Watch { wanted: false, ..before };
     w.command |= held.command;
     w.shift |= held.shift;
-    let fresh = |w: &mut Watch| (w.down, w.text_pasted, w.command, w.shift) = (false, false, false, false);
+    let fresh = |w: &mut Watch| (w.down, w.pasted, w.command, w.shift) = (false, false, false, false);
     for e in events {
         match e {
             egui::Event::Key { key, pressed: true, .. } if PASTE_KEYS.contains(key) => w.down = true,
             egui::Event::Copy | egui::Event::Cut => w.down = true,
-            egui::Event::Paste(_) => w.text_pasted = true,
+            egui::Event::Paste(_) => w.pasted = true,
+            egui::Event::PasteImage(_) => (w.wanted, w.pasted) = (true, true),
             egui::Event::Key { key, pressed: false, modifiers, .. } if PASTE_KEYS.contains(key) => {
                 let shortcut = match key {
                     egui::Key::V => w.command || modifiers.command,
                     egui::Key::Insert => (w.shift || modifiers.shift) && !modifiers.command,
                     _ => true,
                 };
-                w.wanted |= shortcut && !w.down && !w.text_pasted;
+                w.wanted |= shortcut && !w.down && !w.pasted;
                 fresh(&mut w);
             }
             egui::Event::Key { modifiers, .. } => {
@@ -66,9 +69,9 @@ fn step(before: Watch, events: &[egui::Event], held: egui::Modifiers) -> Watch {
     w
 }
 
-/// The paste shortcut was used this pass with something other than text on the clipboard
-/// (maybe a picture). The same answer for every call in a pass; call it on every pass a box that
-/// takes pictures shows, so no key's press or release is missed.
+/// Something other than text was pasted this pass (maybe a picture), by its shortcut or a menu.
+/// The same answer for every call in a pass; call it on every pass a box that takes pictures
+/// shows, so no key's press or release is missed.
 pub fn picture_wanted(ctx: &egui::Context) -> bool {
     let id = egui::Id::unique("paste-watch");
     let pass = ctx.cumulative_pass_nr();
@@ -151,7 +154,7 @@ mod tests {
 
     #[test]
     fn a_paste_without_text_shows_as_a_v_released_that_never_went_down() {
-        // A picture on the clipboard: egui-winit swallows the press, the release comes through.
+        // A picture on the clipboard: egui-winit before 0.37 swallowed the press only.
         assert!(step(Watch::default(), &[key(false)], NONE).wanted);
         // Typing a "v": egui sees both.
         let down = step(Watch::default(), &[key(true)], NONE);
@@ -184,10 +187,32 @@ mod tests {
         assert!(step(Watch::default(), &[key_with(egui::Key::Paste, false, NONE)], NONE).wanted);
     }
 
-    /// A prompt box shown each frame; `.1` counts the frames it asked for a pasted picture.
+    /// A copied picture, as egui-winit hands it over.
+    fn picture() -> egui::Event {
+        egui::Event::PasteImage(std::sync::Arc::new(egui::ColorImage::filled([1, 1], egui::Color32::RED)))
+    }
+
+    /// egui 0.37 sends no release after a shortcut it took, so nothing ends an earlier copy, cut or
+    /// text paste before the picture comes.
+    #[test]
+    fn a_pasted_picture_counts_once_whatever_was_copied_or_pasted_before() {
+        for before in [vec![], vec![egui::Event::Copy], vec![egui::Event::Cut], vec![egui::Event::Paste("hi".into())]] {
+            let earlier = step(Watch::default(), &before, egui::Modifiers::COMMAND);
+            assert!(!earlier.wanted, "{before:?}");
+            let pasted = step(earlier, &[picture()], egui::Modifiers::COMMAND);
+            assert!(pasted.wanted, "after {before:?}");
+            assert!(!step(pasted, &[], egui::Modifiers::COMMAND).wanted, "after {before:?}");
+            assert!(!step(pasted, &[key(false)], egui::Modifiers::COMMAND).wanted, "nor by a release, after {before:?}");
+        }
+    }
+
+    /// A prompt box shown each frame, under a field that takes no pictures and with the right-click
+    /// menu; `.1` counts the frames it asked for a pasted picture.
     fn prompt_box(attach: bool) -> egui_kittest::Harness<'static, (String, usize)> {
+        let mut field = String::new();
         egui_kittest::Harness::new_ui_state(
             move |ui, (text, pastes): &mut (String, usize)| {
+                crate::widgets::named(ui.text_edit_singleline(&mut field), "API key");
                 let b = crate::prompt_box::PromptBox {
                     name: "Ask for a change",
                     hint: String::new(),
@@ -206,9 +231,35 @@ mod tests {
                 if crate::prompt_box::show(ui, text, &[], b).paste {
                     *pastes += 1;
                 }
+                crate::widgets::text_box_menu(ui.ctx());
             },
             (String::new(), 0),
         )
+    }
+
+    /// The window answers both the shortcut and the menu's Paste with the picture itself. It goes to
+    /// the box the person was in, if that one takes pictures.
+    #[test]
+    fn a_picture_pasted_by_shortcut_or_right_click_goes_to_the_prompt_box_it_was_meant_for() {
+        for (on, attach, pastes) in [("Ask for a change", true, 1), ("Ask for a change", false, 0), ("API key", true, 0)] {
+            for menu in [false, true] {
+                let mut h = prompt_box(attach);
+                h.run();
+                if menu {
+                    h.get_by_label(on).click_secondary();
+                    h.run();
+                    h.get_by_label("Paste").click();
+                    h.run();
+                    assert_eq!(h.state().1, 0, "the window hasn't answered yet");
+                } else {
+                    h.get_by_label(on).focus();
+                    h.run();
+                }
+                h.event(picture());
+                h.run();
+                assert_eq!(h.state(), &(String::new(), pastes), "pasted in {on}, attach: {attach}, menu: {menu}");
+            }
+        }
     }
 
     #[test]
@@ -217,7 +268,8 @@ mod tests {
             let mut h = prompt_box(attach);
             h.get_by_label("Ask for a change").focus();
             h.run();
-            // What egui-winit sends for Ctrl+V with a screenshot on the clipboard: the release only.
+            // What egui-winit before 0.37 sent for Ctrl+V with a screenshot on the clipboard: the
+            // release only.
             h.event_modifiers(key(false), egui::Modifiers::COMMAND);
             h.run();
             assert_eq!(h.state().1, usize::from(attach), "attach: {attach}");

@@ -2693,8 +2693,10 @@ Gaps found while using the app for real projects.
 - [x] macOS: an Edit menu (Undo, Cut, Copy, Paste, Select All). The keys work in text boxes, but
       the system's Edit items need the text box to answer them, so they'd show greyed out today
       — claimed: rmsff, branch feature/r2.9-edit-menu; PR #2245
-- [ ] macOS: Edit → Paste picked with the mouse pastes text only; a copied picture still pastes
-      into the prompt box with Cmd+V
+- [x] A copied picture goes into the prompt box again with Ctrl+V (Cmd+V on a Mac): since egui 0.37
+      it comes as an event of its own, which nothing read. Paste in the right-click menu, and on
+      macOS Edit → Paste picked with the mouse, which pasted text only, now do the same (#847)
+      — claimed: haranishi, branch bugfix/847-paste-pictures-again
 - [x] The Advanced console's prompt box starts tall enough to read what's typed (#942)
       — claimed: justinjohn0306, branch bugfix/942-console-input-height
 - [x] A French README (`README.fr.md`) translated from `README.md` and linked from the language
