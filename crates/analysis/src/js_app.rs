@@ -35,11 +35,13 @@ pub struct AppInput {
 pub struct AppOptions {
     pub limits: js::Limits,
     pub max_nodes: usize,
+    /// Analyse the scripts in `node_modules` folders too.
+    pub include_node_modules: bool,
 }
 
 impl Default for AppOptions {
     fn default() -> Self {
-        AppOptions { limits: js::Limits::default(), max_nodes: 25_000 }
+        AppOptions { limits: js::Limits::default(), max_nodes: 25_000, include_node_modules: false }
     }
 }
 
@@ -305,7 +307,7 @@ fn is_remote_load(target: &str) -> bool {
 }
 
 /// Whether `path` sits in a `node_modules` folder (a whole directory segment, not `my_node_modules`).
-fn in_node_modules(path: &str) -> bool {
+pub fn in_node_modules(path: &str) -> bool {
     path.rsplit_once('/').is_some_and(|(dir, _)| dir.split('/').any(|s| s == "node_modules"))
 }
 
@@ -376,7 +378,7 @@ impl<'a> Resolver<'a> {
     }
 
     /// The one app file whose path is `t` or ends with `/t`. Dependency files under
-    /// `node_modules/` and declaration files are never analysed as modules, so they never match.
+    /// `node_modules/` aren't the app's own and declaration files aren't modules: neither matches.
     fn unique_tail(&self, t: &str) -> TailMatch<'a> {
         if t.is_empty() {
             return TailMatch::None;
@@ -606,7 +608,7 @@ pub fn analyze_application(input: &AppInput, opts: &AppOptions, cancelled: &dyn 
         if i % 8 == 0 && cancelled() {
             return Err(Cancelled);
         }
-        if in_node_modules(&f.path) {
+        if in_node_modules(&f.path) && !opts.include_node_modules {
             continue;
         }
         if is_script(&f.path) {
@@ -636,6 +638,10 @@ pub fn analyze_application(input: &AppInput, opts: &AppOptions, cancelled: &dyn 
         }
     }
 
+    // The app's own modules come first, with the facts found in them: a cap cuts the dependencies'.
+    analysed.sort_by_key(|a| in_node_modules(&a.path));
+    let own_modules = analysed.partition_point(|a| !in_node_modules(&a.path));
+
     let mut b =
         Builder { nodes: Vec::new(), index: HashMap::new(), edges: BTreeSet::new(), max_nodes: opts.max_nodes.max(16), dropped_nodes: 0, dropped_edges: 0 };
     let pkg_node = g.package.as_ref().map(|p| {
@@ -645,11 +651,14 @@ pub fn analyze_application(input: &AppInput, opts: &AppOptions, cancelled: &dyn 
     let pkg_node = pkg_node.flatten();
 
     // Module nodes first (so they survive a node cap).
-    for a in &analysed {
-        let kind = if a.html.is_some() { "html" } else { "module" };
-        let id = b.node(module_id(&a.path), kind, a.path.clone(), Some(&a.path), None, Value::Null);
-        b.edge(pkg_node.as_deref(), id.as_deref(), "contains");
-    }
+    let module_nodes = |b: &mut Builder, modules: &[Analysed]| {
+        for a in modules {
+            let kind = if a.html.is_some() { "html" } else { "module" };
+            let id = b.node(module_id(&a.path), kind, a.path.clone(), Some(&a.path), None, Value::Null);
+            b.edge(pkg_node.as_deref(), id.as_deref(), "contains");
+        }
+    };
+    module_nodes(&mut b, &analysed[..own_modules]);
 
     // ---- entry points and roles ----
     let main = g
@@ -718,9 +727,10 @@ pub fn analyze_application(input: &AppInput, opts: &AppOptions, cancelled: &dyn 
             }
         }
     }
-    let has_electron = analysed.iter().any(|a| a.facts.imports.iter().any(|i| i.specifier == "electron" || i.specifier.starts_with("electron/")))
+    let own = || analysed.iter().filter(|a| !in_node_modules(&a.path));
+    let has_electron = own().any(|a| a.facts.imports.iter().any(|i| i.specifier == "electron" || i.specifier.starts_with("electron/")))
         || g.package.as_ref().is_some_and(|p| !p.get("electron_dependency").unwrap_or(&Value::Null).is_null());
-    let pages: Vec<String> = if has_electron { Vec::new() } else { analysed.iter().filter(|a| a.html.is_some()).map(|a| a.path.clone()).collect() };
+    let pages: Vec<String> = if has_electron { Vec::new() } else { own().filter(|a| a.html.is_some()).map(|a| a.path.clone()).collect() };
 
     let starts_worker = |kind: &str| matches!(kind, "worker" | "service-worker" | "utility-process");
     let assign = |roots: &[String], role: &str, roles: &mut HashMap<String, String>| {
@@ -795,13 +805,16 @@ pub fn analyze_application(input: &AppInput, opts: &AppOptions, cancelled: &dyn 
     let mut channels: BTreeMap<String, IpcChannel> = BTreeMap::new();
     let mut dropped_rows: BTreeMap<&'static str, usize> = BTreeMap::new();
     let mut exposed_keys: Vec<ExposedKey> = Vec::new();
-    let mut bundlers: BTreeSet<String> = BTreeSet::new();
+    let bundlers: BTreeSet<String> = own().flat_map(|a| a.bundle.bundlers.iter().cloned()).collect();
     let mut dynamic_channels = 0usize;
     // Calls like `window.api.invoke("channel")` only count when `api` is an exposed bridge key.
     let bridge_keys: BTreeSet<String> = analysed.iter().flat_map(|a| a.facts.exposed.iter().filter_map(|e| e.key.clone())).collect();
-    for a in &analysed {
+    for (i, a) in analysed.iter().enumerate() {
         if cancelled() {
             return Err(Cancelled);
+        }
+        if i == own_modules {
+            module_nodes(&mut b, &analysed[i..]);
         }
         let m = a.path.as_str();
         let mid = module_id(m);
@@ -1007,9 +1020,6 @@ pub fn analyze_application(input: &AppInput, opts: &AppOptions, cancelled: &dyn 
             g.vendors.push(json!({"name": v.name, "version": v.version, "source": v.source, "module": m}));
         }
         // Bundles.
-        for bn in &a.bundle.bundlers {
-            bundlers.insert(bn.clone());
-        }
         let mut bundle_modules = Vec::new();
         for bm in &a.bundle.modules {
             let bid = b.node(
@@ -1185,7 +1195,7 @@ pub fn analyze_application(input: &AppInput, opts: &AppOptions, cancelled: &dyn 
     for (p, _) in &input.listing {
         let path = unprefixed(p);
         if let Some(script) = path.strip_suffix(".map")
-            && !in_node_modules(path)
+            && (opts.include_node_modules || !in_node_modules(path))
             && !g.source_maps.iter().any(|s| s.resolved.as_deref() == Some(path))
         {
             let mut r = SourceMapRef { script: script.to_string(), resolved: Some(path.to_string()), present: true, ..Default::default() };

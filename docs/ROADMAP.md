@@ -3754,6 +3754,11 @@ Owner: open · Status: in progress
       limitation says a list was cut; resolve every retained import, report facts truncation, and
       make `js_app_map` coverage partial.
       — claimed: AlexJoaquimPereira, branch bugfix/r3.12-import-facts-truncation
+- [x] `js_app_map` with `include_node_modules` maps the code of the dependencies: their modules,
+      imports, source maps and what the code uses. The app's own files are read and mapped first, so
+      a limit leaves out the dependencies. A package that is only a link to a folder that is not
+      read, as pnpm leaves them, is named and makes the map partial.
+      — claimed: haranishi, branch bugfix/r3.12-code-under-node-modules
 - [x] Exclude `.d.mts` and `.d.cts` declaration files from `js_app` script modules and import resolution, and resolve TypeScript `.js`/`.mjs`/`.cjs`/`.jsx` → `.ts`/`.tsx`/`.mts`/`.cts` source specifiers, `.mts`/`.cts` modules, directory `index` files, and Electron preload paths in unbuilt TypeScript trees.
       — claimed: Plastic-time, branch bugfix/r3.12-js-app-typescript-resolution
 - [x] #2097 follow-up: in `js_app`, check exact (and ambiguous) tails before TypeScript source
