@@ -189,6 +189,8 @@ pub struct IndexShift {
 pub enum Op {
     Reg(String),
     Imm(i64),
+    /// When an A64 access also moves its base (`[x0], #4`, `[x0, #4]!`), an [`Op::Imm`] with the
+    /// distance follows.
     Mem(MemOp),
     /// A branch target.
     Addr(u64),
@@ -820,12 +822,13 @@ fn decode_a64(bytes: &[u8], addr: u64, fmt: bool) -> Option<Insn> {
                     push_unique(&mut reads, c.clone());
                     if wb {
                         push_unique(&mut writes, c);
+                        ops.push(Op::Imm(i64::from(off)));
                     }
                 }
             }
             Operand::RegPostIndex(n, off) => {
                 ops.push(Op::Mem(MemOp { base: a64_canon(n, true), index: None, index_shift: None, scale: 1, disp: 0, size: 0, addr: None, seg: None }));
-                let _ = off;
+                ops.push(Op::Imm(i64::from(off)));
                 if let Some(c) = a64_canon(n, true) {
                     push_unique(&mut reads, c.clone());
                     push_unique(&mut writes, c);

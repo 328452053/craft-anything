@@ -122,10 +122,12 @@ fn replaces_a64_stack(i: &Insn) -> bool {
         (Kind::Add | Kind::Sub | Kind::Mov, [Op::Reg(dst), Op::Reg(src), Op::Imm(_)]) if dst == "sp" && src == "sp" => false,
         // Scalar LDR/STR and pair writebacks have an immediate offset. Vector structure
         // loads and stores can take their increment from a register.
-        (Kind::Load | Kind::Store, [_, Op::Mem(m)]) if m.base.as_deref() == Some("sp") && (i.mnemonic.starts_with("ldr") || i.mnemonic.starts_with("str")) => {
+        (Kind::Load | Kind::Store, [_, Op::Mem(m), ..])
+            if m.base.as_deref() == Some("sp") && (i.mnemonic.starts_with("ldr") || i.mnemonic.starts_with("str")) =>
+        {
             false
         }
-        (Kind::StorePair | Kind::LoadPair, [_, _, Op::Mem(m)]) if m.base.as_deref() == Some("sp") => false,
+        (Kind::StorePair | Kind::LoadPair, [_, _, Op::Mem(m), ..]) if m.base.as_deref() == Some("sp") => false,
         _ => true,
     }
 }
@@ -375,6 +377,35 @@ fn imm(v: i64) -> String {
     }
 }
 
+/// What an A64 load or store does to its base after the access (`[x0], #4`, `[x0, #4]!`). Moves of
+/// the stack pointer aren't shown.
+fn base_step(i: &Insn) -> Option<String> {
+    let at = i.ops.iter().position(|o| matches!(o, Op::Mem(_)))?;
+    match i.ops.get(at..)? {
+        [Op::Mem(MemOp { base: Some(base), .. }), Op::Imm(by)] if base != "sp" => Some(format!("{base} += {};", imm(*by)).replace("+= -", "-= ")),
+        _ => None,
+    }
+}
+
+/// Whether a load also fills the base it moves (`ldp x0, x1, [x0], #16`). The architecture doesn't
+/// define what the register holds then.
+fn loads_moved_base(i: &Insn) -> bool {
+    let at = i.ops.iter().position(|o| matches!(o, Op::Mem(_))).unwrap_or_default();
+    let (loaded, access) = i.ops.split_at(at);
+    let moved = if let [Op::Mem(MemOp { base: Some(base), .. }), Op::Imm(_)] = access { canonical_reg(base) } else { return false };
+    matches!(i.kind, Kind::Load | Kind::LoadPair) && loaded.iter().any(|o| matches!(o, Op::Reg(r) if canonical_reg(r) == moved))
+}
+
+/// The registers whose values the printed `text` uses, by full-width name; the one a statement sets
+/// is no use.
+fn used_by_name(text: &str) -> impl Iterator<Item = String> + '_ {
+    let name = |c: char| c.is_ascii_alphanumeric() || c == '_';
+    text.split("; ")
+        .map(move |st| st.split_once(" = ").filter(|(to, _)| to.chars().all(name)).map_or(st, |(_, value)| value))
+        .flat_map(move |st| st.split(move |c| !name(c)))
+        .map(canonical_reg)
+}
+
 impl Lifter<'_> {
     fn addr_name(&self, a: u64) -> Option<String> {
         (self.names)(a).or_else(|| self.prog.name_at(a))
@@ -550,14 +581,18 @@ impl Lifter<'_> {
             .collect()
     }
 
-    /// Statements for one block plus its branch condition.
-    fn block(&mut self, insns: &[Insn], entry_or_exit: bool, stack_is_frame: bool) -> BlockCode {
+    /// Statements for one block plus its branch condition. `carried` are the registers that some
+    /// block reads before it sets them.
+    fn block(&mut self, insns: &[Insn], entry_or_exit: bool, stack_is_frame: bool, carried: &BTreeSet<&str>) -> BlockCode {
         let mut stmts: Vec<String> = Vec::new();
         // canonical reg → pending assignment of its latest value in this block
         let mut defs: BTreeMap<String, PendingAssign> = BTreeMap::new();
         // canonical reg → (statement index, value) while that assignment is a plain constant,
         // so a following MOVK can fold with it
         let mut consts: BTreeMap<String, (usize, u64)> = BTreeMap::new();
+        // register → statement that loads an A64 page address into it, while everything that uses
+        // it was printed with the whole address instead
+        let mut pages: BTreeMap<String, usize> = BTreeMap::new();
         let mut pushes: Vec<String> = Vec::new();
         let mut flag_src: Option<&Insn> = None;
         let mut cond = None;
@@ -702,12 +737,12 @@ impl Lifter<'_> {
                 invalidate_memory_readers(&mut defs, w.as_ref(), frame);
                 invalidate_stack_slots(&mut stack_args, w.as_ref(), frame);
             }
-            // AArch64 page loads and import-slot loads are shown through what uses them.
-            if i.kind == Kind::Adrp
-                || (self.mode == Mode::A64
-                    && !exclusive_memory
-                    && i.kind == Kind::Load
-                    && i.refs.first().is_some_and(|r| self.prog.import_slots.contains_key(r)))
+            // AArch64 import-slot loads are shown through what uses them, unless they move their base.
+            if self.mode == Mode::A64
+                && !exclusive_memory
+                && i.kind == Kind::Load
+                && base_step(i).is_none()
+                && i.refs.first().is_some_and(|r| self.prog.import_slots.contains_key(r))
             {
                 // The skipped instruction still overwrites its destination: no constant,
                 // assignment, or pending expression reading it survives.
@@ -716,6 +751,7 @@ impl Lifter<'_> {
                 for w in &i.writes {
                     defs.remove(w);
                     consts.remove(w);
+                    dead.extend(pages.remove(w));
                 }
                 if i.writes.iter().any(|w| w == "rsp") {
                     stack_args.clear();
@@ -729,6 +765,8 @@ impl Lifter<'_> {
             let mut stmt: Option<String> = None;
             // set when this statement leaves its destination holding a known constant
             let mut const_def: Option<(String, u64)> = None;
+            // set when the instruction also moves the base of its memory operand
+            let mut step: Option<String> = None;
             // A store's first operand is the register it reads (`str r1, [r4]`), not a destination:
             // recording it would fold the store's own statement away as that register's value.
             let dest_reg = match (i.kind, i.ops.first()) {
@@ -990,10 +1028,25 @@ impl Lifter<'_> {
                         // discarded write to wzr/xzr (e.g. `cmn` = `adds xzr, …`); flags are kept above
                     } else if i.kind == Kind::Xor && i.ops.len() == 2 && i.ops.first() == i.ops.get(1) {
                         stmt = Some(format!("{dd} = 0;"));
-                    } else if self.mode == Mode::A64 && i.kind == Kind::Add && i.refs.first().is_some_and(|r| self.prog.string_at(*r).is_some()) {
+                    } else if self.mode == Mode::A64
+                        && i.kind == Kind::Add
+                        && i.refs.first().is_some_and(|r| {
+                            matches!(i.ops.get(1), Some(Op::Reg(page)) if pages.contains_key(&canonical_reg(page))) || self.prog.string_at(*r).is_some()
+                        })
+                    {
                         let r = i.refs.first().copied().unwrap_or(0);
                         let lit = self.address_of(r);
                         stmt = Some(format!("{dd} = {lit};"));
+                    } else if let (Kind::Mul, Some(s), Some(t), Some(term)) = (i.kind, &s, &t, i.ops.get(3))
+                        && i.mnemonic != "mul"
+                    {
+                        // The zero register is the term of `mneg`, as it is of `mul`.
+                        let term = (!is_zero_reg(Some(term))).then(|| self.op(term));
+                        stmt = Some(match term {
+                            Some(term) if i.mnemonic == "msub" => format!("{dd} = {term} - {s} * {t};"),
+                            Some(term) => format!("{dd} = {s} * {t} + {term};"),
+                            None => format!("{dd} = -({s} * {t});"),
+                        });
                     } else if let Some(t) = t.clone() {
                         let ss = s.clone().unwrap_or_default();
                         stmt = Some(if ss == dd { format!("{dd} {sym}= {t};") } else { format!("{dd} = {ss} {sym} {t};") });
@@ -1032,6 +1085,7 @@ impl Lifter<'_> {
                     };
                     let e = if e.starts_with("&") && i.refs.is_empty() { e.trim_start_matches('&').to_string() } else { e };
                     stmt = Some(format!("{} = {};", d.clone().unwrap_or_default(), e.trim_start_matches("&")));
+                    step = base_step(i);
                 }
                 (Kind::Store, _) if i.ops.len() >= 2 => {
                     let target = match i.refs.first() {
@@ -1039,16 +1093,24 @@ impl Lifter<'_> {
                         None => s.clone().unwrap_or_default(),
                     };
                     stmt = Some(format!("{} = {};", target.trim_start_matches('&'), d.clone().unwrap_or_default()));
+                    step = base_step(i);
+                }
+                // A base that is the first register is set last: the second one is read through it.
+                (Kind::LoadPair, _) if matches!(i.ops.as_slice(), [Op::Reg(r), _, Op::Mem(m)] if m.base.as_deref().is_some_and(|b| canonical_reg(b) == canonical_reg(r))) =>
+                {
+                    let (a, b, m) = (d.clone().unwrap_or_default(), s.clone().unwrap_or_default(), t.clone().unwrap_or_default());
+                    stmt = Some(format!("{b} = {m}[1]; {a} = {m}[0];"));
                 }
                 (Kind::LoadPair | Kind::StorePair, _) => {
                     let all_frame = i.ops.iter().take(2).all(|o| matches!(o, Op::Reg(r) if frame_reg(r)));
                     let stack_pair = matches!(i.ops.get(2), Some(Op::Mem(m)) if m.base.as_deref() == Some("sp") && m.index.is_none());
                     let frame_save = i.kind == Kind::StorePair
                         && i.mnemonic == "stp"
-                        && matches!(i.ops.as_slice(), [Op::Reg(fp), Op::Reg(lr), _] if fp == "x29" && lr == "x30")
+                        && matches!(i.ops.as_slice(), [Op::Reg(fp), Op::Reg(lr), ..] if fp == "x29" && lr == "x30")
                         && matches!(i.ops.get(2), Some(Op::Mem(m)) if m.disp < 0)
                         && i.writes.iter().any(|r| r == "sp");
                     if !(entry_or_exit && all_frame && stack_pair && frame.stack && (i.kind == Kind::LoadPair || frame_save)) {
+                        step = base_step(i).filter(|_| i.kind == Kind::LoadPair);
                         let (a, b) = (d.clone().unwrap_or_default(), s.clone().unwrap_or_default());
                         if i.kind == Kind::LoadPair {
                             let m = t.clone().unwrap_or_default();
@@ -1072,6 +1134,19 @@ impl Lifter<'_> {
                     }
                     self.asm_fallbacks += 1;
                     stmt = Some(format!("__asm(\"{}\");", escape(&i.text())));
+                }
+            }
+            if loads_moved_base(i) {
+                self.asm_fallbacks += 1;
+                (stmt, step) = (Some(format!("__asm(\"{}\");", escape(&i.text()))), None);
+            }
+            // A page is only shown when something uses it by its register.
+            if !pages.is_empty() {
+                for r in [&stmt, &step, &cond].into_iter().flatten().flat_map(|t| used_by_name(t)) {
+                    pages.remove(&r);
+                }
+                for w in &i.writes {
+                    dead.extend(pages.remove(w));
                 }
             }
             // Writing a register invalidates earlier pending expressions that read it (before
@@ -1149,6 +1224,16 @@ impl Lifter<'_> {
                     consts.remove(w);
                 }
             }
+            if let Some(step) = step {
+                // The value just loaded was read through the old base: it can't move past this.
+                invalidate_dependents(&mut defs, &i.writes);
+                stmts.push(step);
+            }
+            if i.kind == Kind::Adrp
+                && let Some(r) = dest_reg
+            {
+                pages.insert(r, stmts.len() - 1);
+            }
             // Moving the stack pointer shifts every slot: forget the pending stack arguments.
             if i.writes.iter().any(|w| w == "rsp") {
                 stack_args.clear();
@@ -1174,6 +1259,7 @@ impl Lifter<'_> {
                 defs.extend(i.writes.iter().map(|w| (w.clone(), PendingAssign { target: w.clone(), inline: None })));
             }
         }
+        dead.extend(pages.into_iter().filter(|(r, _)| !carried.contains(r.as_str())).map(|(_, idx)| idx));
         let stmts = stmts.into_iter().enumerate().filter(|(i, _)| !dead.contains(i)).map(|(_, s)| s).collect();
         BlockCode { stmts, cond, taken }
     }
@@ -1739,7 +1825,7 @@ pub fn lift(img: &Image, prog: &Program, f: &Function, names: &dyn Fn(u64) -> Op
                 break 'outer;
             }
             if i.writes.iter().any(|w| w == ret_canon)
-                && let Some(Op::Reg(r)) = i.ops.first()
+                && let Some(r) = i.ops.iter().find_map(|o| if let Op::Reg(r) = o { Some(r).filter(|r| canonical_reg(r) == ret_canon) } else { None })
             {
                 ret_reg = r.clone();
                 break 'outer;
@@ -1781,12 +1867,28 @@ pub fn lift(img: &Image, prog: &Program, f: &Function, names: &dyn Fn(u64) -> Op
         Mode::X64 => !per_block.iter().flatten().any(replaces_x86_stack),
         _ => true,
     };
+    let mut carried: BTreeSet<&str> = BTreeSet::new();
+    for v in &per_block {
+        let mut set: BTreeSet<&str> = BTreeSet::new();
+        for i in v {
+            // Calls and returns are printed with registers that aren't in `reads`.
+            let passed = match i.flow {
+                Flow::Return if !lifter.ret_reg.is_empty() => std::slice::from_ref(&ret_canon),
+                Flow::Call { .. } | Flow::IndirectCall { .. } => arg_regs,
+                Flow::Jump { target } if f.tail_calls.contains(&target) => arg_regs,
+                Flow::IndirectJump { slot: Some(slot) } if prog.import_slots.contains_key(&slot) => arg_regs,
+                _ => &[],
+            };
+            carried.extend(i.reads.iter().map(String::as_str).chain(passed.iter().copied()).filter(|r| !set.contains(r)));
+            set.extend(i.writes.iter().map(String::as_str).chain(passed.iter().copied()));
+        }
+    }
     let codes: Vec<BlockCode> = per_block
         .iter()
         .zip(&f.blocks)
         .map(|(v, b)| {
             let edge = b.start == f.entry || b.succs.is_empty();
-            lifter.block(v, edge, stack_is_frame)
+            lifter.block(v, edge, stack_is_frame, &carried)
         })
         .collect();
     let structured_ok = n <= MAX_STRUCTURED_BLOCKS;
