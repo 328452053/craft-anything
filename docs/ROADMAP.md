@@ -4656,6 +4656,10 @@ Owner: open · Status: in progress
       — claimed: Afloat16, branch bugfix/r3.12-java-attribute-name-borrowing-20261110
 - [x] Unfold JAR manifest attributes as bytes before UTF-8 decoding, preserve value whitespace, and recognize every specified line ending so entry digests use the original filenames.
       — claimed: Afloat16, branch bugfix/r3.12-jar-attribute-bytes-20261110
+- [x] `java_archive_show` and the search for a runnable JAR read a manifest the way the signature
+      check does. A long `Class-Path` cut after a space lost that space and joined two JAR names, a
+      letter cut in two was damaged, and `main-class` was not seen as the main class.
+      — claimed: haranishi, branch bugfix/r3.12-java-manifest-wrapped-lines
 - [x] Merge digest attributes across repeated JAR manifest sections for the same entry, honoring later attribute values while retaining absent earlier values and checking each file once.
       — claimed: Afloat16, branch bugfix/r3.12-jar-repeated-entry-sections-20261110
 - [x] Connect class literals, method types, method handles and dynamic bootstrap arguments to their actual load or call instruction, with a shared linkage-work limit.
