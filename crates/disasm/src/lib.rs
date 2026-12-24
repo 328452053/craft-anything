@@ -13,6 +13,7 @@ pub mod arity;
 pub mod dataflow;
 pub mod decode;
 pub mod image;
+mod objc_stubs;
 pub mod program;
 pub mod pseudo;
 /// eBPF / Solana sBPF decoding and static analysis (clean room, self-contained).
@@ -22,6 +23,7 @@ pub mod wasm;
 
 pub use decode::{ArmConsts, Cond, Flow, Insn, Kind, MemOp, Mode, Op, Shift, canonical_reg, decode};
 pub use image::Image;
+pub use objc_stubs::is_objc_message;
 pub use program::{Block, CallSite, Callee, Function, JumpTable, Limits, ProgString, Program, SlotInfo, Stats, Term, Xref, XrefKind, slot_label};
 
 /// Why the native engine stopped.

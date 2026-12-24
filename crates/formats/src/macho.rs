@@ -464,6 +464,26 @@ pub(crate) fn ptr_at(data: &[u8], b: &Binary, va: u64) -> Option<u64> {
     b.read_ptr(data, va).and_then(|raw| decode_ptr(b, raw))
 }
 
+/// The selector that a slot in `__objc_selrefs` holds: where its text is, and the text.
+pub fn objc_selector(data: &[u8], b: &Binary, slot: u64) -> Option<(u64, String)> {
+    let refs = b.section_at(slot).filter(|s| s.name == "__objc_selrefs")?;
+    if !(slot - refs.addr).is_multiple_of(8) {
+        return None;
+    }
+    let word = b.read_ptr(data, slot)?;
+    // A selector is never imported or signed: the top bit marks both, and on arm64e the one below
+    // it marks an import. Elsewhere that one belongs to the way to the next pointer.
+    let header = Reader::new(data.get(usize::try_from(b.slice_offset).ok()?..)?);
+    let arm64e = b.arch == crate::binary::Arch::Aarch64 && header.u32_le(8)? & 0xff_ffff == 2;
+    if word >> if arm64e { 62 } else { 63 } != 0 {
+        return None;
+    }
+    let at = decode_ptr(b, word)?;
+    let text = std::ffi::CStr::from_bytes_until_nul(b.read(data, at, 1024)?).ok()?.to_str().ok()?;
+    let readable = !text.is_empty() && !text.chars().any(|c| c.is_control() || c.is_whitespace());
+    readable.then(|| (at, text.into()))
+}
+
 fn method_list(data: &[u8], b: &Binary, list: u64, kind: &'static str, out: &mut Vec<ObjcMethod>) {
     let Some(head) = b.read(data, list, 8) else { return };
     let r = Reader::new(head);

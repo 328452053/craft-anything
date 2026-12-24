@@ -3411,6 +3411,12 @@ Owner: open · Status: in progress
       — claimed: Plastic-time, branch bugfix/r3.11-overran-function-xrefs
 - [x] Resolve known library argument counts across ELF symbol-version (`@GLIBC_…`, `@@GLIBC_…`) and Darwin symbol-variant (`$UNIX2003`, `$INODE64`) suffixes when lifting imported calls to pseudo-C.
       — claimed: Plastic-time, branch bugfix/r3.11-disasm-versioned-import-arity
+- [x] A call that sends an Objective-C message names the message, also in a stripped program.
+      Current linkers send each message through a small function in `__objc_stubs`, and calls to
+      those led to nameless functions. The selector is read from the code and its slot, for arm64,
+      arm64e and x86-64, and its text shows the stub as its use. A stub that does anything else gets
+      no name, and the analysis says so. A jump to the stub of any import counts as a call to it.
+      — claimed: haranishi, branch bugfix/r3.11-objc-message-stubs
 - [x] Record full register-list and base-pointer read/write effects for ARM32 and Thumb `pop`, `push`,
       `ldm`, and `stm` instructions (including writeback bases).
       — claimed: Plastic-time, branch bugfix/r3.11-a32-reglist-reads-writes

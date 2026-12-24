@@ -3,7 +3,7 @@
 
 use crate::decode::{ArmConsts, Flow, Insn, Kind, Mode, Op, canonical_reg};
 use crate::image::Image;
-use crate::{Control, DisasmError};
+use crate::{Control, DisasmError, is_objc_message, objc_stubs};
 use craft_anything_formats::hex_addr;
 use craft_anything_formats::strings::Encoding;
 use craft_anything_formats::{Format, SymbolKind};
@@ -222,6 +222,8 @@ pub struct Program {
     block_index: BTreeMap<u64, (u64, u64)>,
     name_index: BTreeMap<String, u64>,
     symbol_noreturn: BTreeSet<u64>,
+    /// The stub of each import, by its address.
+    stubs: BTreeMap<u64, String>,
 }
 
 const NORETURN: &[&str] = &[
@@ -283,6 +285,9 @@ fn bare(name: &str) -> &str {
 }
 
 fn is_noreturn(name: &str) -> bool {
+    if is_objc_message(name) {
+        return false;
+    }
     let b = bare(name);
     NORETURN.contains(&b) || NORETURN.contains(&b.strip_prefix('_').unwrap_or(b)) || b.contains("panicking5panic") || b.starts_with("core::panicking::")
 }
@@ -451,6 +456,16 @@ impl Program {
         let mut slots: BTreeMap<u64, SlotInfo> = BTreeMap::new();
         for s in &bin.import_slots {
             slots.entry(s.addr).or_insert(SlotInfo { name: s.name.clone(), library: s.library.clone(), kind: s.kind });
+        }
+        let (messages, every_message) = objc_stubs::messages(img, mode, &slots);
+        for m in &messages {
+            slots.entry(m.stub).or_insert(SlotInfo { name: m.name.clone(), library: m.library.clone(), kind: "stub" });
+        }
+        if !every_message {
+            limitations.push((
+                "objc_messages_incomplete".into(),
+                "some of the small functions this program sends Objective-C messages with couldn't be read; calls to them don't show the message".into(),
+            ));
         }
         ctl.progress(0.02, "finding strings");
         let strings = collect_strings(img, limits);
@@ -699,6 +714,9 @@ impl Program {
         for slot in xref_slots {
             all_xrefs.extend(slot.xrefs);
         }
+        // A message stub loads its selector through a slot; the text it uses is the selector's.
+        let room = limits.max_xrefs.saturating_sub(all_xrefs.len());
+        all_xrefs.extend(messages.iter().take(room).map(|m| Xref { from: m.load, to: m.selector, kind: XrefKind::Data }));
         if hit_function_cap {
             limitations.push((
                 "function_limit".into(),
@@ -817,6 +835,7 @@ impl Program {
             block_index,
             name_index,
             symbol_noreturn: sym_noreturn,
+            stubs,
         })
     }
 
@@ -902,6 +921,12 @@ impl Program {
         }
         for (&t, &site) in f.tail_calls.iter().zip(&f.tail_sites) {
             out.push(Callee { site, target: Some(t), name: self.name_at(t), import: false, indirect: false });
+        }
+        // A jump to the stub of an import calls the import, as a call to the stub does.
+        for c in out.iter_mut().skip(f.calls.len()) {
+            if let Some(import) = c.target.and_then(|t| self.stubs.get(&t)) {
+                (c.name, c.import) = (Some(import.clone()), true);
+            }
         }
         out
     }

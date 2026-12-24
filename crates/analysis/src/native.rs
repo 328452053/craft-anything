@@ -4,7 +4,7 @@
 
 use craft_anything_disasm::dataflow::def_use;
 use craft_anything_disasm::pseudo::lift;
-use craft_anything_disasm::{Function, Image, Program, XrefKind};
+use craft_anything_disasm::{Function, Image, Program, XrefKind, is_objc_message};
 use craft_anything_evidence::{Confidence, Limitation, Location};
 use craft_anything_formats::hints::{Hint, detect};
 use craft_anything_formats::{Binary, Format};
@@ -480,6 +480,8 @@ pub fn callers(prog: &Program, f: &Function, names: Names<'_>) -> Vec<Value> {
 /// Category of an imported API, for the API-boundary view.
 pub fn api_category(name: &str) -> &'static str {
     let n = name.trim_start_matches('_').to_ascii_lowercase();
+    // For a message, what it asks counts, not that it is sent.
+    let n = n.strip_prefix("objc_msgsend$").unwrap_or(&n);
     let has = |xs: &[&str]| xs.iter().any(|x| n.contains(x));
     if has(&["socket", "connect", "send", "recv", "http", "internet", "winhttp", "getaddrinfo", "curl", "ssl_", "nsurl", "wsa"]) {
         "network"
@@ -1138,7 +1140,8 @@ pub fn ui_action(img: &Image, prog: &Program, action: &str, max_depth: usize, ma
             }
         }
     }
-    for f in prog.functions.values() {
+    // The stub that sends a message handles nothing.
+    for f in prog.functions.values().filter(|f| !is_objc_message(&f.name)) {
         let n = fname(prog, names, f.entry);
         if glob_like(&n, action) && !handlers.iter().any(|(a, _)| *a == f.entry) {
             handlers.push((f.entry, format!("{n} (name matches)")));
@@ -1147,7 +1150,7 @@ pub fn ui_action(img: &Image, prog: &Program, action: &str, max_depth: usize, ma
     // Code that references the action as a string (selector registration, command tables).
     for s in prog.strings.iter().filter(|s| s.text == action || s.text.trim_end_matches(':') == action.trim_end_matches(':')) {
         for x in prog.xrefs_to.get(&s.addr).map(Vec::as_slice).unwrap_or(&[]) {
-            if let Some(f) = prog.function_containing(x.from)
+            if let Some(f) = prog.function_containing(x.from).filter(|f| !is_objc_message(&f.name))
                 && !handlers.iter().any(|(a, _)| *a == f.entry)
             {
                 handlers.push((f.entry, format!("{} (uses the string \"{}\")", fname(prog, names, f.entry), s.text)));
@@ -1290,7 +1293,7 @@ pub fn value_trace(img: &Image, prog: &Program, f: &Function, o: &ValueTraceOpts
 #[cfg(test)]
 mod tests {
     use super::*;
-    use craft_anything_disasm::{Limits, NoControl};
+    use craft_anything_disasm::{Limits, NoControl, Xref};
     use craft_anything_testkit as tk;
     use std::sync::Arc;
 
@@ -1407,6 +1410,25 @@ mod tests {
         let data = tk::flutter::libapp_so(tk::flutter::SymbolTable::Sections);
         let bin = craft_anything_formats::parse_binary(&data).unwrap();
         assert_eq!(triage(&bin, &data, "libapp.so").result["next_steps"][0]["tool"], "android_flutter_identify");
+    }
+
+    /// Every message goes through `objc_msgSend`, which alone counted as use of the network.
+    #[test]
+    fn a_message_is_sorted_by_what_it_asks_for() {
+        assert_eq!(api_category("_objc_msgSend$weigh:"), api_category("_weigh:"));
+        assert_eq!(api_category("_objc_msgSend$connectToHost:"), "network");
+    }
+
+    /// It has the message's name and uses the selector's text, as a handler might.
+    #[test]
+    fn the_stub_that_sends_a_message_does_not_handle_it() {
+        let (img, mut p) = setup(tk::macho64());
+        let stub = p.functions.values_mut().last().unwrap();
+        stub.name = "_objc_msgSend$tapButton:".into();
+        let text = p.strings.iter().find(|s| s.text == "tapButton:").unwrap().addr;
+        p.xrefs_to.entry(text).or_default().push(Xref { from: stub.entry, to: text, kind: XrefKind::String });
+        let r = ui_action(&img, &p, "tapButton:", 4, 50, 100, &|_| None);
+        assert_eq!(r.result["handlers"].as_array().unwrap().len(), 1, "{}", r.result);
     }
 
     #[test]

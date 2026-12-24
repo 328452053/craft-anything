@@ -130,6 +130,9 @@ const ARITY: &[(&str, u8)] = &[
 /// `@plt`/`@stub`/`@thunk` suffixes, Darwin `$VARIANT` suffixes, and a Win32 stdcall `@bytes`
 /// suffix, which gives the count on its own (4 bytes an argument) when the name isn't in the table.
 pub fn import_arity(name: &str) -> Option<usize> {
+    if crate::is_objc_message(name) {
+        return None;
+    }
     let bare = name.strip_prefix("__imp_").unwrap_or(name);
     let stdcall = match bare.rsplit_once('@') {
         Some((_, n)) if !n.is_empty() && n.bytes().all(|c| c.is_ascii_digit()) => n.parse::<usize>().ok().map(|bytes| bytes / 4),
@@ -155,6 +158,7 @@ mod tests {
         assert_eq!(import_arity("CreateWindowExW"), Some(12));
         assert_eq!(import_arity("not_a_known_function"), None);
         assert_eq!(import_arity("odd@name"), None);
+        assert_eq!(import_arity("_objc_msgSend$odd@12"), None, "a message, not a decorated name");
     }
 
     #[test]
