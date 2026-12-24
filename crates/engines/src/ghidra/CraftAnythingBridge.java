@@ -32,6 +32,7 @@ import ghidra.program.model.listing.Listing;
 import ghidra.program.model.listing.FunctionIterator;
 import ghidra.program.model.listing.FunctionManager;
 import ghidra.program.model.address.Address;
+import ghidra.program.model.mem.Memory;
 import ghidra.program.model.mem.MemoryBlock;
 import ghidra.program.model.pcode.JumpTable;
 import ghidra.program.model.scalar.Scalar;
@@ -53,6 +54,8 @@ import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.Paths;
 import java.util.ArrayList;
+import java.util.Arrays;
+import java.util.BitSet;
 import java.util.HashMap;
 import java.util.HashSet;
 import java.util.List;
@@ -248,6 +251,7 @@ public class CraftAnythingBridge extends GhidraScript {
     // inside other functions and the decompile grows without end (#1715). Give it the table's real
     // targets, the way a person overrides a switch, before decompiling. Guarded tables only get
     // their targets added, so the code behind them joins the body and its own tables are found.
+    // Visual C++'s two-level switches (`twoLevelBefore`) get the same (#2985).
     // In memory for this run, like a function made on demand.
     private void boundJumpTables(Function f) {
         TimeoutTaskMonitor limit = TimeoutTaskMonitor.timeoutIn(CREATE_SECONDS, TimeUnit.SECONDS, monitor);
@@ -270,9 +274,10 @@ public class CraftAnythingBridge extends GhidraScript {
                 }
                 for (Instruction jmp : jumps) {
                     if (limit.isCancelled()) break;
-                    Dispatch d = dispatchBefore(jmp);
+                    Dispatch d = twoLevelBefore(jmp);
+                    if (d == null) d = dispatchBefore(jmp);
                     if (d == null) continue;
-                    List<Address> targets = tableTargets(f, jmp.getAddress(), d.table);
+                    List<Address> targets = d.entries == 0 ? tableTargets(f, jmp.getAddress(), d.table) : twoLevelTargets(f, jmp.getAddress(), d);
                     if (targets.isEmpty()) continue;
                     for (Address t : targets) {
                         jmp.addOperandReference(0, t, RefType.COMPUTED_JUMP, SourceType.USER_DEFINED);
@@ -302,6 +307,9 @@ public class CraftAnythingBridge extends GhidraScript {
     private static final class Dispatch {
         final Address table;
         final boolean guarded;
+        /** Two-level only: the table's entries, and how many values the check lets through (0: none seen). */
+        int entries;
+        long values;
 
         Dispatch(Address table, boolean guarded) {
             this.table = table;
@@ -360,6 +368,126 @@ public class CraftAnythingBridge extends GhidraScript {
         }
         return table != null && loadedFrom != null ? new Dispatch(table, guarded) : null;
     }
+
+    // Visual C++'s switch over many values with few cases: a table of bytes gives each value the
+    // number of its entry in a table of 32-bit targets, all counted from the image base (`cmp x`,
+    // `ja` or `jae`, `movzx index, byte [base + x + bytes]`, `mov reg, [base + index*4 + table]`,
+    // `add reg, base`, `jmp reg`). Ghidra uses the check only while it lets fewer than 256 values
+    // through: with more, the 256 a byte can hold look like the closer bound and it reads that many
+    // entries (#2985). `base` is often set far away, once for several switches, so nothing is
+    // concluded from it here: `twoLevelTargets` checks what the tables say.
+    private Dispatch twoLevelBefore(Instruction jmp) {
+        Listing listing = currentProgram.getListing();
+        Register target = jmp.getRegister(0);
+        if (target == null) return null;
+        target = target.getBaseRegister();
+        Register base = null;
+        Register index = null;
+        Register added = null;
+        // The value being switched on, as the instruction being looked at has it (`place`).
+        String value = null;
+        long table = 0;
+        long bytes = 0;
+        long values = 0;
+        // 1 at a jump that lets the number it was compared with through too (`ja`), 0 at one that
+        // doesn't (`jae`, called JNC here), -1 at any other or at none.
+        int equal = -1;
+        Instruction i = jmp;
+        for (int n = 0; n < 20 && values == 0; n++) {
+            i = listing.getInstructionBefore(i.getAddress());
+            if (i == null) break;
+            FlowType flow = i.getFlowType();
+            if (flow.isCall() || flow.isTerminal() || (flow.isJump() && !flow.isConditional())) break;
+            String m = i.getMnemonicString();
+            if (flow.isConditional()) {
+                equal = "JA".equals(m) ? 1 : "JNC".equals(m) ? 0 : -1;
+                continue;
+            }
+            // The jump goes by the last instruction before it that sets the flags.
+            int checked = equal;
+            if (!m.startsWith("MOV") && !"LEA".equals(m)) equal = -1;
+            Object[] from = i.getOpObjects(1);
+            Scalar number = from.length > 0 && from[from.length - 1] instanceof Scalar s ? s : null;
+            if (value != null) {
+                // The check is on the register the bytes are read with, or on what was copied to it.
+                if (!value.equals(place(i, 0))) continue;
+                if ("CMP".equals(m) && checked >= 0 && number != null) values = number.getUnsignedValue() + checked;
+                else if (m.startsWith("MOV")) value = place(i, 1);
+                else if (!"CMP".equals(m) && !"TEST".equals(m)) break;
+                continue;
+            }
+            Register written = i.getRegister(0) == null ? null : i.getRegister(0).getBaseRegister();
+            if (index == null && added != null && added.equals(written)) {
+                // The image base is sometimes set again just for the addition.
+                if (!"LEA".equals(m) || !currentProgram.getImageBase().equals(leaTarget(i))) return null;
+                base = added;
+                continue;
+            }
+            if (!(index == null ? target : index).equals(written)) continue;
+            if (index != null) {
+                List<Object> read = new ArrayList<>(Arrays.asList(from));
+                if (!"MOVZX".equals(m) || number == null || !i.toString().contains("byte ptr") || !read.remove(base)) return null;
+                if (!(read.get(0) instanceof Register x)) return null;
+                bytes = number.getUnsignedValue();
+                value = x.getBaseRegister().getName();
+            } else if ("ADD".equals(m) && added == null && i.getRegister(1) != null) {
+                added = i.getRegister(1); // the whole register: half of it isn't the image base
+            } else {
+                if (!"MOV".equals(m) || number == null || !i.toString().contains("*0x4 + 0x")) return null;
+                if (!(from[0] instanceof Register b) || !(from[1] instanceof Register x)) return null;
+                if (added == null || (base == null && !added.equals(b.getBaseRegister()))) return null;
+                base = b.getBaseRegister();
+                index = x.getBaseRegister();
+                table = number.getUnsignedValue();
+            }
+        }
+        // The compiler puts the bytes right after the table; a byte can number 256 entries.
+        long size = bytes - table;
+        if (size <= 0 || size > 4 * 256 || size % 4 != 0) return null;
+        Dispatch d = new Dispatch(currentProgram.getImageBase().add(table), values > 0 && values < 256);
+        d.entries = (int) size / 4;
+        d.values = values;
+        return d;
+    }
+
+    // What an operand names, to find it again: the whole register, or a place in memory as written.
+    private static String place(Instruction i, int operand) {
+        Register r = i.getRegister(operand);
+        return r == null ? i.getDefaultOperandRepresentation(operand) : r.getBaseRegister().getName();
+    }
+
+    // A two-level dispatch's targets, or none when anything disagrees: the bytes must number every
+    // entry of the table and nothing else, and every entry must lead to the start of an instruction
+    // in this function.
+    private List<Address> twoLevelTargets(Function f, Address jmp, Dispatch d) {
+        if (d.values > MOST_VALUES) return new ArrayList<>();
+        List<Address> targets = new ArrayList<>();
+        Memory memory = currentProgram.getMemory();
+        try {
+            Address bytes = d.table.add(4L * d.entries);
+            BitSet numbered = new BitSet();
+            for (long k = 0; k < (d.values == 0 ? 256 : d.values); k++) {
+                int entry = Byte.toUnsignedInt(memory.getByte(bytes.add(k)));
+                // With no check seen, the bytes end where one isn't an entry's number.
+                if (d.values == 0 && entry >= d.entries) break;
+                numbered.set(entry);
+            }
+            if (numbered.cardinality() != d.entries || numbered.length() != d.entries) return targets;
+            Sweep s = sweep(f, jmp);
+            if (s == null) return targets;
+            for (int k = 0; k < d.entries; k++) {
+                Address t = currentProgram.getImageBase().add(Integer.toUnsignedLong(memory.getInt(d.table.add(4L * k))));
+                if (!s.starts.contains(t)) return new ArrayList<>();
+                targets.add(t);
+            }
+        } catch (Exception e) {
+            return new ArrayList<>();
+        }
+        return targets;
+    }
+
+    /** The values one two-level switch tells apart at most (a 16-bit value's). */
+    private static final int MOST_VALUES = 1 << 16;
 
     // The table's targets: an entry is the target's offset from the table. The table ends where
     // another one starts (an address a `lea` in this function, or anything else, refers to) or at

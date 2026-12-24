@@ -779,6 +779,153 @@ fn unguarded_jump_tables_elf() -> (Vec<u8>, u64, u64) {
     (b, base + first as u64, base + third as u64)
 }
 
+/// An x86-64 Windows program loaded at `base`: `text` at `base + 0x1000`, and an exception table
+/// at `base + 0x2000` with where each function starts and ends in `text`.
+fn tiny_pe(base: u64, text: &[u8], functions: &[(u32, u32)]) -> Vec<u8> {
+    let mut pdata = Vec::new();
+    for (start, end) in functions {
+        // The unwind information of all of them is the one after the table: nothing to undo.
+        for v in [0x1000 + start, 0x1000 + end, 0x2000 + 12 * functions.len() as u32] {
+            pdata.extend(v.to_le_bytes());
+        }
+    }
+    pdata.extend([1, 0, 0, 0]);
+    let mut b = vec![0u8; 0x1400];
+    put(&mut b, 0, b"MZ");
+    put(&mut b, 0x3c, &[0x40]);
+    put(&mut b, 0x40, b"PE\0\0\x64\x86\x02\0"); // x86-64, two sections
+    put(&mut b, 0x54, &[0xf0, 0, 0x22, 0]);
+    // The optional header (PE32+): the entry point (the first function), alignments, subsystem,
+    // sizes, and the only directory, the exception table.
+    put(&mut b, 0x58, &[0x0b, 0x02]);
+    put(&mut b, 0x70, &base.to_le_bytes());
+    let dir = 0x58 + 112 + 3 * 8;
+    for (off, v) in [
+        (0x68, 0x1000u32),
+        (0x78, 0x1000),
+        (0x7c, 0x200),
+        (0x88, 6),
+        (0x90, 0x3000),
+        (0x94, 0x200),
+        (0x9c, 3),
+        (0xc4, 16),
+        (dir, 0x2000),
+        (dir + 4, pdata.len() as u32),
+    ] {
+        put(&mut b, off, &v.to_le_bytes());
+    }
+    for (i, (name, data, at, flags)) in [(b".text\0", text, 0x200, 0x6000_0020u32), (b".pdata", &pdata, 0x1200, 0x4000_0040)].into_iter().enumerate() {
+        let o = 0x148 + i * 40;
+        put(&mut b, o, name);
+        for (k, v) in [data.len() as u32, 0x1000 * (i as u32 + 1), if i == 0 { 0x1000 } else { 0x200 }, at].into_iter().enumerate() {
+            put(&mut b, o + 8 + k * 4, &v.to_le_bytes());
+        }
+        put(&mut b, o + 36, &flags.to_le_bytes());
+        put(&mut b, at as usize, data);
+    }
+    b
+}
+
+/// The second byte of `ja` and of `jae` with a 32-bit offset.
+const JA: u8 = 0x87;
+const JAE: u8 = 0x83;
+
+/// One of Visual C++'s two-level switches (#2985): `load` puts a value in `rax`, a table of `values`
+/// bytes gives it the number of its entry in a table of targets, and those return `cases`, the last
+/// one 0 for the default. With a `check`, by the jump that has this opcode, larger values go to the
+/// default first. `again` sets the image base a second time, for the addition only.
+#[derive(Clone, Copy)]
+struct TwoLevel<'a> {
+    load: &'a [u8],
+    check: Option<u8>,
+    again: bool,
+    values: u32,
+    cases: &'a [u8],
+}
+
+/// Appends a function made of `switches` to `text`: the first case of each one leads to the next.
+/// The tables come after all the code, each switch's bytes right after its targets, and are
+/// addressed from the image base. Most of the bytes are 0, so read as more targets they lead into
+/// the program's headers. Returns where the last switch's targets and bytes are.
+fn two_level_function(text: &mut Vec<u8>, switches: &[TwoLevel]) -> (usize, usize) {
+    let here = |text: &Vec<u8>| 0x1000 + text.len() as u32;
+    let entries = |s: &TwoLevel| s.cases.len() as u32 + 1;
+    let before_cases = |s: &TwoLevel| s.load.len() as u32 + if s.check.is_some() { 11 } else { 0 } + if s.again { 34 } else { 27 };
+    let mut table = here(text) + switches.iter().map(|s| before_cases(s) + 6 * entries(s)).sum::<u32>();
+    let (mut tables, mut last) = (Vec::new(), (0, 0));
+    for (n, s) in switches.iter().enumerate() {
+        let first = here(text) + before_cases(s);
+        let default = first + 6 * (entries(s) - 1);
+        text.extend(s.load);
+        if let Some(jump) = s.check {
+            text.push(0x3d); // cmp eax,values-1 or, for jae, values
+            text.extend((s.values - u32::from(jump == JA)).to_le_bytes());
+            text.extend([0x0f, jump]); // ja or jae default
+            text.extend((default - here(text) - 4).to_le_bytes());
+        }
+        text.extend([0x48, 0x8d, 0x15]); // lea rdx,[rip+(image base)]
+        text.extend((here(text) + 4).wrapping_neg().to_le_bytes());
+        text.extend([0x0f, 0xb6, 0x84, 0x02]); // movzx eax,byte [rdx+rax+bytes]
+        text.extend((table + 4 * entries(s)).to_le_bytes());
+        text.extend([0x8b, 0x8c, 0x82]); // mov ecx,[rdx+rax*4+table]
+        text.extend(table.to_le_bytes());
+        if s.again {
+            text.extend([0x48, 0x8d, 0x05]); // lea rax,[rip+(image base)]
+            text.extend((here(text) + 4).wrapping_neg().to_le_bytes());
+        }
+        text.extend([0x48, 0x01, if s.again { 0xc1 } else { 0xd1 }]); // add rcx,rax or rdx
+        text.extend([0xff, 0xe1]); // jmp rcx
+        for v in s.cases.iter().chain(&[0]) {
+            text.extend([0xb8, *v, 0, 0, 0, 0xc3]); // mov eax,v; ret
+        }
+        let next = here(text);
+        for k in 0..entries(s) {
+            let nested = k == 0 && n + 1 < switches.len();
+            tables.extend(if nested { next } else { first + 6 * k }.to_le_bytes());
+        }
+        tables.extend((0..s.values).map(|k| if k % 8 == 0 { (k / 8 % entries(s)) as u8 } else { 0 }));
+        last = (table as usize - 0x1000, (table + 4 * entries(s)) as usize - 0x1000);
+        table += 4 * entries(s) + s.values;
+    }
+    text.extend(tables);
+    last
+}
+
+/// Eight functions with such switches. The first two have two each, checked with `ja` in one and
+/// with `jae` in the other: the outer switch lets fewer than 256 values through, a check Ghidra
+/// uses, and the inner one, in one of its cases, 354. `open` jumps by a check of another register,
+/// after a comparison of the value that nothing uses. In the last five something is off: a byte that
+/// is no entry's number, a target in the middle of an instruction, a sum with another register, an
+/// entry no byte leads to, a sum of half the registers.
+fn two_level_switches_pe() -> (Vec<u8>, [u64; 8]) {
+    let base = 0x1_4000_0000u64;
+    let outer = TwoLevel { load: &[0x49, 0x0f, 0xbf, 0x00], check: Some(JA), again: true, values: 0x60, cases: &[11, 22] }; // movsx rax,word [r8]
+    let inner = TwoLevel { load: &[0x49, 0x0f, 0xbf, 0x40, 0x02], check: Some(JA), again: false, values: 0x162, cases: &[33, 44, 55] }; // movsx rax,word [r8+2]
+    // cmp word [r8+2],7; cmp ecx,95; ja past the nop; nop; and the load of `inner`
+    let load = &[0x66, 0x41, 0x83, 0x78, 0x02, 0x07, 0x83, 0xf9, 0x5f, 0x77, 0x03, 0x0f, 0x1f, 0x00, 0x49, 0x0f, 0xbf, 0x40, 0x02];
+    let open = TwoLevel { load, check: None, values: 0x60, ..inner };
+    let jae = |s| TwoLevel { check: Some(JAE), ..s };
+    let mut text = Vec::new();
+    let functions = [&[outer, inner][..], &[jae(outer), jae(inner)], &[open], &[inner], &[inner], &[inner], &[inner], &[inner]];
+    let mut n = 0;
+    let functions = functions.map(|switches| {
+        text.resize(text.len().next_multiple_of(16), 0xcc);
+        let start = text.len();
+        let (table, bytes) = two_level_function(&mut text, switches);
+        match n {
+            3 => text[bytes + 0x20] = 4,
+            4 => text[table + 4] += 1,
+            5 => put(&mut text, start + 38, &[0x4c, 0x01, 0xc9]), // add rcx,r9
+            6 => text[bytes..].iter_mut().filter(|b| **b == 2).for_each(|b| *b = 0),
+            7 => put(&mut text, start + 38, &[0x01, 0xd1, 0x90]), // add ecx,edx; nop
+            _ => {}
+        }
+        n += 1;
+        (start as u32, text.len() as u32)
+    });
+    (tiny_pe(base, &text, &functions), functions.map(|(start, _)| base + 0x1000 + u64::from(start)))
+}
+
 /// Real Ghidra, only where `CRAFT_ANYTHING_TEST_GHIDRA` names the engine store holding `ghidra/`
 /// and `jdk/` (the app's is `%APPDATA%/craft-anything/engines`). Its analysis goes to a temp folder.
 #[test]
@@ -881,6 +1028,41 @@ fn live_ghidra_bounds_a_jump_table_with_no_bounds_check() {
     assert!(c.contains("manually overridden") && c.contains("0x21") && !c.contains("0x2c") && !c.contains("case 3"), "{c}");
     let guarded = session.decompile(third, &no_cancel(), &|_| {}).unwrap().expect("an answer").pseudocode.unwrap_or_default();
     assert!(!guarded.contains("manually overridden") && guarded.contains("0x4d"), "a guarded table is Ghidra's own: {guarded}");
+}
+
+/// Real Ghidra (as above): a two-level switch whose check lets 256 values or more through, or that
+/// has none, gets its real cases, also behind another switch, and not the 256 Ghidra reads (#2985).
+/// One that Ghidra bounds by itself stays its own, and one where something is off is left alone.
+#[test]
+fn live_ghidra_gives_a_two_level_switch_its_own_cases() {
+    let Some(store) = std::env::var_os("CRAFT_ANYTHING_TEST_GHIDRA").map(PathBuf::from) else { return };
+    let temp = tempfile::Builder::new().prefix("ghidra-live").tempdir().unwrap();
+    let launcher = get::headless(None, &store).expect("Ghidra in the engine store");
+    let java = get::java_home(Some(&launcher), None, &store);
+    let cfg = Config {
+        analyze_headless: launcher,
+        java_home: java,
+        startup_timeout: Duration::from_secs(600),
+        store_dir: temp.path().to_path_buf(),
+        language_id: None,
+        compiler_spec: None,
+        memory_gb: Some(4),
+    };
+    let (pe, functions) = two_level_switches_pe();
+    let session = Session::start(&cfg, &pe, &craft_anything_evidence::sha256_hex(&pe), &"ba".repeat(32), &|| false, &|_, _| {}).expect("Ghidra starts");
+    let [ja, jae, open, off @ ..] = functions.map(|f| session.decompile(f, &no_cancel(), &|_| {}).unwrap().expect("an answer").pseudocode.expect("pseudo-C"));
+    assert_eq!(open.matches("case ").count(), 4, "{open}");
+    for text in [&open, &ja, &jae] {
+        for (entry, value) in ["0x21", "0x2c", "0x37"].iter().enumerate() {
+            let after = text.split(&format!("case {entry}:")).last().unwrap_or_default();
+            assert!(after.trim_start().starts_with(&format!("return {value};")), "entry {entry} returns {value}: {text}");
+        }
+    }
+    for nested in [ja, jae] {
+        assert_eq!(nested.matches("manually overridden").count(), 1, "the inner switch only: {nested}");
+        assert!(nested.contains("0x16") && !nested.contains("bad instruction"), "{nested}");
+    }
+    assert!(off.iter().all(|text| !text.contains("manually overridden")), "{off:#?}");
 }
 
 #[test]

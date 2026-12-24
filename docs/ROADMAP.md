@@ -1417,6 +1417,13 @@ Owner: open · Status: in progress
       starts or at the first entry that isn't an instruction start there, and writes the override.
       Live on Ghidra 12.1.4: a Rust async function that timed out after 15 min decompiles in 16 s
       (121 tables) — claimed: justinjohn0306, branch `bugfix/r1.5-bound-unguarded-jump-tables`
+- [x] Visual C++'s two-level switches (a table of bytes in front of the jump table) get their real
+      cases from Ghidra (#2985). When the bounds check lets 256 values or more through, or there is
+      none, Ghidra read 256 entries and took what follows the table for code: invented cases, or a
+      decompile that never ended. The bridge now gives it the table's own targets when the table,
+      its bytes and the function's instructions agree. Live on Ghidra 12.1.4, also over programs
+      built with Visual C++.
+      — claimed: haranishi, branch bugfix/2985-visual-cpp-two-level-switches
 - [x] The jump-table sweep finds the next function with a loop that always breaks on its first
       pass, which fails SonarCloud's reliability gate on `main` (java:S1751): take the first
       function from the iterator instead — claimed: justinjohn0306, branch
