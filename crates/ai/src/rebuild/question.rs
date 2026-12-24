@@ -319,7 +319,7 @@ pub fn recent_files(app: &Path) -> Vec<(PathBuf, String)> {
     let mut found: Vec<(SystemTime, PathBuf)> = Vec::new();
     let mut stack = vec![(app.to_path_buf(), 0usize)];
     while let Some((dir, depth)) = stack.pop() {
-        for e in std::fs::read_dir(&dir).into_iter().flatten().flatten() {
+        for e in crate::fsio::present(std::fs::read_dir(&dir), "Listing an app folder").into_iter().flatten().flatten() {
             if found.len() >= SCAN_FILES {
                 break;
             }
@@ -336,7 +336,7 @@ pub fn recent_files(app: &Path) -> Vec<(PathBuf, String)> {
                     stack.push((e.path(), depth + 1));
                 }
             } else if kind.is_file()
-                && let Ok(at) = e.metadata().and_then(|m| m.modified())
+                && let Some(at) = crate::fsio::present(e.metadata().and_then(|m| m.modified()), "Reading the change time of an app file")
             {
                 found.push((at, e.path()));
             }

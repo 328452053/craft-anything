@@ -300,7 +300,10 @@ pub fn found_in(dir: &std::path::Path) -> Option<&'static Stack> {
 
 fn has_file(dir: &std::path::Path, name: &str) -> bool {
     match name.strip_prefix('*') {
-        Some(ending) => std::fs::read_dir(dir).into_iter().flatten().flatten().any(|e| e.file_name().to_string_lossy().ends_with(ending)),
+        Some(ending) => {
+            let listing = crate::fsio::present(std::fs::read_dir(dir), "Listing a project folder");
+            listing.into_iter().flatten().flatten().any(|e| e.file_name().to_string_lossy().ends_with(ending))
+        }
         None => dir.join(name).is_file(),
     }
 }

@@ -82,7 +82,7 @@ pub(super) fn main_program(dir: &Path) -> Option<PathBuf> {
     let mut best: Option<(u64, PathBuf)> = None;
     let mut stack = vec![(dir.to_path_buf(), 0)];
     while let Some((d, depth)) = stack.pop() {
-        for e in std::fs::read_dir(&d).into_iter().flatten().flatten() {
+        for e in crate::fsio::present(std::fs::read_dir(&d), "Listing a program folder").into_iter().flatten().flatten() {
             let p = e.path();
             if p.is_dir() {
                 if depth < 3 {
@@ -91,7 +91,8 @@ pub(super) fn main_program(dir: &Path) -> Option<PathBuf> {
                 continue;
             }
             let name = p.file_name().and_then(|n| n.to_str()).unwrap_or_default().to_ascii_lowercase();
-            let size = e.metadata().map(|m| m.len()).unwrap_or(0);
+            // A file whose size cannot be read is left out, not counted as empty.
+            let Some(size) = crate::fsio::present(e.metadata(), "Reading the size of a program file").map(|m| m.len()) else { continue };
             if studies_as_program(&p) && !SKIP.iter().any(|s| name.contains(s)) && best.as_ref().is_none_or(|(b, _)| size > *b) {
                 best = Some((size, p));
             }
@@ -118,7 +119,7 @@ pub(super) fn inventory(folder: &Path) -> String {
     while seen < 50_000
         && let Some((d, depth)) = stack.pop()
     {
-        for e in std::fs::read_dir(&d).into_iter().flatten().flatten() {
+        for e in crate::fsio::present(std::fs::read_dir(&d), "Listing a game folder").into_iter().flatten().flatten() {
             seen += 1;
             let p = e.path();
             if p.is_dir() {
@@ -135,7 +136,7 @@ pub(super) fn inventory(folder: &Path) -> String {
             if let Some(i) = kind {
                 let f = &mut found[i];
                 f.0 += 1;
-                f.1 += e.metadata().map(|m| m.len()).unwrap_or(0);
+                f.1 += crate::fsio::present(e.metadata(), "Reading the size of a game file").map_or(0, |m| m.len());
                 // Examples from different folders say more than ten files side by side.
                 if f.2.len() < 8 && !f.2.iter().any(|q| q.parent() == p.parent()) {
                     f.2.push(p);

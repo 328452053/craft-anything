@@ -6417,6 +6417,7 @@ impl log::Log for CapturedLog {
         // Only this crate's lines; the HTTP library's own trace output is not ours to change.
         if record.target().starts_with("craft_anything_ai") {
             self.0.lock().unwrap().push(format!("{}", record.args()));
+            THIS_THREAD_LOG.with_borrow_mut(|lines| lines.push(format!("{}", record.args())));
         }
     }
     fn flush(&self) {}
@@ -6425,6 +6426,10 @@ impl log::Log for CapturedLog {
 /// The one log capture both log tests share, and a lock so they don't read each other's lines.
 static LOG: CapturedLog = CapturedLog(Mutex::new(Vec::new()));
 static LOG_TESTS: Mutex<()> = Mutex::new(());
+// The same lines kept per thread, for a test that expects silence: tests without the lock log too.
+thread_local! {
+    static THIS_THREAD_LOG: std::cell::RefCell<Vec<String>> = const { std::cell::RefCell::new(Vec::new()) };
+}
 
 /// A filesystem failure is logged with a fixed description and the error kind only: neither the
 /// private path nor the raw error text reaches the log, and a missing path logs nothing.
@@ -6453,6 +6458,54 @@ fn filesystem_diagnostics_leave_out_the_path_and_the_raw_error() {
     let missing = crate::fsio::present(std::fs::read(d.path().join("absent.md")), "Reading a note file");
     assert!(missing.is_none());
     assert!(LOG.0.lock().unwrap().is_empty(), "a missing file is silent");
+}
+
+/// Listings and removals that fail for a reason other than "not there" are logged with the error
+/// kind only, and a missing folder stays silent.
+#[test]
+fn failed_listings_and_note_removals_are_logged_and_missing_ones_are_not() {
+    let _one_at_a_time = LOG_TESTS.lock().unwrap_or_else(|e| e.into_inner());
+    let _ = log::set_logger(&LOG);
+    log::set_max_level(log::LevelFilter::Trace);
+    let d = tempfile::tempdir().unwrap();
+    let not_a_folder = d.path().join("private-client-folder");
+    std::fs::write(&not_a_folder, b"a file, not a folder").unwrap();
+    // A folder where the note file should be can't be removed as a file, and that isn't "not found" anywhere.
+    let notes_dir = d.path().join("private-client-folder-notes");
+    std::fs::create_dir_all(notes_dir.join("1.json")).unwrap();
+
+    THIS_THREAD_LOG.with_borrow_mut(Vec::clear);
+    assert!(notes::claim(&not_a_folder).is_empty());
+    assert!(!notes::take_back(&notes_dir, 1));
+    assert!(locate::main_program(&not_a_folder).is_none());
+    let _ = locate::inventory(&not_a_folder);
+    assert!(stacks::found_in(&not_a_folder).is_none());
+    assert!(question::recent_files(&not_a_folder).is_empty());
+    let logged = THIS_THREAD_LOG.with_borrow(|lines| lines.join("\n"));
+    let expected = [
+        "Listing the waiting notes",
+        "Taking a note back",
+        "Listing a program folder",
+        "Listing a game folder",
+        "Listing a project folder",
+        "Listing an app folder",
+    ];
+    for what in expected {
+        let line = format!("{what} failed");
+        assert!(logged.contains(&line), "{line}: {logged}");
+    }
+    assert!(!logged.contains("private-client-folder"), "the path is logged: {logged}");
+
+    THIS_THREAD_LOG.with_borrow_mut(Vec::clear);
+    let absent = d.path().join("absent");
+    assert!(notes::claim(&absent).is_empty());
+    assert!(!notes::take_back(&absent, 1));
+    assert!(locate::main_program(&absent).is_none());
+    let _ = locate::inventory(&absent);
+    assert!(stacks::found_in(&absent).is_none());
+    assert!(question::recent_files(&absent).is_empty());
+    let logged = THIS_THREAD_LOG.with_borrow(|lines| lines.join("\n"));
+    assert!(logged.is_empty(), "a missing folder is silent: {logged}");
 }
 
 /// A site or model address with a password and a key in it never reaches the log, nor does an error
