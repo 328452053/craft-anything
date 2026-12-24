@@ -144,6 +144,56 @@ fn replaces_x86_stack(i: &Insn) -> bool {
     }
 }
 
+/// Code built without frame pointers keeps ordinary values in `rbp`: an instruction writes it that
+/// neither sets up nor takes down a frame. A function that only reads it uses a frame set up for it
+/// (a `.cold` part, 32-bit `__SEH_prolog`).
+pub(crate) fn rbp_is_a_variable(mode: Mode, blocks: &[Vec<Insn>]) -> bool {
+    if !mode.is_x86() {
+        return false;
+    }
+    let (mut variable, mut reloaded, mut from_stack_pointer, mut given_back) = (false, false, false, false);
+    for insns in blocks {
+        // Copies of the stack pointer: `mov rax, rsp; push rbp; lea rbp, [rax - 0x40]`.
+        let mut copies: Vec<String> = Vec::new();
+        for i in insns {
+            let dst = i.ops.first().and_then(|o| if let Op::Reg(r) = o { Some(canonical_reg(r)) } else { None });
+            // `mov rsp, rbp` gives a frame back, or switches to a stack that `rbp` was loaded with.
+            given_back |= i.kind == Kind::Mov && dst.as_deref() == Some("rsp") && matches!(i.ops.get(1), Some(Op::Reg(r)) if canonical_reg(r) == "rbp");
+            let stack = |r: &str| canonical_reg(r) == "rsp" || copies.contains(&canonical_reg(r));
+            let copy = match (i.kind, i.ops.get(1)) {
+                (Kind::Mov, Some(Op::Reg(src))) => i.mnemonic == "mov" && stack(src),
+                (Kind::Lea, Some(Op::Mem(m))) => m.index.is_none() && m.base.as_deref().is_some_and(stack),
+                _ => false,
+            };
+            if i.writes.iter().any(|w| w == "rbp") {
+                match (i.kind, i.ops.get(1)) {
+                    // Certainly a frame, whatever a switch table read as code seems to do to it.
+                    (Kind::Mov, Some(Op::Reg(_))) if copy => return false,
+                    (Kind::Other, _) if i.mnemonic == "enter" => return false,
+                    // Or the address of a local variable.
+                    (Kind::Lea, _) if copy => from_stack_pointer = true,
+                    (Kind::Pop | Kind::Leave, _) => {}
+                    // `mov rbp, [rsp + 8]` gives the caller's value back, or loads any other one.
+                    (Kind::Mov, Some(Op::Mem(m))) if m.base.as_deref().is_some_and(|b| canonical_reg(b) == "rsp") => reloaded = true,
+                    // 32-bit code may keep `ebp` off the end of the frame and move it back.
+                    (Kind::Add | Kind::Sub, Some(Op::Imm(_))) if mode != Mode::X64 => {}
+                    // Swift marks an async function's frame in the pointer's top bits.
+                    (Kind::Other, _) if matches!(i.mnemonic.as_str(), "bts" | "btr") => {}
+                    _ => variable = true,
+                }
+            }
+            if matches!(i.flow, Flow::Call { .. } | Flow::IndirectCall { .. }) {
+                copies.clear();
+            }
+            copies.retain(|r| !i.writes.contains(r));
+            if copy {
+                copies.extend(dst);
+            }
+        }
+    }
+    if from_stack_pointer { variable && !given_back } else { variable || reloaded }
+}
+
 /// Clear `inline` on pending assignments whose expression reads memory that a write to `written`
 /// may overlap. `None` is a write whose bytes aren't known, which may overlap any read.
 fn invalidate_memory_readers(map: &mut BTreeMap<String, PendingAssign>, written: Option<&MemOp>, frame: FrameBases) {
@@ -268,6 +318,8 @@ struct Lifter<'a> {
     arg_regs: &'static [&'static str],
     /// Win64: calls take arguments 5+ from the stack at `[rsp+0x20]`, `[rsp+0x28]`, …
     win64: bool,
+    /// x86 without a frame pointer: `rbp` is written and read like any other register.
+    rbp_is_a_variable: bool,
     /// Jump targets that leave the function (tail calls).
     tail_calls: &'a [u64],
     ret_reg: String,
@@ -543,7 +595,7 @@ impl Lifter<'_> {
             }
             return format!("*({ty}*){a:#x}");
         }
-        let frame = matches!(m.base.as_deref(), Some("rbp" | "ebp" | "bp" | "x29"));
+        let frame = matches!(m.base.as_deref(), Some("rbp" | "ebp" | "bp" | "x29")) && !self.rbp_is_a_variable;
         let stack = matches!(m.base.as_deref(), Some("rsp" | "esp" | "sp"));
         if m.index.is_none() && (frame || stack) {
             let prefix = if frame { if m.disp < 0 { "var" } else { "arg" } } else { "stack" };
@@ -600,6 +652,7 @@ impl Lifter<'_> {
                         mode: self.mode,
                         arg_regs: self.arg_regs,
                         win64: self.win64,
+                        rbp_is_a_variable: self.rbp_is_a_variable,
                         tail_calls: self.tail_calls,
                         ret_reg: String::new(),
                         calls: BTreeSet::new(),
@@ -851,7 +904,11 @@ impl Lifter<'_> {
                     _ => None,
                 }),
             };
-            let frame_reg = |r: &str| matches!(canonical_reg(r).as_str(), "rsp" | "rbp" | "sp" | "x29" | "x30");
+            let rbp_is_a_variable = self.rbp_is_a_variable;
+            let frame_reg = |r: &str| match canonical_reg(r).as_str() {
+                "rbp" => !rbp_is_a_variable,
+                r => matches!(r, "rsp" | "sp" | "x29" | "x30"),
+            };
             match (i.kind, &i.flow) {
                 // Keep the exclusive monitor, SIMD pair stores and operands without a C form in assembly,
                 // and a move of a SIMD register to itself: it clears the rest of the register.
@@ -1063,7 +1120,10 @@ impl Lifter<'_> {
                         Some(Op::Mem(m)) => match m.addr {
                             Some(a) => self.address_of(a),
                             None => {
-                                let frame = matches!(m.base.as_deref(), Some("rbp" | "ebp" | "rsp" | "esp" | "x29" | "sp")) && m.index.is_none();
+                                let frame = match m.base.as_deref() {
+                                    Some("rbp" | "ebp") => !rbp_is_a_variable,
+                                    base => matches!(base, Some("rsp" | "esp" | "x29" | "sp")),
+                                } && m.index.is_none();
                                 if frame { format!("&{}", self.mem(m)) } else { self.mem_addr(m) }
                             }
                         },
@@ -1967,8 +2027,20 @@ pub fn lift(img: &Image, prog: &Program, f: &Function, names: &dyn Fn(u64) -> Op
     };
     let signature = format!("{ret_ty} {name}({})", params.iter().map(|p| format!("int64_t {p}")).collect::<Vec<_>>().join(", "));
     let win64 = mode == Mode::X64 && img.bin.format == Format::Pe;
-    let mut lifter =
-        Lifter { img, prog, names, mode, arg_regs, win64, tail_calls: &f.tail_calls, ret_reg, calls: BTreeSet::new(), strings: Vec::new(), asm_fallbacks: 0 };
+    let mut lifter = Lifter {
+        img,
+        prog,
+        names,
+        mode,
+        arg_regs,
+        win64,
+        rbp_is_a_variable: rbp_is_a_variable(mode, &per_block),
+        tail_calls: &f.tail_calls,
+        ret_reg,
+        calls: BTreeSet::new(),
+        strings: Vec::new(),
+        asm_fallbacks: 0,
+    };
     let n = f.blocks.len();
     let stack_is_frame = match mode {
         Mode::A64 => !per_block.iter().flatten().any(replaces_a64_stack),
@@ -2366,6 +2438,59 @@ mod tests {
         assert!(p.text.contains("x19 = x0;") && p.text.contains("w1 = w2;"), "{}", p.text);
         assert!(p.text.contains("w0 = 0xff00ff00;"), "{}", p.text);
         assert!(!p.text.contains("zr"), "{}", p.text);
+    }
+
+    fn lift_x86(arch: craft_anything_formats::Arch, code: &[u8]) -> String {
+        let image = Image::raw(Arc::from(code), arch, 0x1000);
+        let program = Program::analyze(&image, &Limits::default(), &NoControl).unwrap();
+        lift(&image, &program, program.functions.get(&0x1000).unwrap(), &|_| None).text
+    }
+
+    /// Without frame pointers `rbp` holds any value: `mov ebp, edx` had no line, and memory
+    /// reached through it was named like a local variable.
+    #[test]
+    fn rbp_is_an_ordinary_register_in_a_function_without_a_frame_pointer() {
+        use craft_anything_formats::Arch;
+        // push rbp; mov ebp, edx; add ebp, esi; mov eax, ebp; pop rbp; ret
+        let t = lift_x86(Arch::X86_64, &[0x55, 0x89, 0xd5, 0x01, 0xf5, 0x89, 0xe8, 0x5d, 0xc3]);
+        assert!(t.contains("ebp = edx;") && t.contains("ebp += esi;") && t.contains("eax = ebp;"), "{t}");
+        // push rbp; mov rbp, rdi; mov eax, [rbp-8]; lea rcx, [rbp+16]; pop rbp; ret
+        let t = lift_x86(Arch::X86_64, &[0x55, 0x48, 0x89, 0xfd, 0x8b, 0x45, 0xf8, 0x48, 0x8d, 0x4d, 0x10, 0x5d, 0xc3]);
+        assert!(t.contains("rbp = rdi;") && t.contains("eax = *(uint32_t*)(rbp - 8);") && t.contains("rcx = rbp + 16;"), "{t}");
+        // push ebp; mov ebp, [esp+8]; mov eax, [ebp+4]; pop ebp; ret: a 32-bit argument
+        let t = lift_x86(Arch::X86, &[0x55, 0x8b, 0x6c, 0x24, 0x08, 0x8b, 0x45, 0x04, 0x5d, 0xc3]);
+        assert!(t.contains("ebp = stack_8;") && t.contains("eax = *(uint32_t*)(ebp + 4);"), "{t}");
+        // mov rbp, rdi; mov eax, [rbp+8]; mov rsp, rbp; ret: to another stack
+        let t = lift_x86(Arch::X86_64, &[0x48, 0x89, 0xfd, 0x8b, 0x45, 0x08, 0x48, 0x89, 0xec, 0xc3]);
+        assert!(t.contains("rbp = rdi;") && t.contains("eax = *(uint32_t*)(rbp + 8);"), "{t}");
+    }
+
+    /// Every way a compiler sets up, restores or inherits a frame pointer still names locals.
+    #[test]
+    fn frame_pointers_keep_naming_local_variables() {
+        use craft_anything_formats::Arch::{X86, X86_64};
+        for (arch, code) in [
+            // push rbp; mov rbp, rsp; mov [rbp-8], edi; mov ebp, 1 (stray code); pop rbp; ret
+            (X86_64, &[0x55, 0x48, 0x89, 0xe5, 0x89, 0x7d, 0xf8, 0xbd, 0x01, 0x00, 0x00, 0x00, 0x5d, 0xc3][..]),
+            // mov rax, rsp; push rbp; lea rbp, [rax-0x40]; mov [rbp-8], edi; pop rbp; ret
+            (X86_64, &[0x48, 0x89, 0xe0, 0x55, 0x48, 0x8d, 0x68, 0xc0, 0x89, 0x7d, 0xf8, 0x5d, 0xc3]),
+            // mov [rsp-8], rbp; lea rbp, [rsp-8]; mov [rbp-8], edi; mov rbp, [rsp-8]; ret
+            (X86_64, &[0x48, 0x89, 0x6c, 0x24, 0xf8, 0x48, 0x8d, 0x6c, 0x24, 0xf8, 0x89, 0x7d, 0xf8, 0x48, 0x8b, 0x6c, 0x24, 0xf8, 0xc3]),
+            // push rbp; lea rbp, [rsp]; mov [rbp-8], edi; mov rsp, rbp; mov rbp, [rbp]; add rsp, 8; ret
+            (X86_64, &[0x55, 0x48, 0x8d, 0x2c, 0x24, 0x89, 0x7d, 0xf8, 0x48, 0x89, 0xec, 0x48, 0x8b, 0x6d, 0x00, 0x48, 0x83, 0xc4, 0x08, 0xc3]),
+            // bts rbp, 60; push rbp; lea rbp, [rsp]; mov [rbp-8], edi; pop rbp; btr rbp, 60; ret
+            (X86_64, &[0x48, 0x0f, 0xba, 0xed, 0x3c, 0x55, 0x48, 0x8d, 0x2c, 0x24, 0x89, 0x7d, 0xf8, 0x5d, 0x48, 0x0f, 0xba, 0xf5, 0x3c, 0xc3]),
+            // push ebp; lea ebp, [esp-0x78]; mov [ebp-8], edi; add ebp, 0x78; leave; ret
+            (X86, &[0x55, 0x8d, 0x6c, 0x24, 0x88, 0x89, 0x7d, 0xf8, 0x83, 0xc5, 0x78, 0xc9, 0xc3]),
+            // enter 16, 0; mov [ebp-8], edi; leave; ret
+            (X86, &[0xc8, 0x10, 0x00, 0x00, 0x89, 0x7d, 0xf8, 0xc9, 0xc3]),
+            // mov [rbp-8], edi; ret: the frame is another function's
+            (X86_64, &[0x89, 0x7d, 0xf8, 0xc3]),
+        ] {
+            let t = lift_x86(arch, code);
+            let local = |line: &str| line.ends_with(" = edi;") && ["var_", "arg_"].iter().any(|name| line.trim_start().starts_with(name));
+            assert!(t.lines().any(local) && !t.contains("*)("), "{t}");
+        }
     }
 
     #[test]

@@ -3456,6 +3456,11 @@ Owner: open · Status: in progress
       — claimed: Plastic-time, branch bugfix/r3.11-pseudo-call-arg-followups
 - [x] In pseudo-C, keep argument loads before writes that may change them when the width is unknown, the frame slot is indexed, the segments differ, the instruction is not modelled or the load reads a literal, and stop a Win64 outgoing stack argument folding after a write to its slot (#2119 follow-up).
       — claimed: Plastic-time, branch bugfix/r3.11-pseudo-memory-write-overlap
+- [x] The pseudo-C of x86 code built without frame pointers shows what is written to `rbp`, and
+      memory reached through it as memory, not as a local variable. Those writes had no line at all
+      while later lines used the register. The value-flow tool follows `rbp` in the same functions;
+      a function with a frame pointer reads as before
+      — claimed: haranishi, branch bugfix/r3.11-x86-pseudo-rbp-as-a-variable
 - [x] Preserve argument loads across implicit and multi-register writes, and limit fixed-width Win64 slot invalidation to overlapping offsets (#2124 follow-up).
       — claimed: Plastic-time, branch bugfix/r3.11-pseudo-write-footprints
 - [x] `native_source_folder_write` uses the built-in decompiler only: use Ghidra in Deep mode when

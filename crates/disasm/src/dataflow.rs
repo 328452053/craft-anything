@@ -5,6 +5,7 @@
 use crate::decode::{ArmConsts, Flow, Insn, Kind, Mode, Op};
 use crate::image::Image;
 use crate::program::{Function, Program};
+use crate::pseudo::rbp_is_a_variable;
 use craft_anything_formats::{Format, hex_addr};
 use serde::Serialize;
 use std::collections::{BTreeMap, BTreeSet};
@@ -137,6 +138,8 @@ pub fn def_use(img: &Image, prog: &Program, f: &Function, max_nodes: usize, max_
         complete_blocks.push(complete);
         blocks.push(v);
     }
+    let rbp_is_a_variable = rbp_is_a_variable(mode, &blocks);
+    let ignored = |r: &str| ignored(mode, r) && !(r == "rbp" && rbp_is_a_variable);
     // Nodes: parameters, then the instructions already charged above.
     let mut node_of: BTreeMap<u64, usize> = BTreeMap::new();
     for v in &blocks {
@@ -148,7 +151,7 @@ pub fn def_use(img: &Image, prog: &Program, f: &Function, max_nodes: usize, max_
                 kind: "instruction",
                 addr: Some(i.addr),
                 text: i.text(),
-                defines: i.writes.iter().filter(|w| !ignored(mode, w)).cloned().collect(),
+                defines: i.writes.iter().filter(|w| !ignored(w)).cloned().collect(),
             });
         }
     }
@@ -199,7 +202,7 @@ pub fn def_use(img: &Image, prog: &Program, f: &Function, max_nodes: usize, max_
             return;
         }
         for w in &i.writes {
-            if !ignored(mode, w) {
+            if !ignored(w) {
                 let definitions = cur.entry(w.clone()).or_default();
                 // A skipped call keeps the earlier value; an unconditional write replaces it.
                 if !conditional_call {
@@ -261,7 +264,7 @@ pub fn def_use(img: &Image, prog: &Program, f: &Function, max_nodes: usize, max_
         for i in v {
             let Some(&me) = node_of.get(&i.addr) else { continue };
             for r in &i.reads {
-                if ignored(mode, r) {
+                if ignored(r) {
                     continue;
                 }
                 for &d in cur.get(r).map(|s| s.iter().copied().collect::<Vec<_>>()).unwrap_or_default().iter() {
@@ -280,12 +283,7 @@ pub fn def_use(img: &Image, prog: &Program, f: &Function, max_nodes: usize, max_
             }
             let is_store = matches!(i.kind, Kind::Store | Kind::StorePair) || (i.mode_writes_memory());
             if is_store && out.effects.len() < 4096 {
-                out.effects.push(Effect {
-                    addr: i.addr,
-                    kind: "store",
-                    text: i.text(),
-                    inputs: i.reads.iter().filter(|r| !ignored(mode, r)).cloned().collect(),
-                });
+                out.effects.push(Effect { addr: i.addr, kind: "store", text: i.text(), inputs: i.reads.iter().filter(|r| !ignored(r)).cloned().collect() });
             }
             if matches!(i.flow, Flow::Call { .. } | Flow::IndirectCall { .. }) && out.effects.len() < 4096 {
                 let name = match i.flow {
@@ -351,6 +349,17 @@ mod tests {
             }
             assert!(!call.defines.iter().any(|r| matches!(r.as_str(), "rax" | "rcx" | "rdx" | "eax" | "ecx" | "edx")), "{flow:?}");
             assert!(flow.edges.iter().any(|e| e.from == call.id && e.to == ret.id && e.register == "r0"), "{flow:?}");
+        }
+    }
+
+    /// Built without frame pointers, a function keeps values in `rbp`.
+    #[test]
+    fn a_value_kept_in_rbp_reaches_its_use_unless_rbp_is_the_frame_pointer() {
+        // push rbp; mov rbp, rdi (then rsp); mov rax, rbp; pop rbp; ret
+        for (source, tracked) in [(0xfd, true), (0xe5, false)] {
+            let flow = raw_flow(vec![0x55, 0x48, 0x89, source, 0x48, 0x89, 0xe8, 0x5d, 0xc3], craft_anything_formats::Arch::X86_64, false);
+            let at = |addr| flow.nodes.iter().find(|n| n.addr == Some(addr)).unwrap().id;
+            assert_eq!(flow.edges.iter().any(|e| e.from == at(0x1001) && e.to == at(0x1004) && e.register == "rbp"), tracked, "{flow:?}");
         }
     }
 
