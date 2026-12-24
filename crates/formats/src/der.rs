@@ -373,6 +373,53 @@ fn normalize_name_text(text: &str) -> String {
     out
 }
 
+/// The decoded values of every attribute `attribute_oid` (dotted, e.g. "2.5.4.10" for O) in a
+/// DER X.509 `Name`, in order, exactly as encoded: not escaped, trimmed or case-folded. `None`
+/// when the input is not exactly one well-formed `Name` (a non-minimal length, an invalid
+/// attribute id or an RDN without attributes is refused too), or when a matching value is not a
+/// decodable string, so a caller can't mistake a malformed name for one without the attribute.
+/// Stricter than [`name`], which shows whatever it can read.
+pub fn name_attribute_values(name_der: &[u8], attribute_oid: &str) -> Option<Vec<String>> {
+    let name = read(name_der, 0)?;
+    if name.tag != 0x30 || name.non_minimal_length || name.end() != name_der.len() {
+        return None;
+    }
+    let mut values = Vec::new();
+    let mut consumed = name.content;
+    for set in children(name_der, &name) {
+        // An RDN holds at least one attribute.
+        if set.tag != 0x31 || set.non_minimal_length || set.len == 0 {
+            return None;
+        }
+        consumed = set.end();
+        let mut set_end = set.content;
+        for atv in children(name_der, &set) {
+            set_end = atv.end();
+            let kids = children(name_der, &atv);
+            let (Some(oid_tlv), Some(value), None) = (kids.first(), kids.get(1), kids.get(2)) else {
+                return None;
+            };
+            if atv.tag != 0x30 || oid_tlv.tag != 0x06 || value.end() != atv.end() {
+                return None;
+            }
+            if [atv, *oid_tlv, *value].iter().any(|part| part.non_minimal_length) {
+                return None;
+            }
+            let id = oid(oid_tlv.bytes(name_der)?);
+            if id == "invalid" {
+                return None;
+            }
+            if id == attribute_oid {
+                values.push(string_value(value.tag, value.bytes(name_der)?)?);
+            }
+        }
+        if set_end != set.end() {
+            return None;
+        }
+    }
+    (consumed == name.end()).then_some(values)
+}
+
 /// A distinguished name as `CN=…, O=…`.
 pub fn name(data: &[u8], seq: &Tlv) -> String {
     let mut parts = Vec::new();
@@ -808,6 +855,87 @@ mod tests {
         // One RDN containing a common name and an organization.
         let data = b"\x30\x16\x31\x14\x30\x08\x06\x03\x55\x04\x03\x0c\x01a\x30\x08\x06\x03\x55\x04\x0a\x0c\x01b";
         assert_eq!(name(data, &read(data, 0).unwrap()), "CN=a+O=b");
+    }
+
+    #[test]
+    fn name_attribute_values_are_exact_and_refuse_malformed_names() {
+        let data = b"\x30\x16\x31\x14\x30\x08\x06\x03\x55\x04\x03\x0c\x01a\x30\x08\x06\x03\x55\x04\x0a\x0c\x01b";
+        assert_eq!(name_attribute_values(data, "2.5.4.10"), Some(vec!["b".to_string()]));
+        assert_eq!(name_attribute_values(data, "2.5.4.3"), Some(vec!["a".to_string()]));
+        assert_eq!(name_attribute_values(data, "2.5.4.11"), Some(vec![]));
+        // A value with separators comes back as encoded, not escaped.
+        let cert = craft_anything_testkit::android::certificate_der("Alpha, O=Beta", "One+Two");
+        let parts = certificate_parts(&cert).unwrap();
+        assert_eq!(name_attribute_values(parts.subject, "2.5.4.10"), Some(vec!["One+Two".to_string()]));
+        // Trailing bytes, a truncated name, a non-SET RDN and an undecodable value are refused.
+        let mut trailing = data.to_vec();
+        trailing.push(0);
+        assert_eq!(name_attribute_values(&trailing, "2.5.4.10"), None);
+        assert_eq!(name_attribute_values(&data[..data.len() - 1], "2.5.4.10"), None);
+        let not_set = b"\x30\x0a\x30\x08\x06\x03\x55\x04\x0a\x0c\x01b";
+        assert_eq!(name_attribute_values(not_set, "2.5.4.10"), None);
+        let empty = b"\x30\x0b\x31\x09\x30\x07\x06\x03\x55\x04\x0a\x0c\x00";
+        assert_eq!(name_attribute_values(empty, "2.5.4.10"), Some(vec![String::new()]));
+        let invalid_utf8 = b"\x30\x0c\x31\x0a\x30\x08\x06\x03\x55\x04\x0a\x0c\x01\xff";
+        assert_eq!(name_attribute_values(invalid_utf8, "2.5.4.10"), None);
+        assert_eq!(name_attribute_values(b"", "2.5.4.10"), None);
+    }
+
+    /// Concatenated parts wrapped in one short-form TLV.
+    fn wrap(tag: u8, parts: &[&[u8]]) -> Vec<u8> {
+        let content = parts.concat();
+        let mut out = vec![tag, u8::try_from(content.len()).unwrap()];
+        assert!(content.len() < 128);
+        out.extend(content);
+        out
+    }
+
+    /// The same short-form TLV with its length in a redundant long form.
+    fn long_form(tlv: &[u8]) -> Vec<u8> {
+        let mut out = vec![tlv[0], 0x81, tlv[1]];
+        out.extend_from_slice(&tlv[2..]);
+        out
+    }
+
+    #[test]
+    fn name_attribute_values_refuse_non_minimal_lengths_at_every_level() {
+        let build = |redundant: Option<usize>| {
+            let encode = |level: usize, tlv: Vec<u8>| if redundant == Some(level) { long_form(&tlv) } else { tlv };
+            let oid = encode(0, wrap(0x06, &[b"\x55\x04\x0a"]));
+            let value = encode(1, wrap(0x0c, &[b"b"]));
+            let attribute = encode(2, wrap(0x30, &[&oid, &value]));
+            let set = encode(3, wrap(0x31, &[&attribute]));
+            encode(4, wrap(0x30, &[&set]))
+        };
+        assert_eq!(name_attribute_values(&build(None), "2.5.4.10"), Some(vec!["b".to_string()]));
+        for level in 0..5 {
+            let data = build(Some(level));
+            assert_eq!(name_attribute_values(&data, "2.5.4.10"), None, "level {level}");
+            // The reader used for reports still shows the name.
+            assert_eq!(name(&data, &read(&data, 0).unwrap()), "O=b", "level {level}");
+        }
+    }
+
+    #[test]
+    fn name_attribute_values_refuse_invalid_attribute_ids() {
+        let organization = wrap(0x31, &[&wrap(0x30, &[b"\x06\x03\x55\x04\x0a", b"\x0c\x01b"])]);
+        let with_id = |id: &[u8]| wrap(0x30, &[&wrap(0x31, &[&wrap(0x30, &[&wrap(0x06, &[id]), b"\x0c\x01a"])]), &organization]);
+        // A well-formed id that isn't the one asked for is passed over.
+        assert_eq!(name_attribute_values(&with_id(b"\x55\x04\x03"), "2.5.4.10"), Some(vec!["b".to_string()]));
+        // Empty, cut short, and padded with a leading zero group.
+        for id in [&b""[..], b"\x55\x84", b"\x55\x04\x80\x0a"] {
+            assert_eq!(name_attribute_values(&with_id(id), "2.5.4.10"), None, "{id:x?}");
+        }
+    }
+
+    #[test]
+    fn name_attribute_values_refuse_an_empty_rdn_set() {
+        let organization = wrap(0x31, &[&wrap(0x30, &[b"\x06\x03\x55\x04\x0a", b"\x0c\x01b"])]);
+        assert_eq!(name_attribute_values(&wrap(0x30, &[b"\x31\x00", &organization]), "2.5.4.10"), None);
+        assert_eq!(name_attribute_values(&wrap(0x30, &[&organization, b"\x31\x00"]), "2.5.4.10"), None);
+        assert_eq!(name_attribute_values(b"\x30\x02\x31\x00", "2.5.4.10"), None);
+        // A name with no RDNs at all is well formed.
+        assert_eq!(name_attribute_values(b"\x30\x00", "2.5.4.10"), Some(vec![]));
     }
 
     #[test]
