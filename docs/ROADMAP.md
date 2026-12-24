@@ -3628,6 +3628,8 @@ Owner: open · Status: in progress
 - [x] Keep quoted Flutter marker strings as weak hints without identifying an unrelated native
       program as Flutter or directing the reader to its supposed Dart code (#2738).
       — claimed: Afloat16, branch bugfix/r3.12-flutter-marker-triage
+- [x] Mark capped native-layout sources as partial and preserve source limits and coverage when browsing saved or inline evidence, without changing retained-page cursors (#2740).
+      — claimed: Afloat16, branch bugfix/r3.12-native-layout-evidence-caps
 - [x] Look up demangled names once per native function search instead of rescanning the symbol
       inventory for every function, preserving the first alias, user names and returned evidence (#2743).
       — claimed: Afloat16, branch bugfix/r3.12-native-search-symbol-lookup
