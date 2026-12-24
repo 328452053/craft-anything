@@ -200,6 +200,9 @@ pub enum Op {
         shift: Shift,
         amount: u8,
     },
+    /// An operand with no form here: a vector or one of its elements, a fraction, a condition, a
+    /// system register, or a shifted A32 register.
+    Unknown,
 }
 
 /// How an [`Op::Shifted`] register is changed before use: a shift, or an extension from the width
@@ -751,6 +754,8 @@ fn decode_a64(bytes: &[u8], addr: u64, fmt: bool) -> Option<Insn> {
     let mut reads: Vec<String> = Vec::new();
     let mut writes: Vec<String> = Vec::new();
     let mut target = None;
+    // Empty when another kind of register comes first: general ones after it are only read
+    // (`scvtf d0, w0`).
     let mut first_reg: Option<String> = None;
     let mut regs_in_order: Vec<String> = Vec::new();
     let wide = matches!(inst.operands.first(), Some(Operand::Register(A64Size::X, _) | Operand::RegisterOrSP(A64Size::X, _)));
@@ -867,7 +872,15 @@ fn decode_a64(bytes: &[u8], addr: u64, fmt: bool) -> Option<Insn> {
                     push_unique(&mut writes, base);
                 }
             }
-            _ => ops.push(Op::Imm(0)),
+            Operand::SIMDRegister(size, n) => {
+                ops.push(Op::Reg(format!("{size:?}{n}").to_ascii_lowercase()));
+                first_reg.get_or_insert_default();
+            }
+            Operand::ImmediateDouble(v) if v.trunc() == v => ops.push(Op::Imm(v as i64)),
+            _ => {
+                ops.push(Op::Unknown);
+                first_reg.get_or_insert_default();
+            }
         }
     }
     // Move-wide immediates: MOVN moves the inverted value, MOVK replaces only its 16 bits.
@@ -927,6 +940,20 @@ fn decode_a64(bytes: &[u8], addr: u64, fmt: bool) -> Option<Insn> {
         _ => (Flow::Next, None),
     };
     let kind = match inst.opcode {
+        // `add d0, d1, d2` adds integers, which `d0 = d1 + d2` doesn't say.
+        Opcode::ADD | Opcode::SUB if first_reg.as_deref() == Some("") => Kind::Other,
+        // To or from a general register the bits move unconverted, which `x0 = d0` doesn't say.
+        Opcode::FMOV
+            if matches!(
+                (inst.operands.first(), inst.operands.get(1)),
+                (Some(Operand::SIMDRegister(..)), Some(Operand::SIMDRegister(..) | Operand::ImmediateDouble(_)))
+            ) =>
+        {
+            Kind::Mov
+        }
+        Opcode::FADD => Kind::Add,
+        Opcode::FSUB => Kind::Sub,
+        Opcode::FMUL => Kind::Mul,
         Opcode::ADRP => Kind::Adrp,
         Opcode::ADR => Kind::Adr,
         Opcode::ADD | Opcode::ADDS => Kind::Add,
@@ -939,7 +966,7 @@ fn decode_a64(bytes: &[u8], addr: u64, fmt: bool) -> Option<Insn> {
         Opcode::MADD | Opcode::MSUB | Opcode::SMULL | Opcode::UMULL => Kind::Mul,
         Opcode::SDIV | Opcode::UDIV => Kind::Div,
         Opcode::LDAXR | Opcode::LDAXRB | Opcode::LDAXRH => Kind::Load,
-        Opcode::LDP | Opcode::LDPSW | Opcode::LDXP | Opcode::LDAXP => Kind::LoadPair,
+        Opcode::LDP | Opcode::LDNP | Opcode::LDPSW | Opcode::LDXP | Opcode::LDAXP => Kind::LoadPair,
         Opcode::STP | Opcode::STNP => Kind::StorePair,
         Opcode::B
         | Opcode::Bcc(_)
@@ -1003,7 +1030,9 @@ fn decode_a64(bytes: &[u8], addr: u64, fmt: bool) -> Option<Insn> {
         }
         _ => {
             let mut it = regs_in_order.into_iter();
-            if let Some(d) = it.next() {
+            if first_reg.as_deref() != Some("")
+                && let Some(d) = it.next()
+            {
                 if first_reg.as_deref() == Some("zr")
                     && (op_name.ends_with('S')
                         || matches!(
@@ -1048,7 +1077,9 @@ fn decode_a64(bytes: &[u8], addr: u64, fmt: bool) -> Option<Insn> {
     if matches!(flow, Flow::Call { .. } | Flow::IndirectCall { .. }) {
         push_unique(&mut writes, "x30".into());
     }
-    let sets_flags = matches!(inst.opcode, Opcode::SUBS | Opcode::ADDS | Opcode::ANDS | Opcode::CCMP | Opcode::CCMN) || op_name.starts_with("FCMP");
+    let sets_flags = matches!(inst.opcode, Opcode::SUBS | Opcode::ADDS | Opcode::ANDS | Opcode::CCMP | Opcode::CCMN)
+        || op_name.starts_with("FCMP")
+        || op_name.starts_with("FCCMP");
     let (mnemonic, operands) = if fmt {
         let (m, o) = split_text(&inst.to_string());
         (m, absolutize(&o, if inst.opcode == Opcode::ADRP { addr & !0xfff } else { addr }))
@@ -1265,7 +1296,7 @@ fn decode_a32(mode: Mode, bytes: &[u8], addr: u64, fmt: bool) -> Option<Insn> {
             }
             Operand::Imm12(v) => ops.push(Op::Imm(i64::from(v))),
             Operand::Imm32(v) => ops.push(Op::Imm(i64::from(v))),
-            _ => ops.push(Op::Imm(0)),
+            _ => ops.push(Op::Unknown),
         }
     }
     let conditional = inst.condition != C::AL;

@@ -3466,6 +3466,11 @@ Owner: open · Status: in progress
 - [x] Lift AArch64 `cmn` (`adds xzr/wzr, …`) branch conditions as `(a + b) <op> 0` and omit
       discarded `xzr`/`wzr` assignments in pseudo-C.
       — claimed: Plastic-time, branch bugfix/r3.11-a64-cmn-zero-destination
+- [x] In pseudo-C, name floating-point and SIMD registers of arm64 code instead of printing 0: `str
+      d0, [x0]` reads `*(double*)(x0) = d0;`, and a branch after `fcmp` compares the two registers,
+      also when one is not a number. Vectors, conversions and other operands without a C form,
+      shifted registers of 32-bit ARM included, are shown as the instruction.
+      — claimed: haranishi, branch bugfix/r3.11-arm64-pseudo-floating-point
 - [x] Keep stand-in response samples distinct when headers, content types or body-availability metadata differ.
       Compare header names without case and ignore ordering between different names, preserving each name's value order.
       At the sample cap, a usable answer can replace an unavailable 304 for the same path, query and request key;

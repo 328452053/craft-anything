@@ -312,6 +312,54 @@ fn ty(size: u8) -> &'static str {
     }
 }
 
+/// The C type of an A64 floating-point or SIMD register's value, by its name (`d0` is a double).
+fn fp_type(reg: &str) -> Option<&'static str> {
+    match reg.as_bytes() {
+        [size, b'0'..=b'9', ..] => match size {
+            b'b' => Some("uint8_t"),
+            b'h' => Some("_Float16"),
+            b's' => Some("float"),
+            b'd' => Some("double"),
+            b'q' => Some("uint128_t"),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+/// [`fp_type`] of the register an instruction moves to or from memory.
+fn data_type(i: &Insn) -> Option<&'static str> {
+    if let Some(Op::Reg(r)) = i.ops.first() { fp_type(r) } else { None }
+}
+
+/// Whether `i` changes a register that the condition rebuilt from the flags of `src` names, or the
+/// flags without saying so: compilers move comparisons into functions that several places call.
+fn changes_compared(i: &Insn, src: &Insn) -> bool {
+    if matches!(i.flow, Flow::Call { .. } | Flow::IndirectCall { .. }) {
+        return true;
+    }
+    // After anything but a comparison the condition is about the result.
+    let compares = matches!(src.kind, Kind::Cmp | Kind::Test) || src.mnemonic.starts_with("fcmp") || is_zero_reg(src.ops.first());
+    let named = if compares { src.ops.len() } else { 1 };
+    let vector = |r: &str| fp_type(r).and(r.get(1..)).map(str::to_string);
+    // Floating-point registers aren't in `writes`; `s0`, `d0` and `q0` are one register.
+    let results = match i.kind {
+        Kind::Store | Kind::StorePair | Kind::Cmp | Kind::Test => 0,
+        Kind::LoadPair => 2,
+        _ => 1,
+    };
+    let sets = |r: &String| {
+        i.writes.iter().any(|w| w == r || *w == canonical_reg(r))
+            || vector(r)
+                .is_some_and(|v| i.ops.iter().take(results).any(|o| matches!(o, Op::Unknown) || matches!(o, Op::Reg(d) if vector(d).as_ref() == Some(&v))))
+    };
+    src.ops.iter().take(named).any(|o| match o {
+        Op::Reg(reg) | Op::Shifted { reg, .. } => sets(reg),
+        Op::Mem(m) => m.base.iter().chain(&m.index).any(sets),
+        _ => false,
+    })
+}
+
 /// Dereference a scalar load with its encoded width and sign extension.
 fn scalar_deref(mode: Mode, i: &Insn, addr: &str) -> String {
     let word = matches!(i.ops.first(), Some(Op::Reg(r)) if r.starts_with('w'));
@@ -319,7 +367,7 @@ fn scalar_deref(mode: Mode, i: &Insn, addr: &str) -> String {
         Mode::A32 | Mode::T32 => "uint32_t",
         Mode::A64 => {
             let (width, signed) = scalar_load(i);
-            let name = ty(width);
+            let name = data_type(i).unwrap_or(ty(width));
             if signed {
                 name.trim_start_matches('u')
             } else if width == 0 {
@@ -482,6 +530,10 @@ impl Lifter<'_> {
     }
 
     fn mem(&mut self, m: &MemOp) -> String {
+        self.mem_as(m, ty(m.size))
+    }
+
+    fn mem_as(&mut self, m: &MemOp, ty: &str) -> String {
         if let Some(seg) = &m.seg {
             return format!("{seg}:[{}]", self.mem_addr(m));
         }
@@ -489,7 +541,7 @@ impl Lifter<'_> {
             if let Some(n) = self.addr_name(a) {
                 return n;
             }
-            return format!("*({}*){a:#x}", ty(m.size));
+            return format!("*({ty}*){a:#x}");
         }
         let frame = matches!(m.base.as_deref(), Some("rbp" | "ebp" | "bp" | "x29"));
         let stack = matches!(m.base.as_deref(), Some("rsp" | "esp" | "sp"));
@@ -507,7 +559,7 @@ impl Lifter<'_> {
         if m.disp != 0 || parts.is_empty() {
             parts.push(imm(m.disp));
         }
-        format!("*({}*)({})", ty(m.size), parts.join(" + ").replace("+ -", "- "))
+        format!("*({ty}*)({})", parts.join(" + ").replace("+ -", "- "))
     }
 
     /// An index register as it enters the address: extended when the instruction extends it
@@ -527,6 +579,7 @@ impl Lifter<'_> {
             Op::Mem(m) => self.mem(m),
             Op::Addr(a) => self.address_of(*a),
             Op::Shifted { reg, shift, amount } => shifted(reg, *shift, *amount),
+            Op::Unknown => "/* unknown */".into(),
         }
     }
 
@@ -684,6 +737,11 @@ impl Lifter<'_> {
             for w in &i.writes {
                 read_after_set.remove(w);
             }
+            // An operand with no form here may read any register: no assignment moves past it.
+            if i.kind != Kind::Nop && i.ops.contains(&Op::Unknown) {
+                consts.clear();
+                defs.values_mut().for_each(|p| p.inline = None);
+            }
             // A memory write moves no load past it that may read the bytes it writes, and an
             // outgoing stack argument it may change no longer folds to the value stored before it.
             let mem_op = |o: &Op| if let Op::Mem(m) = o { Some(accessed(self.mode, i, m)) } else { None };
@@ -760,7 +818,11 @@ impl Lifter<'_> {
                 continue;
             }
             let d = i.ops.first().map(|o| self.op(o));
-            let s = i.ops.get(1).map(|o| self.op(o));
+            let fp = data_type(i);
+            let s = i.ops.get(1).map(|o| match (o, fp) {
+                (Op::Mem(m), Some(ty)) => self.mem_as(m, ty),
+                _ => self.op(o),
+            });
             let t = i.ops.get(2).map(|o| self.op(o));
             let mut stmt: Option<String> = None;
             // set when this statement leaves its destination holding a known constant
@@ -791,8 +853,16 @@ impl Lifter<'_> {
             };
             let frame_reg = |r: &str| matches!(canonical_reg(r).as_str(), "rsp" | "rbp" | "sp" | "x29" | "x30");
             match (i.kind, &i.flow) {
-                // Keep the exclusive monitor and unrepresented SIMD pair operands in assembly.
-                _ if exclusive_memory || (i.kind == Kind::StorePair && !matches!(i.ops.first(), Some(Op::Reg(_)))) => {
+                // Keep the exclusive monitor, SIMD pair stores and operands without a C form in assembly,
+                // and a move of a SIMD register to itself: it clears the rest of the register.
+                _ if exclusive_memory
+                    || (i.kind == Kind::StorePair && fp.is_some())
+                    || (i.kind == Kind::Mov && fp.is_some() && i.ops.first() == i.ops.get(1))
+                    || (i.flow == Flow::Next && i.kind != Kind::Nop && i.ops.contains(&Op::Unknown)) =>
+                {
+                    if i.sets_flags {
+                        flag_src = Some(i);
+                    }
                     self.asm_fallbacks += 1;
                     stmt = Some(format!("__asm(\"{}\");", escape(&i.text())));
                 }
@@ -893,7 +963,9 @@ impl Lifter<'_> {
                 }
                 (_, Flow::Jump { .. } | Flow::Cond { .. } | Flow::Stop) => {
                     if let Flow::Cond { target } = i.flow {
-                        cond = Some(self.condition(i.cond.as_ref(), flag_src));
+                        // The comparison names its registers, so it only holds while they do.
+                        let since = |f: &&Insn| insns.iter().take(k).rev().take_while(|n| !std::ptr::eq(*n, *f)).any(|n| changes_compared(n, f));
+                        cond = Some(self.condition(i.cond.as_ref(), flag_src.filter(|f| !since(f))));
                         taken = Some(target);
                     }
                     if matches!(i.flow, Flow::Stop) {
@@ -1089,7 +1161,7 @@ impl Lifter<'_> {
                 }
                 (Kind::Store, _) if i.ops.len() >= 2 => {
                     let target = match i.refs.first() {
-                        Some(&r) => self.addr_name(r).unwrap_or_else(|| format!("*(uint64_t*){r:#x}")),
+                        Some(&r) => self.addr_name(r).unwrap_or_else(|| format!("*({}*){r:#x}", fp.unwrap_or("uint64_t"))),
                         None => s.clone().unwrap_or_default(),
                     };
                     stmt = Some(format!("{} = {};", target.trim_start_matches('&'), d.clone().unwrap_or_default()));
@@ -1112,7 +1184,10 @@ impl Lifter<'_> {
                     if !(entry_or_exit && all_frame && stack_pair && frame.stack && (i.kind == Kind::LoadPair || frame_save)) {
                         step = base_step(i).filter(|_| i.kind == Kind::LoadPair);
                         let (a, b) = (d.clone().unwrap_or_default(), s.clone().unwrap_or_default());
-                        if i.kind == Kind::LoadPair {
+                        if let (Kind::LoadPair, Some(ty), Some(Op::Mem(m))) = (i.kind, fp, i.ops.get(2)) {
+                            let ptr = format!("(({ty}*)({}))", self.mem_addr(m));
+                            stmt = Some(format!("{a} = {ptr}[0]; {b} = {ptr}[1];"));
+                        } else if i.kind == Kind::LoadPair {
                             let m = t.clone().unwrap_or_default();
                             stmt = Some(format!("{a} = {m}[0]; {b} = {m}[1];"));
                         } else if let Some(Op::Mem(m)) = i.ops.get(2) {
@@ -1313,7 +1388,27 @@ impl Lifter<'_> {
         } else {
             (a, src.ops.get(1).map(|o| self.op(o)).unwrap_or_default())
         };
+        if src.ops.contains(&Op::Unknown) {
+            return format!("/* {c:?} after {} */ flags", src.mnemonic);
+        }
+        match c {
+            Cond::Overflow if src.mnemonic.starts_with("fcmp") => return format!("isunordered({a}, {b})"),
+            Cond::NotOverflow if src.mnemonic.starts_with("fcmp") => return format!("!(isunordered({a}, {b}))"),
+            _ => {}
+        }
         let Some(op) = opstr else { return format!("/* {c:?} after {} */ flags", src.mnemonic) };
+        if src.mnemonic.starts_with("fcmp") {
+            // Comparing with a NaN leaves N and Z clear and C and V set, so half of the orderings
+            // hold then: C says that as the opposite comparison being false.
+            return match c {
+                Cond::Below | Cond::Sign => format!("{a} < {b}"),
+                Cond::AboveEq | Cond::NotSign => format!("!({a} < {b})"),
+                Cond::Above => format!("!({a} <= {b})"),
+                Cond::Lt => format!("!({a} >= {b})"),
+                Cond::Le => format!("!({a} > {b})"),
+                _ => format!("{a} {op} {b}"),
+            };
+        }
         let unsigned = if c.unsigned() { " /* unsigned */" } else { "" };
         match src.kind {
             Kind::Cmp => {
@@ -1338,11 +1433,16 @@ impl Lifter<'_> {
 }
 
 fn cond_negate_text(c: &str) -> String {
+    if let Some(inner) = c.strip_prefix("!(").and_then(|c| c.strip_suffix(')')) {
+        return inner.to_string();
+    }
     for (a, b) in [(" == ", " != "), (" != ", " == "), (" <= ", " > "), (" >= ", " < "), (" < ", " >= "), (" > ", " <= ")] {
         if let Some((l, r)) = c.split_once(a)
             && !r.contains(" == ")
             && !r.contains(" != ")
             && !l.contains(" == ")
+            // With a NaN `d0 < d1` and `d0 >= d1` are both false.
+            && (fp_type(l).is_none() || matches!(a, " == " | " != "))
         {
             return format!("{l}{b}{r}");
         }
