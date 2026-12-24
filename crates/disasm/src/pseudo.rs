@@ -544,6 +544,7 @@ impl Lifter<'_> {
         // still set here, so a memory-indirect call's base among them is still an argument.
         let mut read_after_set: BTreeSet<String> = BTreeSet::new();
         let mut frame = FrameBases { stack: stack_is_frame, pointer: None };
+        let arm = matches!(self.mode, Mode::A32 | Mode::T32);
         for (k, i) in insns.iter().enumerate() {
             // It may read or write any register, memory and the flags: nothing moves past it.
             if i.kind == Kind::Undecoded {
@@ -584,6 +585,12 @@ impl Lifter<'_> {
                 .then(|| i.ops.first().and_then(|o| if let Op::Reg(r) = o { Some(canonical_reg(r)) } else { None }))
                 .flatten();
             let insert_src = insert_dst.as_ref().and_then(|r| consts.get(r).copied());
+            // An ARM instruction that may be skipped. Where it leaves the function, the code after it
+            // still needs what was set before it.
+            let conditional = arm && i.cond.is_some() && !matches!(i.flow, Flow::Cond { .. } | Flow::Call { .. } | Flow::IndirectCall { .. });
+            if conditional && i.flow != Flow::Next {
+                defs.values_mut().for_each(|p| p.inline = None);
+            }
             // A register read by a later instruction (including an indirect call's target,
             // address base/index, or pointer-authentication modifier) keeps its assignment
             // instead of being folded away as a call argument.
@@ -619,6 +626,8 @@ impl Lifter<'_> {
             // outgoing stack argument it may change no longer folds to the value stored before it.
             let mem_op = |o: &Op| if let Op::Mem(m) = o { Some(accessed(self.mode, i, m)) } else { None };
             let written: Option<Option<MemOp>> = match i.kind {
+                // It may write what it names, or nothing.
+                _ if conditional => Some(i.ops.iter().find_map(mem_op).map(|m| MemOp { size: 0, ..m })),
                 Kind::Store | Kind::StorePair => i.ops.iter().find_map(mem_op).map(Some),
                 Kind::Mov
                 | Kind::Add
@@ -722,6 +731,15 @@ impl Lifter<'_> {
                     self.asm_fallbacks += 1;
                     stmt = Some(format!("__asm(\"{}\");", escape(&i.text())));
                 }
+                // It may be skipped, or it loads the result or the place it leaves for in a way C
+                // doesn't say.
+                _ if conditional && i.flow == Flow::Next
+                    || arm && i.flow == Flow::Return && i.writes.iter().any(|w| w == "r0")
+                    || arm && i.kind == Kind::Other && matches!(i.flow, Flow::IndirectJump { .. }) =>
+                {
+                    self.asm_fallbacks += 1;
+                    stmt = Some(format!("__asm(\"{}\");", escape(&i.text())));
+                }
                 (_, Flow::Call { .. } | Flow::IndirectCall { .. }) => {
                     let name = self.call_name(i);
                     if self.calls.len() < 512 {
@@ -791,6 +809,10 @@ impl Lifter<'_> {
                     defs.clear();
                     read_after_set.clear();
                     consts.clear();
+                    // Also the flags, and ARM's helpers that compare floating-point numbers answer in them.
+                    if arm {
+                        flag_src = None;
+                    }
                 }
                 (_, Flow::Return) => {
                     stmt = Some(if self.ret_reg.is_empty() { "return;".into() } else { format!("return {};", self.ret_reg) });
@@ -818,6 +840,8 @@ impl Lifter<'_> {
                     }
                 }
                 (_, Flow::IndirectJump { slot }) => {
+                    // ARM's `ldr pc, [r1]` goes where the memory says.
+                    let d = if arm && s.is_some() { s.clone() } else { d.clone() };
                     let import = slot.and_then(|s| self.prog.import_slots.get(&s)).map(|si| si.name.clone());
                     stmt = Some(match import {
                         // A jump through an import slot (an x86 `jmp [slot]` or ARM `ldr pc` GOT
@@ -1072,6 +1096,25 @@ impl Lifter<'_> {
                 stack_args.clear();
                 written_slots.clear();
             }
+            if conditional
+                && i.flow != Flow::Next
+                && let Some(last) = stmts.last_mut()
+            {
+                // `cmp r0, #0; movlt r0, #1; bxlt lr`: the comparison can't be told by registers that
+                // changed since.
+                let compared = flag_src.filter(|f| {
+                    let since = insns.iter().take(k).rev().take_while(|n| n.addr != f.addr);
+                    !since.flat_map(|n| &n.writes).any(|w| f.reads.contains(w) || f.writes.contains(w))
+                });
+                *last = format!("if ({}) {last}", self.condition(i.cond.as_ref(), compared));
+            }
+            if arm && i.sets_flags {
+                flag_src = Some(i);
+            }
+            // A call still gets what an ARM instruction without a form here left in a register.
+            if conditional || (arm && i.kind == Kind::Other) {
+                defs.extend(i.writes.iter().map(|w| (w.clone(), PendingAssign { target: w.clone(), inline: None })));
+            }
         }
         let stmts = stmts.into_iter().enumerate().filter(|(i, _)| !dead.contains(i)).map(|(_, s)| s).collect();
         BlockCode { stmts, cond, taken }
@@ -1104,6 +1147,20 @@ impl Lifter<'_> {
             other => other.op(),
         };
         let Some(src) = src else { return format!("/* {c:?} */ flags") };
+        // An ARM comparison that is skipped leaves the flags of an earlier one, and one with an
+        // operand the lifter has no form for compares more than its registers say.
+        let arm = matches!(self.mode, Mode::A32 | Mode::T32);
+        // What the others leave in their first register says whether it is zero or negative, a
+        // signed sum or difference also which was larger, and none says what became of the carry.
+        let says = match src.kind {
+            Kind::Cmp | Kind::Test => true,
+            _ if src.ops.len() > 3 || !matches!(src.ops.first(), Some(Op::Reg(_))) || src.writes.is_empty() => false,
+            Kind::Add | Kind::Sub => !c.unsigned(),
+            _ => matches!(c, Cond::Eq | Cond::Ne | Cond::Sign | Cond::NotSign),
+        };
+        if arm && (src.cond.is_some() || !says) {
+            return format!("/* {c:?} after {} */ flags", src.mnemonic);
+        }
         let zero_dst = self.mode == Mode::A64 && is_zero_reg(src.ops.first());
         let a = src.ops.first().map(|o| self.op(o)).unwrap_or_default();
         // ARM compare/test/cmn aliases encode the zero register first.
@@ -1584,6 +1641,7 @@ pub fn lift(img: &Image, prog: &Program, f: &Function, names: &dyn Fn(u64) -> Op
     limitations.extend(f.undecoded_limitation());
     // Decode every block.
     let mut per_block: Vec<Vec<Insn>> = Vec::new();
+    let mut it = crate::decode::ItBlock::default();
     for b in &f.blocks {
         let mut v = Vec::new();
         let mut consts = ArmConsts::default();
@@ -1592,6 +1650,9 @@ pub fn lift(img: &Image, prog: &Program, f: &Function, names: &dyn Fn(u64) -> Op
             let Some(mut i) = img.decode(a, true) else { break };
             if mode == Mode::A64 {
                 consts.apply(&mut i);
+            }
+            if mode == Mode::T32 {
+                it.apply(&mut i);
             }
             a = i.end();
             v.push(i);
@@ -1610,6 +1671,11 @@ pub fn lift(img: &Image, prog: &Program, f: &Function, names: &dyn Fn(u64) -> Op
     'outer: for v in per_block.iter().rev() {
         for i in v.iter().rev() {
             if matches!(i.flow, Flow::Call { .. } | Flow::IndirectCall { .. }) {
+                ret_reg = ret_canon.into();
+                break 'outer;
+            }
+            // An ARM register has one name, and a base that moves isn't the first operand.
+            if matches!(mode, Mode::A32 | Mode::T32) && i.writes.iter().any(|w| w == ret_canon) {
                 ret_reg = ret_canon.into();
                 break 'outer;
             }

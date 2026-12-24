@@ -91,6 +91,7 @@ pub fn def_use(img: &Image, prog: &Program, f: &Function, max_nodes: usize, max_
     let mut remaining = max_nodes.saturating_sub(out.nodes.len());
     let mut blocks: Vec<Vec<Insn>> = Vec::new();
     let mut complete_blocks = Vec::new();
+    let mut it = crate::decode::ItBlock::default();
     for b in &f.blocks {
         if remaining == 0 {
             out.truncated = true;
@@ -107,6 +108,9 @@ pub fn def_use(img: &Image, prog: &Program, f: &Function, max_nodes: usize, max_
             }
             if mode == Mode::A64 {
                 consts.apply(&mut i);
+            }
+            if mode == Mode::T32 {
+                it.apply(&mut i);
             }
             // Calls define the return register and clobber the scratch registers.
             if matches!(i.flow, Flow::Call { .. } | Flow::IndirectCall { .. }) {
@@ -188,8 +192,10 @@ pub fn def_use(img: &Image, prog: &Program, f: &Function, max_nodes: usize, max_
             return;
         }
         let conditional_call = i.cond.is_some() && matches!(i.flow, Flow::Call { .. } | Flow::IndirectCall { .. });
-        if conditional_call && noreturn_calls.contains(&i.addr) {
-            // Only the skipped path continues; a non-returning call supplies no later value.
+        let leaves = i.cond.is_some() && matches!(i.flow, Flow::Return | Flow::IndirectJump { .. });
+        if leaves || conditional_call && noreturn_calls.contains(&i.addr) {
+            // Only the skipped path continues; a return, a jump or a non-returning call supplies no
+            // later value.
             return;
         }
         for w in &i.writes {

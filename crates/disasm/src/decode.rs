@@ -1071,7 +1071,7 @@ fn a32_udf(mode: Mode, bytes: &[u8]) -> Option<u32> {
 }
 
 fn decode_a32(mode: Mode, bytes: &[u8], addr: u64, fmt: bool) -> Option<Insn> {
-    use yaxpeax_arm::armv7::{ConditionCode as C, InstDecoder, Opcode, Operand};
+    use yaxpeax_arm::armv7::{ConditionCode as C, InstDecoder, Opcode, Operand, RegShiftStyle, ShiftStyle};
     let dec = if mode == Mode::T32 { InstDecoder::default_thumb() } else { InstDecoder::default() };
     let window = bytes.get(..bytes.len().min(4))?;
     if mode == Mode::A32 {
@@ -1135,15 +1135,62 @@ fn decode_a32(mode: Mode, bytes: &[u8], addr: u64, fmt: bool) -> Option<Insn> {
                 push_unique(&mut reads, format!("r{}", r.number()));
                 push_unique(&mut reads, format!("r{}", m.number()));
             }
-            Operand::RegDerefPreindexOffset(r, ..)
-            | Operand::RegDerefPostindexOffset(r, ..)
-            | Operand::RegDerefPreindexReg(r, ..)
-            | Operand::RegDerefPostindexReg(r, ..)
-            | Operand::RegDerefPreindexRegShift(r, ..)
-            | Operand::RegDerefPostindexRegShift(r, ..) => {
+            // Post-indexed: the address is the base alone, which then moves.
+            Operand::RegDerefPostindexOffset(r, ..) | Operand::RegDerefPostindexReg(r, ..) | Operand::RegDerefPostindexRegShift(r, ..) => {
                 exact = false;
                 ops.push(mem(r.number(), None, 0, false));
-                push_unique(&mut reads, format!("r{}", r.number()));
+                let base = format!("r{}", r.number());
+                push_unique(&mut writes, base.clone());
+                push_unique(&mut reads, base);
+                match *o {
+                    Operand::RegDerefPostindexReg(_, m, ..) => push_unique(&mut reads, format!("r{}", m.number())),
+                    Operand::RegDerefPostindexRegShift(_, s, ..) => {
+                        for m in shift_registers(s) {
+                            push_unique(&mut reads, m);
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            Operand::RegDerefPreindexOffset(r, _, add, wback)
+            | Operand::RegDerefPreindexReg(r, _, add, wback)
+            | Operand::RegDerefPreindexRegShift(r, _, add, wback) => {
+                let (index, scale, disp) = match *o {
+                    Operand::RegDerefPreindexReg(_, m, ..) => (Some(m.number()), None, 0),
+                    Operand::RegDerefPreindexRegShift(_, s, ..) => match s.into_shift() {
+                        RegShiftStyle::RegImm(s) => {
+                            let scale = 1u8.checked_shl(s.imm().into()).filter(|v| *v > 0 && s.stype() == ShiftStyle::LSL);
+                            (Some(s.shiftee().number()), scale, 0)
+                        }
+                        RegShiftStyle::RegReg(s) => (Some(s.shiftee().number()), None, 0),
+                    },
+                    Operand::RegDerefPreindexOffset(_, off, ..) => (None, None, if add { i64::from(off) } else { -i64::from(off) }),
+                    _ => (None, None, 0),
+                };
+                exact &= add && !wback && scale.is_some() && r.number() != 15;
+                let mut op = mem(r.number(), index, disp, false);
+                if let (Op::Mem(m), Some(scale)) = (&mut op, scale) {
+                    m.scale = scale;
+                }
+                ops.push(op);
+                let base = format!("r{}", r.number());
+                if wback {
+                    push_unique(&mut writes, base.clone());
+                }
+                push_unique(&mut reads, base);
+                if let Some(m) = index {
+                    push_unique(&mut reads, format!("r{m}"));
+                }
+            }
+            // A shifted register has no form in C here either. Wide Thumb instructions say `lsl #0`
+            // for a plain one.
+            Operand::RegShift(s) => {
+                exact &= matches!(s.into_shift(), RegShiftStyle::RegImm(s) if s.imm() == 0 && s.stype() == ShiftStyle::LSL);
+                let registers = shift_registers(s);
+                ops.extend(registers.first().cloned().map(Op::Reg));
+                for r in registers {
+                    push_unique(&mut reads, r);
+                }
             }
             Operand::BranchOffset(off) => {
                 let t = (addr.wrapping_add(pc_bias - 8)).wrapping_add((i64::from(off) * 4) as u64);
@@ -1220,12 +1267,6 @@ fn decode_a32(mode: Mode, bytes: &[u8], addr: u64, fmt: bool) -> Option<Insn> {
         Opcode::UDF | Opcode::BKPT => Flow::Stop,
         _ => Flow::Next,
     };
-    let flow = if conditional && matches!(flow, Flow::Return | Flow::IndirectJump { .. }) {
-        // A conditional return can fall through; treat as an unresolved branch that continues.
-        Flow::Next
-    } else {
-        flow
-    };
     let name = format!("{:?}", inst.opcode).to_ascii_lowercase();
     let kind = match inst.opcode {
         Opcode::MOV => Kind::Mov,
@@ -1239,6 +1280,8 @@ fn decode_a32(mode: Mode, bytes: &[u8], addr: u64, fmt: bool) -> Option<Insn> {
         Opcode::STR => Kind::Store,
         Opcode::B | Opcode::BX | Opcode::CBZ | Opcode::CBNZ => Kind::Branch,
         Opcode::BL | Opcode::BLX => Kind::Call,
+        // It only says when the next instructions run, and each of them says so itself.
+        Opcode::IT => Kind::Nop,
         _ => Kind::Other,
     };
     let list_writes = matches!(inst.opcode, Opcode::POP | Opcode::LDM(..));
@@ -1258,40 +1301,123 @@ fn decode_a32(mode: Mode, bytes: &[u8], addr: u64, fmt: bool) -> Option<Insn> {
     // Every plain store reads its first register (the value), though only `STR` lifts as a store.
     // (`STREX` is not one: its first register is the status it writes.)
     let stores_first = matches!(inst.opcode, Opcode::STRB | Opcode::STRH | Opcode::STRD | Opcode::STRT | Opcode::STRBT | Opcode::STRHT);
+    let compares = matches!(inst.opcode, Opcode::CMP | Opcode::CMN | Opcode::TST | Opcode::TEQ);
     for (i, r) in reg_ops.iter().enumerate() {
         let n = format!("r{r}");
-        if i == 0 && !stores_first && !matches!(kind, Kind::Store | Kind::Cmp | Kind::Test | Kind::Push | Kind::Branch | Kind::Call) {
+        if i == 1 && inst.opcode == Opcode::LDRD
+            || i == 0 && !stores_first && !compares && !matches!(kind, Kind::Store | Kind::Push | Kind::Branch | Kind::Call)
+        {
             push_unique(&mut writes, n);
         } else {
             push_unique(&mut reads, n);
         }
     }
     let kind = if exact { kind } else { Kind::Other };
-    let conditional_call = conditional && matches!(flow, Flow::Call { .. } | Flow::IndirectCall { .. });
-    let cond = if conditional_call || matches!(flow, Flow::Cond { .. }) {
-        Some(match inst.condition {
-            C::EQ => Cond::Eq,
-            C::NE => Cond::Ne,
-            C::HS => Cond::AboveEq,
-            C::LO => Cond::Below,
-            C::MI => Cond::Sign,
-            C::PL => Cond::NotSign,
-            C::VS => Cond::Overflow,
-            C::VC => Cond::NotOverflow,
-            C::HI => Cond::Above,
-            C::LS => Cond::BelowEq,
-            C::GE => Cond::Ge,
-            C::LT => Cond::Lt,
-            C::GT => Cond::Gt,
-            C::LE => Cond::Le,
-            _ => Cond::Eq,
-        })
-    } else {
-        None
+    let cond = match (inst.opcode, reg_ops.first()) {
+        (Opcode::CBZ, Some(r)) => Some(Cond::RegZero(format!("r{r}"))),
+        (Opcode::CBNZ, Some(r)) => Some(Cond::RegNonZero(format!("r{r}"))),
+        _ => None,
     };
     let (mnemonic, operands) = if fmt { split_text(&inst.to_string()) } else { (name, String::new()) };
-    let operands = absolutize(&operands, addr.wrapping_add(pc_bias));
-    Some(Insn { addr, len, mnemonic, operands, kind, flow, cond, refs, ops, reads, writes, sets_flags: inst.s || matches!(kind, Kind::Cmp | Kind::Test) })
+    // The decoder writes a target as a distance from the instruction.
+    let operands = match (target, operands.split_once('$')) {
+        (Some(t), Some((before, _))) => format!("{before}{t:#x}"),
+        _ => operands,
+    };
+    let mut insn =
+        Insn { addr, len, mnemonic, operands, kind, flow, cond, refs, ops, reads, writes, sets_flags: inst.s || compares || inst.opcode == Opcode::MSR };
+    if let Some((cond, _)) = arm_condition(inst.condition as u8) {
+        run_if(&mut insn, cond);
+    }
+    Some(insn)
+}
+
+/// The registers a shifted register operand reads: the shifted one, then the one with the amount.
+fn shift_registers(s: yaxpeax_arm::armv7::RegShift) -> Vec<String> {
+    use yaxpeax_arm::armv7::RegShiftStyle;
+    match s.into_shift() {
+        RegShiftStyle::RegImm(s) => vec![format!("r{}", s.shiftee().number())],
+        RegShiftStyle::RegReg(s) => vec![format!("r{}", s.shiftee().number()), format!("r{}", s.shifter().number())],
+    }
+}
+
+/// An ARM condition by its number, with its suffix; `None` for "always".
+fn arm_condition(number: u8) -> Option<(Cond, &'static str)> {
+    Some(match number {
+        0 => (Cond::Eq, "eq"),
+        1 => (Cond::Ne, "ne"),
+        2 => (Cond::AboveEq, "hs"),
+        3 => (Cond::Below, "lo"),
+        4 => (Cond::Sign, "mi"),
+        5 => (Cond::NotSign, "pl"),
+        6 => (Cond::Overflow, "vs"),
+        7 => (Cond::NotOverflow, "vc"),
+        8 => (Cond::Above, "hi"),
+        9 => (Cond::BelowEq, "ls"),
+        10 => (Cond::Ge, "ge"),
+        11 => (Cond::Lt, "lt"),
+        12 => (Cond::Gt, "gt"),
+        13 => (Cond::Le, "le"),
+        _ => return None,
+    })
+}
+
+/// Make an ARM instruction one that runs only under `cond`. A return or an indirect jump keeps its
+/// flow, and with a condition the next instruction is reached too.
+fn run_if(i: &mut Insn, cond: Cond) {
+    match i.flow {
+        Flow::Cond { .. } | Flow::Call { .. } | Flow::IndirectCall { .. } => {}
+        Flow::Jump { target } => i.flow = Flow::Cond { target },
+        // A breakpoint stops whatever its condition.
+        Flow::Stop if !i.mnemonic.starts_with("udf") => return,
+        Flow::Stop => i.flow = Flow::Next,
+        Flow::Next | Flow::Return | Flow::IndirectJump { .. } => {
+            // Skipped, it keeps the old values of what it writes.
+            for w in &i.writes {
+                push_unique(&mut i.reads, w.clone());
+            }
+        }
+    }
+    i.cond = Some(cond);
+}
+
+/// Follows Thumb's `it`, which makes the one to four instructions after it conditional. Their own
+/// encodings don't say so.
+#[derive(Debug, Clone, Default)]
+pub struct ItBlock {
+    /// Condition and mask as the processor keeps them; 0 outside such a block.
+    state: u8,
+    /// Where the instruction the state is for starts.
+    next: u64,
+}
+
+impl ItBlock {
+    /// Call with the instructions of a run in address order. One that doesn't follow the last,
+    /// such as a jump's target, is outside the block.
+    pub fn apply(&mut self, i: &mut Insn) {
+        let state = if i.addr == self.next { self.state } else { 0 };
+        self.next = i.end();
+        self.state = match i.ops.as_slice() {
+            [Op::Imm(cond), Op::Imm(mask)] if i.mnemonic.starts_with("it") && mask & 0xf != 0 => ((cond & 0xf) << 4 | mask & 0xf) as u8,
+            _ if state & 7 == 0 => 0,
+            _ => state & 0xe0 | (state << 1) & 0x1f,
+        };
+        // Bytes that aren't a known instruction are shown as data, which has no condition.
+        if state == 0 || i.mnemonic.starts_with('.') {
+            return;
+        }
+        // The short forms that set the flags elsewhere don't in here, also under "always".
+        if i.len == 2 && i.sets_flags && !i.writes.is_empty() {
+            i.sets_flags = false;
+            i.mnemonic.truncate(i.mnemonic.trim_end_matches('s').len());
+        }
+        let Some((cond, suffix)) = arm_condition(state >> 4) else { return };
+        if i.flow != Flow::Stop || i.mnemonic.starts_with("udf") {
+            let at = i.mnemonic.find('.').unwrap_or(i.mnemonic.len());
+            i.mnemonic.insert_str(at, suffix);
+        }
+        run_if(i, cond);
+    }
 }
 
 // ---------------------------------------------------------------------------------------------

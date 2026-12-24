@@ -3399,6 +3399,11 @@ Owner: open · Status: in progress
 - [x] Record full register-list and base-pointer read/write effects for ARM32 and Thumb `pop`, `push`,
       `ldm`, and `stm` instructions (including writeback bases).
       — claimed: Plastic-time, branch bugfix/r3.11-a32-reglist-reads-writes
+- [x] Print where 32-bit ARM branches go, and show the instructions after a Thumb `it` with their
+      condition, so a conditional return no longer ends the function. Memory operands with an index,
+      a shift or write-back name every register they read and change, and pseudo-C does not show a
+      comparison that may have been skipped as the condition of a branch.
+      — claimed: haranishi, branch bugfix/r3.11-arm32-conditions-and-branch-targets
 - [x] Select Thumb (`Mode::T32`) for entryless ARM shared libraries when executable symbols, exports,
       or function starts predominantly carry the Thumb bit (`addr | 1`), and normalize Thumb code
       addresses across `noreturn` symbols, exports, stripped entry points, code pointers, and data

@@ -307,6 +307,8 @@ struct Scan {
     truncated: bool,
     unresolved: u32,
     thunk_of: Option<String>,
+    /// Returns and indirect jumps that run only under a condition.
+    skippable: BTreeSet<u64>,
     returns: bool,
 }
 
@@ -791,6 +793,7 @@ impl Program {
     /// Every instruction of a function, in address order, with the given formatting.
     pub fn instructions(&self, img: &Image, f: &Function, fmt: bool) -> Vec<Insn> {
         let mut out = Vec::new();
+        let mut it = crate::decode::ItBlock::default();
         for b in &f.blocks {
             let mut consts = ArmConsts::default();
             let mut a = b.start;
@@ -798,6 +801,9 @@ impl Program {
                 let Some(mut i) = img.decode(a, fmt) else { break };
                 if self.mode == Mode::A64 {
                     consts.apply(&mut i);
+                }
+                if self.mode == Mode::T32 {
+                    it.apply(&mut i);
                 }
                 a = i.end();
                 if i.len == 0 {
@@ -920,6 +926,7 @@ fn scan_plt(img: &Image, mode: Mode, slots: &BTreeMap<u64, SlotInfo>, stubs: &mu
         let mut a = s.addr;
         let end = s.addr.saturating_add(s.size.min(4 << 20));
         let mut consts = ArmConsts::default();
+        let mut it = crate::decode::ItBlock::default();
         let mut stub_start = a;
         while a < end {
             let Some(mut i) = img.decode(a, false).filter(|i| i.kind != Kind::Undecoded) else {
@@ -932,7 +939,12 @@ fn scan_plt(img: &Image, mode: Mode, slots: &BTreeMap<u64, SlotInfo>, stubs: &mu
             if mode == Mode::A64 {
                 consts.apply(&mut i);
             }
-            if let Flow::IndirectJump { slot: Some(slot) } = i.flow {
+            if mode == Mode::T32 {
+                it.apply(&mut i);
+            }
+            if i.cond.is_some() && matches!(i.flow, Flow::Return | Flow::IndirectJump { .. }) {
+                // Skipped, it goes on to the next instruction: no stub ends here.
+            } else if let Flow::IndirectJump { slot: Some(slot) } = i.flow {
                 if let Some(si) = slots.get(&slot) {
                     let start = if s.name.starts_with(".plt") && mode.is_x86() { a & !0xf } else { stub_start };
                     stubs.entry(start.max(s.addr)).or_insert_with(|| si.name.clone());
@@ -962,6 +974,7 @@ fn scan_function(ctx: &Ctx<'_>, entry: u64, known: &BTreeSet<u64>) -> Scan {
         truncated: false,
         unresolved: 0,
         thunk_of: None,
+        skippable: BTreeSet::new(),
         returns: false,
     };
     sc.leaders.insert(entry);
@@ -972,6 +985,7 @@ fn scan_function(ctx: &Ctx<'_>, entry: u64, known: &BTreeSet<u64>) -> Scan {
     let mut work = vec![entry];
     let mut consts = ArmConsts::default();
     let mut recent: VecDeque<Insn> = VecDeque::new();
+    let mut it = crate::decode::ItBlock::default();
     let first = first_real(img, entry);
     // Where each branch leads to and where it stands, for the arm64 switches.
     let mut branches: BTreeSet<(u64, u64)> = BTreeSet::new();
@@ -1041,6 +1055,9 @@ fn scan_function(ctx: &Ctx<'_>, entry: u64, known: &BTreeSet<u64>) -> Scan {
             }
             if ctx.mode == Mode::A64 {
                 consts.apply(&mut ins);
+            }
+            if ctx.mode == Mode::T32 {
+                it.apply(&mut ins);
             }
             sc.insns.insert(a, (ins.len, ins.flow));
             for &r in &ins.refs {
@@ -1123,7 +1140,7 @@ fn scan_function(ctx: &Ctx<'_>, entry: u64, known: &BTreeSet<u64>) -> Scan {
                 }
                 Flow::IndirectJump { slot } => {
                     if let Some(si) = slot.and_then(|s| ctx.slots.get(&s)) {
-                        if a == first {
+                        if a == first && ins.cond.is_none() {
                             sc.thunk_of = Some(si.name.clone());
                         }
                         sc.calls.push(CallSite { site: a, target: None, import: Some(si.name.clone()), indirect: true });
@@ -1155,11 +1172,17 @@ fn scan_function(ctx: &Ctx<'_>, entry: u64, known: &BTreeSet<u64>) -> Scan {
                     } else {
                         sc.unresolved += 1;
                     }
-                    break;
+                    if ins.cond.is_none() {
+                        break;
+                    }
+                    sc.skippable.insert(a);
                 }
                 Flow::Return => {
                     sc.returns = true;
-                    break;
+                    if ins.cond.is_none() {
+                        break;
+                    }
+                    sc.skippable.insert(a);
                 }
                 Flow::Stop => break,
             }
@@ -1333,6 +1356,10 @@ fn build_function(entry: u64, src: &'static str, sc: Scan, xref_room: usize) -> 
             Flow::Return => (vec![], Term::Return),
             Flow::Stop => (vec![], Term::Stop),
         };
+        let mut succs = succs;
+        if sc.skippable.contains(&last) && contains(b.end) {
+            succs.push(b.end);
+        }
         b.succs = succs;
         b.term = term;
     };
@@ -2123,6 +2150,7 @@ mod tests {
             truncated: false,
             unresolved: 0,
             thunk_of: None,
+            skippable: BTreeSet::new(),
             returns: true,
         };
         let (_, empty, clipped0) = build_function(0x1000, "test", make_scan(4096), 0);
