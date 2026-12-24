@@ -3416,6 +3416,10 @@ Owner: open · Status: in progress
       — claimed: Plastic-time, branch bugfix/r3.11-thumb-symbol-and-pointer-targets
 - [x] Record `Align(PC, 4) + disp` data/import references on ARM32 and Thumb `[pc, #off]` literal loads, populate `Flow::IndirectJump { slot }` on `ldr pc, [pc, #off]` GOT/IAT thunks, and keep 32-bit dereference widths in pseudo-C.
       — claimed: Plastic-time, branch bugfix/r3.11-arm-pc-literal-refs
+- [x] A program's own function called `err`, `exit` or like another C function that never returns
+      ended every function that calls it at the call. The name now counts only when the function's
+      own body has no way back to its caller.
+      — claimed: haranishi, branch bugfix/r3.11-own-function-named-err
 - [x] Invalidate pending pseudo-C call, tail-call, and Win64 stack-argument expressions whenever any source register they read is overwritten before the call.
       — claimed: Plastic-time, branch bugfix/r3.11-pseudo-call-arg-deps
 - [x] Keep assignments to indirect-call target, memory-base, and pointer-authentication modifier registers out of folded callee argument lists in pseudo-C.

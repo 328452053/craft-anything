@@ -287,6 +287,124 @@ fn is_noreturn(name: &str) -> bool {
     NORETURN.contains(&b) || NORETURN.contains(&b.strip_prefix('_').unwrap_or(b)) || b.contains("panicking5panic") || b.starts_with("core::panicking::")
 }
 
+/// These do have a return instruction, but it returns to another place: they load a saved stack first.
+fn returns_elsewhere(name: &str) -> bool {
+    matches!(bare(name).trim_start_matches('_'), "longjmp" | "siglongjmp" | "Unwind_Resume")
+}
+
+/// The program's own functions that never return. A name alone doesn't say so: a program can have an
+/// `err` of its own. So the bodies are read before any caller is, and a name goes when its body can
+/// return. The names left when the reading reaches a limit keep their answer.
+fn own_noreturn(ctx: &Ctx<'_>, known: &BTreeSet<u64>, ctl: &dyn Control) -> Result<BTreeSet<u64>, DisasmError> {
+    let mut never = BTreeSet::new();
+    // Where a body starts, and its size when the file says it.
+    let mut named: BTreeMap<u64, u64> = BTreeMap::new();
+    let mut elsewhere = BTreeSet::new();
+    for s in ctx.img.bin.symbols.iter().filter(|s| s.defined && s.kind == SymbolKind::Function && is_noreturn(&s.name)) {
+        let entry = clean_code_addr(ctx.mode, s.addr);
+        never.insert(entry);
+        if returns_elsewhere(&s.name) {
+            elsewhere.insert(entry);
+        } else {
+            let size = named.entry(entry).or_default();
+            *size = s.size.max(*size);
+        }
+    }
+    named.retain(|entry, _| !elsewhere.contains(entry));
+    let mut room = ctx.limits.max_total_insns;
+    // A name that goes can be what another one rested on. The rounds are few because a file could
+    // hold a chain of any length.
+    for _ in 0..8 {
+        let before = never.len();
+        for (&entry, &size) in &named {
+            if !never.contains(&entry) {
+                continue;
+            }
+            match can_return(ctx, known, &never, (entry, size), &mut room, ctl)? {
+                Some(true) => never.remove(&entry),
+                Some(false) => false,
+                None => return Ok(never),
+            };
+        }
+        if never.len() == before {
+            break;
+        }
+    }
+    Ok(never)
+}
+
+/// Whether a function can return to its caller: it holds a return, leaves the rest to code that can,
+/// or can't be read in full. `None` when there is no `room` left to read it.
+fn can_return(
+    ctx: &Ctx<'_>,
+    known: &BTreeSet<u64>,
+    never: &BTreeSet<u64>,
+    function: (u64, u64),
+    room: &mut usize,
+    ctl: &dyn Control,
+) -> Result<Option<bool>, DisasmError> {
+    let mut work = vec![function];
+    let mut seen = BTreeSet::new();
+    while let Some((entry, size)) = work.pop() {
+        if never.contains(&entry) && entry != function.0 || !seen.insert(entry) {
+            continue;
+        }
+        if ctl.cancelled() {
+            return Err(DisasmError::Cancelled);
+        }
+        let limits = Limits { max_insns_per_function: ctx.limits.max_insns_per_function.min(*room), ..ctx.limits.clone() };
+        let scan = scan_function(&Ctx { limits: &limits, sym_noreturn: never, ..*ctx }, entry, known);
+        *room = room.saturating_sub(scan.insns.len());
+        if scan.truncated && *room == 0 {
+            return Ok(None);
+        }
+        if !scan.insns.contains_key(&entry) {
+            return Ok(Some(true));
+        }
+        // After its last call, one that never returns seems to run on into what stands behind it.
+        let body = entry..if size == 0 { u64::MAX } else { entry.saturating_add(size) };
+        let inside = |a: u64| body.contains(&a) && scan.insns.contains_key(&a);
+        for (&a, &(len, flow)) in scan.insns.range(body.clone()) {
+            let mut import = None;
+            let mut goes_on = false;
+            match flow {
+                Flow::Return => return Ok(Some(true)),
+                Flow::Stop => {}
+                Flow::Next => {
+                    goes_on = true;
+                    // In 32-bit ARM code a return, or a jump through a register, can have a condition.
+                    let leaves = |i: Insn| i.kind == Kind::Branch || i.writes.iter().any(|w| w == "r15");
+                    if matches!(ctx.mode, Mode::A32 | Mode::T32) && ctx.img.decode(a, false).is_some_and(leaves) {
+                        return Ok(Some(true));
+                    }
+                }
+                Flow::Jump { target } | Flow::Cond { target } => {
+                    goes_on = matches!(flow, Flow::Cond { .. });
+                    import = ctx.stubs.get(&target);
+                    work.extend((import.is_none() && !inside(target)).then_some((target, 0)));
+                }
+                Flow::Call { target } => goes_on = !never.contains(&target) && !ctx.stubs.get(&target).is_some_and(|name| is_noreturn(name)),
+                Flow::IndirectCall { slot } => goes_on = !slot.and_then(|s| ctx.slots.get(&s)).is_some_and(|s| is_noreturn(&s.name)),
+                Flow::IndirectJump { slot } => {
+                    import = slot.and_then(|s| ctx.slots.get(&s)).map(|s| &s.name);
+                    let table = scan.jump_tables.iter().find(|t| t.site == a);
+                    if import.is_none() && table.is_none() {
+                        return Ok(Some(true));
+                    }
+                    work.extend(table.iter().flat_map(|t| &t.targets).filter(|t| !inside(**t)).map(|&t| (t, 0)));
+                }
+            }
+            // Reading stopped inside the body: at bytes that are no known instruction, or at the limit.
+            let next = a.saturating_add(u64::from(len));
+            let unread = goes_on && body.contains(&next) && !scan.insns.contains_key(&next) && !known.contains(&next) && ctx.img.is_exec(next);
+            if unread || import.is_some_and(|name| !is_noreturn(name)) {
+                return Ok(Some(true));
+            }
+        }
+    }
+    Ok(Some(false))
+}
+
 /// Clear the ARM interworking Thumb bit (`addr | 1`) when analysing Thumb (`Mode::T32`) code,
 /// leaving addresses on every other ISA unchanged.
 fn clean_code_addr(mode: Mode, addr: u64) -> u64 {
@@ -348,12 +466,8 @@ impl Program {
         }
         scan_plt(img, mode, &slots, &mut stubs);
         let clean = |a: u64| clean_code_addr(mode, a);
-        let mut sym_noreturn = BTreeSet::new();
-        for s in bin.symbols.iter().filter(|s| s.defined && s.kind == SymbolKind::Function) {
-            if is_noreturn(&s.name) {
-                sym_noreturn.insert(clean(s.addr));
-            }
-        }
+        // Filled below, once the entries that end a body are known.
+        let sym_noreturn = BTreeSet::new();
         // Seeds.
         let mut seeds: Vec<(u64, &'static str)> = Vec::new();
         if let Some(e) = bin.entry {
@@ -407,6 +521,8 @@ impl Program {
                 queue.push_back((a, src));
             }
         }
+        let sym_noreturn = own_noreturn(&ctx, &known, ctl)?;
+        let ctx = Ctx { sym_noreturn: &sym_noreturn, ..ctx };
         struct XrefSlot {
             entry: u64,
             xrefs: Vec<Xref>,
