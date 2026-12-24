@@ -190,7 +190,10 @@ impl CraftApp {
             self.settings.engines.ghidra.install_dir = None;
             self.settings_changed();
         }
-        if self.ghidra_ready() {
+        if let Some(missing) = no_decompiler(self) {
+            // Kept until it's closed: there is a command in it to run.
+            self.toast(no_decompiler_words(&missing), true);
+        } else if self.ghidra_ready() {
             self.toast(tr("Ghidra is ready. Deep mode uses it from now on."), false);
         }
         if let Some(draft) = waiting {
@@ -233,6 +236,40 @@ pub fn deep_modal(app: &mut CraftApp, ui: &mut Ui, close: &mut bool) {
     });
 }
 
+/// What the Ghidra Deep mode would use still lacks to decompile on this computer (from the
+/// remembered status).
+fn no_decompiler(app: &mut CraftApp) -> Option<get::MissingDecompiler> {
+    app.ghidra_status_cached().filter(|st| st.state.usable()).and_then(|st| st.missing_decompiler.clone())
+}
+
+fn no_decompiler_words(missing: &get::MissingDecompiler) -> String {
+    trf(
+        "This Ghidra has no decompiler program for this computer yet, so Deep mode uses the built-in decompiler until it's built. To build it, open a terminal in {folder} and run: {command}",
+        &[("folder", &missing.folder.display().to_string()), ("command", &missing.command)],
+    )
+}
+
+/// What Ghidra still lacks on this computer and how to build it, with the command to copy (egui
+/// leaves selectable labels out of Tab) and a new look once it's built, as the status is
+/// remembered. False, with nothing shown, when Ghidra can decompile here.
+pub fn no_decompiler_note(app: &mut CraftApp, ui: &mut Ui) -> bool {
+    let Some(missing) = no_decompiler(app) else { return false };
+    let text = RichText::new(no_decompiler_words(&missing)).size(theme::BODY).line_height(Some(theme::leading(theme::BODY)));
+    ui.add(egui::Label::new(text).wrap().selectable(true));
+    ui.add_space(theme::space::SM);
+    ui.horizontal_wrapped(|ui| {
+        // With its folder, so it works from wherever the terminal opens.
+        let command = format!("cd \"{}\" && {}", missing.folder.display(), missing.command);
+        if widgets::secondary(ui, Some("copy"), "Copy the command").on_hover_text(&command).clicked() {
+            ui.ctx().copy_text(command);
+        }
+        if widgets::secondary(ui, Some("refresh-cw"), "Check again").clicked() {
+            app.ghidra.status = None;
+        }
+    });
+    true
+}
+
 /// Asked when Deep mode could use Ghidra and it isn't here: get it (then use it), or go on without.
 pub fn ghidra_modal(app: &mut CraftApp, ui: &mut Ui, close: &mut bool) {
     let t = Tokens::get(ui.ctx());
@@ -240,13 +277,16 @@ pub fn ghidra_modal(app: &mut CraftApp, ui: &mut Ui, close: &mut bool) {
     // release in must see the download, not "Ghidra is ready".
     let upgrade = app.ghidra.upgrade;
     let ready = app.ghidra_ready() && !upgrade;
+    let unfinished = ready && no_decompiler(app).is_some();
     let downloading = app.ghidra_download();
     ui.horizontal(|ui| {
         let (rect, _) = ui.allocate_exact_size(Vec2::splat(48.0), egui::Sense::hover());
         ui.painter().rect_filled(rect, t.radius, t.accent_soft);
-        icons::paint(ui, rect, if ready { "check" } else { "microscope" }, theme::icon::XL, t.accent_ink);
+        icons::paint(ui, rect, if ready && !unfinished { "check" } else { "microscope" }, theme::icon::XL, t.accent_ink);
         ui.vertical(|ui| {
-            let title = if ready {
+            let title = if unfinished {
+                "One step left"
+            } else if ready {
                 "Ghidra is ready"
             } else if downloading.is_some() {
                 "Getting Ghidra"
@@ -263,7 +303,9 @@ pub fn ghidra_modal(app: &mut CraftApp, ui: &mut Ui, close: &mut bool) {
     let body =
         |ui: &mut Ui, text: String| ui.add(egui::Label::new(RichText::new(text).size(theme::BODY).line_height(Some(theme::leading(theme::BODY)))).wrap());
     let then = if app.ghidra.start_after.is_some() { tr("Your project starts as soon as it's done.") } else { String::new() };
-    if ready {
+    if unfinished {
+        no_decompiler_note(app, ui);
+    } else if ready {
         body(ui, tr("Deep mode now decompiles with Ghidra. The first look at a large program can take several minutes."));
     } else if let Some((fraction, message)) = &downloading {
         progress_bar(ui, *fraction, message);
@@ -435,6 +477,10 @@ pub fn ghidra_status(app: &mut CraftApp, ui: &mut Ui) {
             app.state.modal = Some(Modal::Ghidra);
         }
     };
+    let unfinished = st.is_some_and(|s| s.missing_decompiler.is_some());
+    let installed = |ui: &mut Ui| {
+        if unfinished { widgets::pill(ui, "One step left", t.warning, t.raised) } else { widgets::pill(ui, "Installed", t.success, t.raised) }
+    };
     match st.map(|s| &s.state) {
         None | Some(GhidraState::NotFound) => {
             ui.horizontal(|ui| {
@@ -443,11 +489,11 @@ pub fn ghidra_status(app: &mut CraftApp, ui: &mut Ui) {
             });
         }
         Some(GhidraState::Ready) => {
-            widgets::pill(ui, "Installed", t.success, t.raised).on_hover_text(detail(st).unwrap_or_default());
+            installed(ui).on_hover_text(detail(st).unwrap_or_default());
         }
         // Kept working: the person may still bring this release in, beside it.
         Some(GhidraState::Legacy) => {
-            widgets::pill(ui, "Installed", t.success, t.raised).on_hover_text(tr("A newer version of Ghidra is available."));
+            installed(ui).on_hover_text(tr("A newer version of Ghidra is available."));
             get(app, ui, &trf("Get Ghidra {version}", &[("version", get::VERSION)]), true);
         }
         Some(GhidraState::JavaTooOld) => {

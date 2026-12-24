@@ -268,7 +268,17 @@ fn ghidra_checks(settings: &craft_anything_engine::Settings, inherited: Option<&
                 }
                 _ => format!("Ghidra {version}: {}, from {source}.", install.map(|i| i.launcher.display().to_string()).unwrap_or_default()),
             };
-            checks.push(Check::new(name, status, text));
+            checks.push(match &st.missing_decompiler {
+                Some(missing) => Check::new(
+                    name,
+                    CheckStatus::Warn,
+                    format!(
+                        "Ghidra {version} is here ({source}), but it has no decompiler program for this computer, so Deep mode uses the built-in decompiler."
+                    ),
+                )
+                .fix(missing.fix()),
+                None => Check::new(name, status, text),
+            });
         }
     }
     if let Some(launcher) = st.install.as_ref().map(|i| i.launcher.clone()) {
@@ -414,6 +424,48 @@ mod engine_check_tests {
         // A version the doctor can read, the way a real JDK's release file says it.
         std::fs::write(at.join("release"), "JAVA_VERSION=\"25.0.1\"\n").unwrap();
         at.to_path_buf()
+    }
+
+    /// #2890: Ghidra's public macOS downloads have no decompiler program, so Deep mode can't use
+    /// them until the person builds it. Both a current and an older Ghidra say so.
+    #[test]
+    fn doctor_warns_about_a_ghidra_without_a_decompiler_for_this_computer() {
+        for (release, healthy) in [("ghidra_12.2_PUBLIC", CheckStatus::Ok), ("ghidra_12.1.4_PUBLIC", CheckStatus::Info)] {
+            let dir = tempfile::tempdir().unwrap();
+            let root = dir.path().join(release);
+            std::fs::create_dir_all(root.join("support")).unwrap();
+            std::fs::write(root.join("support").join(if cfg!(windows) { "analyzeHeadless.bat" } else { "analyzeHeadless" }), "").unwrap();
+            let mut s = craft_anything_engine::Settings::default();
+            s.engines.store_dir = Some(dir.path().join("engines"));
+            s.engines.only_configured = true;
+            s.engines.ghidra.install_dir = Some(root.clone());
+            let java = jdk(&dir.path().join("jdk-25"));
+            s.engines.ghidra.java_home = Some(java.clone());
+            let check = || engine_checks(&s, None).into_iter().find(|c| c.name == "engine:ghidra").unwrap();
+            assert_eq!(check().status, healthy, "a layout we don't recognise isn't warned about");
+
+            let programs = root.join("Ghidra/Features/Decompiler/os");
+            std::fs::create_dir_all(programs.join("another_system")).unwrap();
+            std::fs::write(programs.join("another_system").join("decompile"), "").unwrap();
+            let c = check();
+            assert_eq!(c.status, CheckStatus::Warn, "{c:?}");
+            // The folder is named with its links followed, as the launcher's are.
+            let gradle = std::fs::canonicalize(&root).unwrap().join("support").join("gradle");
+            let fix = c.remediation.unwrap_or_default();
+            assert!(fix.contains("buildNatives") && fix.contains(&gradle.display().to_string()), "{fix}");
+            // The Java may be in the engine store only, so the command says where it is.
+            assert_eq!(fix.contains(&format!("JAVA_HOME='{}'", java.display().to_string().replace('\'', r"'\''"))), !cfg!(windows), "{fix}");
+
+            let (folder, exe) = match std::env::consts::OS {
+                "macos" => ("mac_arm_64", "decompile"),
+                "windows" => ("win_x86_64", "decompile.exe"),
+                _ if cfg!(target_arch = "aarch64") => ("linux_arm_64", "decompile"),
+                _ => ("linux_x86_64", "decompile"),
+            };
+            std::fs::create_dir_all(programs.join(folder)).unwrap();
+            std::fs::write(programs.join(folder).join(exe), "").unwrap();
+            assert_eq!(check().status, healthy);
+        }
     }
 
     #[test]

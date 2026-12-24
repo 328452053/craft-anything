@@ -74,6 +74,8 @@ Unsupported version
 Get Ghidra {version}
 Ghidra's install is incomplete.
 An older Ghidra is installed and still works. Craft Anything can bring Ghidra {version} and the Java runtime it needs (about {mb} MB) in beside it, in its own folder. Nothing else on your computer changes.
+This Ghidra has no decompiler program for this computer yet, so Deep mode uses the built-in decompiler until it's built. To build it, open a terminal in {folder} and run: {command}
+One step left
 Your reply to ‘{question}’ is saved, but its delivery isn't confirmed: {reply}
 Retry these words while the question is still waiting. If it has ended, keep them for your next message.
 Delivery status couldn't be confirmed: {reason}

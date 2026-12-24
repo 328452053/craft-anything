@@ -6031,6 +6031,21 @@ fn a_sign_in_that_stopped_working_is_called_that() {
     assert_eq!(not_signed_in("claude-code", true), "Claude Code's sign-in on this computer has expired or was signed out.");
 }
 
+/// #2890: a Ghidra with no decompiler program for this computer answers nothing, so the builder
+/// isn't told its values come from Ghidra.
+#[test]
+fn a_ghidra_that_cannot_decompile_here_is_not_promised_to_the_builder() {
+    let d = tempfile::tempdir().unwrap();
+    let support = d.path().join("support");
+    std::fs::create_dir_all(&support).unwrap();
+    std::fs::write(support.join(if cfg!(windows) { "analyzeHeadless.bat" } else { "analyzeHeadless" }), "").unwrap();
+    let mut s = craft_anything_engine::testing::session();
+    s.settings.engines.ghidra.install_dir = Some(d.path().to_path_buf());
+    assert!(decompiles_with_ghidra(&s.settings));
+    std::fs::create_dir_all(d.path().join("Ghidra/Features/Decompiler/os/another_system")).unwrap();
+    assert!(!decompiles_with_ghidra(&s.settings));
+}
+
 /// A Deep-mode worker for a project in `d`, whose program another process is already analysing
 /// (a fresh lock beside its saved analysis), so the analysis waits until `limit_secs`.
 fn waiting_for_another_analysis(d: &Path, limit_secs: u64) -> (Worker, std::sync::mpsc::Receiver<RunEvent>, Workspace, PathBuf) {

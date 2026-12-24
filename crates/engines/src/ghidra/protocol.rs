@@ -4,6 +4,7 @@
 //! keys; the token is checked in constant time by the bridge. A response echoes the request id and
 //! either an `ok` result or an `error` with a stable code.
 
+use super::get::MissingDecompiler;
 use craft_anything_evidence::{ErrorCode, ToolError};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -44,6 +45,11 @@ pub enum GhidraError {
     /// person fixes that in Settings, so it must not be remembered for the target.
     #[error("{0}")]
     Preflight(String),
+    /// The install has no decompiler program for this computer, so its analysis couldn't lead to
+    /// pseudo-code. The person builds it (the message says how), so it must not be remembered for
+    /// the target either.
+    #[error("{0}")]
+    NoDecompiler(MissingDecompiler),
     #[error("Ghidra timed out: {0}")]
     Timeout(String),
     #[error("the Ghidra bridge connection failed: {0}")]
@@ -64,6 +70,7 @@ impl GhidraError {
                 .with_remediation("Check the Ghidra install and JDK in Settings → Engines."),
             // The preflight's own message says which Java it needs and where to set one.
             GhidraError::Preflight(m) => ToolError::new(ErrorCode::EngineMissing, m),
+            GhidraError::NoDecompiler(m) => ToolError::new(ErrorCode::EngineMissing, m.to_string()),
             GhidraError::Timeout(m) => ToolError::new(ErrorCode::TimedOut, m)
                 .with_remediation("Give Ghidra more time with engines.ghidra.startup_timeout_secs, or analyse a smaller target."),
             GhidraError::Connection(m) => ToolError::new(ErrorCode::EngineMissing, format!("Lost the Ghidra bridge: {m}")),

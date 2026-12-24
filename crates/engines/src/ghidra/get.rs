@@ -154,6 +154,45 @@ pub struct GhidraStatus {
     pub state: GhidraState,
     pub install: Option<GhidraInstall>,
     pub java: GhidraJava,
+    /// The install can't decompile on this computer until the person builds its decompiler. Not a
+    /// [`GhidraState`]: that would offer a download, and the download lacks the program too.
+    pub missing_decompiler: Option<MissingDecompiler>,
+}
+
+/// How to build the decompiler program a Ghidra lacks for this computer.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MissingDecompiler {
+    /// The folder to run `command` in.
+    pub folder: PathBuf,
+    pub command: String,
+}
+
+impl MissingDecompiler {
+    /// The command names the Java Ghidra runs on when its home is known: the one a guided install
+    /// brings is only in the engine store, where Gradle wouldn't find it.
+    pub(super) fn new(folder: PathBuf, java: &GhidraJava) -> MissingDecompiler {
+        let command = match java {
+            // By this name both the command prompt and PowerShell find it; neither takes a variable
+            // in front.
+            _ if cfg!(windows) => r".\gradlew.bat buildNatives".to_string(),
+            GhidraJava::Override(dir) | GhidraJava::Home { dir, .. } => {
+                format!("JAVA_HOME='{}' ./gradlew buildNatives", dir.display().to_string().replace('\'', r"'\''"))
+            }
+            _ => "./gradlew buildNatives".to_string(),
+        };
+        MissingDecompiler { folder, command }
+    }
+
+    /// What to do about it, in a sentence.
+    pub fn fix(&self) -> String {
+        format!("Build it once by running `{}` in {}.", self.command, self.folder.display())
+    }
+}
+
+impl std::fmt::Display for MissingDecompiler {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "This Ghidra has no decompiler program for this computer, which its public downloads leave out on macOS and on Linux for ARM. {}", self.fix())
+    }
 }
 
 /// The version a launcher's folder name carries: the launcher sits in `support/`, so the
@@ -243,13 +282,14 @@ fn status_with(install_dir: Option<&Path>, configured: Option<&Path>, inherited:
             || look_around
                 && crate::engine(ID).is_some_and(|e| e.package_paths.iter().any(|p| Path::new(p.prefix).join("opt").join(p.package).join("libexec").is_dir()));
         let state = if incomplete { GhidraState::Incomplete } else { GhidraState::NotFound };
-        return GhidraStatus { state, install: None, java: GhidraJava::Missing };
+        return GhidraStatus { state, install: None, java: GhidraJava::Missing, missing_decompiler: None };
     };
     // The Java a launch would actually use: the one set for Ghidra, else the managed JDK a guided
     // install brought for that Ghidra's version — the same fallback `Settings::ghidra_java()`
     // hands to Ghidra.
     let effective = java_home(Some(&install.launcher), configured, store);
     let java = java_in_use(&install.launcher, effective.as_deref(), inherited);
+    let missing_decompiler = super::decompiler_to_build(&install.launcher).map(|folder| MissingDecompiler::new(folder, &java));
     // Only a Java chosen for Ghidra — a `JAVA_HOME_OVERRIDE` beside it, or the one set for it —
     // refuses it before it starts: the `JAVA_HOME` this program inherits and a `java` on PATH may
     // be replaced by a wrapper launcher, so Ghidra gets the last word on those. The same line
@@ -257,14 +297,14 @@ fn status_with(install_dir: Option<&Path>, configured: Option<&Path>, inherited:
     let chosen = explicit_java(&install.launcher, effective.as_deref()).is_some();
     let below = is_below_current(install.version_hint.as_ref());
     if below && LEGACY_POLICY == LegacyPolicy::Refuse {
-        return GhidraStatus { state: GhidraState::UnsupportedVersion, install: Some(install), java };
+        return GhidraStatus { state: GhidraState::UnsupportedVersion, install: Some(install), java, missing_decompiler };
     }
     let state = match &java {
         GhidraJava::TooOld { .. } | GhidraJava::NotJava(_) if chosen => GhidraState::JavaTooOld,
         _ if below => GhidraState::Legacy,
         _ => GhidraState::Ready,
     };
-    GhidraStatus { state, install: Some(install), java }
+    GhidraStatus { state, install: Some(install), java, missing_decompiler }
 }
 
 /// Ghidra's headless launcher: whatever [`locate_install`] finds first, in the folder the person
@@ -1178,6 +1218,29 @@ mod tests {
         let legacy = status_limited(None, Some(&old), &legacy_store, false);
         assert_eq!(legacy.state, GhidraState::Legacy, "{legacy:?}");
         assert_eq!(legacy.install.as_ref().unwrap().version_hint, Some(Version(vec![12, 1, 4])));
+    }
+
+    /// #2890: an install without a decompiler program for this computer keeps its state, and the
+    /// status says how to build one, on the Java Ghidra runs on when its home is known.
+    #[test]
+    fn the_status_says_how_to_build_a_missing_decompiler() {
+        let d = tempfile::tempdir().unwrap();
+        let store = d.path().join("store");
+        let root = store.join("ghidra/ghidra_12.2_PUBLIC");
+        ghidra_folder(&root);
+        let java = jdk(&d.path().join("Application Support/Ann's/jdk-25"), "25.0.1");
+        assert_eq!(status_with(None, Some(&java), None, &store, false).missing_decompiler, None, "an unknown layout is left to Ghidra");
+
+        touch(&root.join("Ghidra/Features/Decompiler/os/another_system/decompile"));
+        let st = status_with(None, Some(&java), None, &store, false);
+        assert_eq!(st.state, GhidraState::Ready, "{st:?}");
+        let missing = st.missing_decompiler.unwrap();
+        assert_eq!(missing.folder, std::fs::canonicalize(&root).unwrap().join("support").join("gradle"));
+        let named = format!("JAVA_HOME='{}' ./", java.display().to_string().replace('\'', r"'\''"));
+        assert!(missing.command.starts_with(if cfg!(windows) { r".\gradlew.bat" } else { &named }), "{missing:?}");
+        // No Java home known: nothing made up.
+        let missing = status_with(None, None, None, &store, false).missing_decompiler.unwrap();
+        assert!(!missing.command.contains("JAVA_HOME"), "{missing:?}");
     }
 
     /// A Java this program merely inherits never refuses Ghidra — a wrapper launcher may set its

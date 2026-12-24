@@ -1262,7 +1262,7 @@ impl Worker {
         };
         // The builder's tool server is started in this run's mode (`--deep` or `--clean-room`).
         let s = self.engine.session();
-        let ghidra = s.settings.ghidra_launcher().is_some();
+        let ghidra = decompiles_with_ghidra(&s.settings);
         let image_model = s.settings.assets.image_model.clone();
         drop(s);
         let cx = BriefCx {

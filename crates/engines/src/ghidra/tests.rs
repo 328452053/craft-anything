@@ -914,11 +914,14 @@ fn a_public_download_on_macos_has_no_decompiler_until_it_is_built() {
     install_with(d.path(), &["os", "linux_x86_64"], "decompile");
     install_with(d.path(), &["os", "win_x86_64"], "decompile.exe");
     assert!(!has_decompiler_for(d.path(), "mac_"), "other systems' programs don't count");
-    assert!(has_decompiler_for(d.path(), "linux_"));
     assert!(has_decompiler_for(d.path(), "win_"));
+    let linux = |arch| has_decompiler_for(d.path(), native_folder_prefix("linux", arch).unwrap());
+    assert!(linux("x86_64") && !linux("aarch64"), "the download's program doesn't run on ARM");
 
     install_with(d.path(), &["build", "os", "mac_arm_64"], "decompile");
     assert!(has_decompiler_for(d.path(), "mac_"), "`gradlew buildNatives` puts it under build/os");
+    install_with(d.path(), &["build", "os", "linux_arm_64"], "decompile");
+    assert!(linux("aarch64"));
 }
 
 #[test]

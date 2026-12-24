@@ -51,6 +51,9 @@ pub enum Unavailable {
     /// Ghidra's own preflight refused it: a Java too old for that release, or a folder set as its
     /// Java with none in it. Fixable in Settings, so never remembered for the target.
     NotStarted,
+    /// This Ghidra has no decompiler program for this computer (its public macOS downloads leave
+    /// it out). The person can build it, so never remembered for the target.
+    NoDecompiler,
     /// Ghidra couldn't import the program or its headless analyzer didn't start.
     OpenFailed,
     /// Ghidra opened the program but has no function at this address and couldn't make one.
@@ -69,6 +72,7 @@ impl Unavailable {
             Unavailable::NoBytes => "the program's bytes aren't loaded",
             Unavailable::Stopped => "Ghidra was stopped",
             Unavailable::NotStarted => "Ghidra couldn't start",
+            Unavailable::NoDecompiler => "Ghidra has no decompiler program for this computer",
             Unavailable::OpenFailed => "Ghidra couldn't open this program",
             Unavailable::NoFunction => "Ghidra has no function here",
             Unavailable::NoAnswer => "Ghidra had no answer",
@@ -84,7 +88,7 @@ impl Unavailable {
     /// The error code for a request that only Ghidra could have answered.
     pub fn error_code(self) -> ErrorCode {
         match self {
-            Unavailable::NotInstalled | Unavailable::NotStarted | Unavailable::OpenFailed => ErrorCode::EngineMissing,
+            Unavailable::NotInstalled | Unavailable::NotStarted | Unavailable::NoDecompiler | Unavailable::OpenFailed => ErrorCode::EngineMissing,
             Unavailable::NoBytes => ErrorCode::FeatureMissing,
             Unavailable::Stopped => ErrorCode::Cancelled,
             Unavailable::DecompileFailed => ErrorCode::ProgramFailed,
@@ -243,6 +247,8 @@ pub(super) fn provider_for_active(ctx: &mut Ctx<'_>) -> Result<Arc<dyn DeepDecom
         // person fixes that in Settings, so it isn't remembered for the target — the next call
         // reads the setting again. An import failure (`Launch`) is remembered below, as before.
         Err(ghidra::GhidraError::Preflight(message)) => Err(Some(NotUsed::new(Unavailable::NotStarted, message))),
+        // Not remembered either: once the person has built the program, the next call uses Ghidra.
+        Err(ghidra::GhidraError::NoDecompiler(missing)) => Err(Some(NotUsed::new(Unavailable::NoDecompiler, missing.to_string()))),
         Err(e) => {
             log::warn!("Deep mode (Ghidra) unavailable; using the built-in engine: {e}");
             remember(ctx, Err(NotUsed::new(Unavailable::OpenFailed, format!("Ghidra couldn't open this program ({e})."))))
@@ -1607,6 +1613,44 @@ mod tests {
         assert_eq!(r["environment"]["engine"], "ghidra", "{r}");
         assert!(r["result"].get("deep_engine_unavailable").is_none(), "{r}");
         assert!(!r["limitations"].as_array().unwrap().iter().any(|l| l["code"] == "deep_engine_unavailable"));
+    }
+
+    /// #2890: a Ghidra with no decompiler program for this computer is named as that, not as a
+    /// program Ghidra couldn't open, and building it is enough: the target needn't be reopened.
+    #[test]
+    fn a_ghidra_without_a_decompiler_says_so_until_it_is_built() {
+        let d = tempfile::tempdir().unwrap();
+        let launcher = d.path().join("support").join(if cfg!(windows) { "analyzeHeadless.bat" } else { "analyzeHeadless" });
+        std::fs::create_dir_all(launcher.parent().unwrap()).unwrap();
+        std::fs::write(&launcher, b"x").unwrap();
+        let decompiler = d.path().join("Ghidra/Features/Decompiler");
+        std::fs::create_dir_all(decompiler.join("os/another_system")).unwrap();
+        // A folder with no Java in it: past the decompiler check, the stand-in is refused there
+        // instead of being started.
+        let not_a_jdk = d.path().join("not-a-jdk");
+        std::fs::create_dir_all(&not_a_jdk).unwrap();
+        let (elf, _) = tk::elf64(tk::ElfArch::X86_64, true);
+        let e = engine_with("prog", &elf);
+        {
+            let mut s = e.session();
+            s.settings.engines.ghidra.install_dir = Some(d.path().to_path_buf());
+            s.settings.engines.ghidra.java_home = Some(not_a_jdk);
+        }
+
+        let r = call(&e, "native_function_pseudocode", json!({"function": "main"}));
+        assert_fallback(&r, "no_decompiler", "buildNatives");
+
+        let (folder, exe) = match std::env::consts::OS {
+            "macos" => ("mac_arm_64", "decompile"),
+            "windows" => ("win_x86_64", "decompile.exe"),
+            _ if cfg!(target_arch = "aarch64") => ("linux_arm_64", "decompile"),
+            _ => ("linux_x86_64", "decompile"),
+        };
+        let built = decompiler.join("build/os").join(folder);
+        std::fs::create_dir_all(&built).unwrap();
+        std::fs::write(built.join(exe), b"").unwrap();
+        let r = call(&e, "native_function_pseudocode", json!({"function": "main"}));
+        assert_fallback(&r, "not_started", "no bin/java");
     }
 
     /// A folder set as Ghidra's Java that holds no JDK is said as it is, not as a "Java 0".

@@ -507,6 +507,7 @@ fn ghidra_is_looked_up_once_and_again_only_when_asked() {
             state: GhidraState::Ready,
             install: Some(GhidraInstall { launcher: found, source: GhidraSource::UserFolder, version_hint: None }),
             java: GhidraJava::Missing,
+            missing_decompiler: None,
         });
         a
     });
@@ -534,6 +535,66 @@ fn jdk(at: &std::path::Path, version: &str) -> std::path::PathBuf {
     std::fs::write(at.join("bin").join(if cfg!(windows) { "java.exe" } else { "java" }), b"").unwrap();
     std::fs::write(at.join("release"), format!("JAVA_VERSION=\"{version}\"\n")).unwrap();
     at.to_path_buf()
+}
+
+/// #2890: Ghidra's public macOS downloads have no decompiler program, so a finished setup doesn't
+/// say Ghidra is ready: the message, the dialog and Settings say what is left, until it is built.
+#[test]
+fn a_ghidra_without_its_decompiler_is_not_called_ready_until_it_is_built() {
+    use craft_anything_ui_egui::state::{Modal, SettingsTab};
+    let d = tempfile::tempdir().unwrap();
+    let store = d.path().join("engines");
+    let root = store.join("ghidra").join("ghidra_12.2_PUBLIC");
+    let new = ghidra_folder(&root);
+    let programs = root.join("Ghidra/Features/Decompiler/os");
+    std::fs::create_dir_all(programs.join("another_system")).unwrap();
+    let java = jdk(&d.path().join("jdk-25"), "25.0.1");
+    let mut h = harness_sized(egui::vec2(1280.0, 1000.0), move || {
+        let mut a = demo::app(demo::engine(Mode::Beginner, true));
+        a.settings.deep_mode = true;
+        a.settings.engines.store_dir = Some(store);
+        a.settings.engines.only_configured = true;
+        a.settings.engines.ghidra.java_home = Some(java);
+        a
+    });
+    h.run_steps(2);
+    h.state_mut().ghidra_got(new);
+    let missing = h.state_mut().ghidra_status_cached().and_then(|st| st.missing_decompiler.clone()).unwrap();
+    let toasts = std::mem::take(&mut h.state_mut().state.toasts);
+    assert!(toasts.iter().any(|(said, _)| said.contains(&missing.command)), "{toasts:?}");
+    assert!(!toasts.iter().any(|(said, _)| said.contains("Ghidra is ready")), "{toasts:?}");
+
+    h.state_mut().state.modal = Some(Modal::Ghidra);
+    h.run_steps(3);
+    assert!(h.query_by_label("Ghidra is ready").is_none());
+    h.get_by_label_contains(&missing.command);
+    let folder = missing.folder.display().to_string();
+    h.get_by_label_contains(&folder);
+    h.get_by_label("Copy the command").click();
+    h.step();
+    let whole = |t: &str| t.contains(&missing.command) && t.contains(&folder);
+    let copied = h.output().platform_output.commands.iter().any(|c| matches!(c, egui::OutputCommand::CopyText(t) if whole(t)));
+    assert!(copied, "a keyboard gets the command too");
+
+    h.state_mut().state.modal = None;
+    h.state_mut().state.settings_open = true;
+    h.state_mut().state.settings_tab = SettingsTab::Engines;
+    h.run_steps(3);
+    assert!(h.query_by_label("Installed").is_none());
+    h.get_by_label_contains(&missing.command);
+
+    let (system, exe) = match std::env::consts::OS {
+        "macos" => ("mac_arm_64", "decompile"),
+        "windows" => ("win_x86_64", "decompile.exe"),
+        _ if cfg!(target_arch = "aarch64") => ("linux_arm_64", "decompile"),
+        _ => ("linux_x86_64", "decompile"),
+    };
+    std::fs::create_dir_all(programs.join(system)).unwrap();
+    std::fs::write(programs.join(system).join(exe), b"").unwrap();
+    h.get_by_label("Check again").click();
+    h.run_steps(3);
+    assert!(h.query_by_label_contains(&missing.command).is_none());
+    h.get_by_label("Installed");
 }
 
 /// Confirming an upgrade makes the release just set up the one Deep mode uses: a Settings folder

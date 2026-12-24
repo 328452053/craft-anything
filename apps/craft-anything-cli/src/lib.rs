@@ -795,7 +795,8 @@ fn capabilities(io: &mut Io<'_>, cli: &Cli, f: Format) -> i32 {
         .iter()
         .map(|e| {
             let found = session.settings.engine_path(e.id);
-            json!({"id": e.id, "name": e.name, "needed_for": e.needed_for, "found": found.is_some(), "path": found, "installable_here": e.host_pin().is_some()})
+            let decompiler_missing = (e.id == "ghidra").then(|| session.settings.ghidra_status().missing_decompiler).flatten().map(|m| m.to_string());
+            json!({"id": e.id, "name": e.name, "needed_for": e.needed_for, "found": found.is_some(), "path": found, "installable_here": e.host_pin().is_some(), "decompiler_missing": decompiler_missing})
         })
         .collect();
     io.emit(

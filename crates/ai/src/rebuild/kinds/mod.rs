@@ -74,7 +74,7 @@ pub struct BriefCx<'a> {
     pub ws: &'a Workspace,
     /// Deep mode: decompiling the target is allowed (and required for programs).
     pub deep: bool,
-    /// Ghidra is installed, so decompiling uses it.
+    /// Ghidra is installed and has its decompiler here, so decompiling uses it.
     pub ghidra: bool,
     /// The game engine's editor for engine stacks.
     pub editor: Option<&'a Path>,

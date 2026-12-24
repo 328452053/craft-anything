@@ -540,6 +540,10 @@ fn engines(app: &mut CraftApp, ui: &mut Ui) {
     row(ui, "Ghidra", "Adds its decompiler to Deep mode. Craft Anything can download and set it up for you.", |ui| {
         crate::engine_ui::ghidra_status(app, ui);
     });
+    // Under the row, at the page's full width: it holds a path and a command.
+    if crate::engine_ui::no_decompiler_note(app, ui) {
+        ui.add_space(theme::space::MD);
+    }
     row(
         ui,
         "Memory for Ghidra",

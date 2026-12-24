@@ -322,6 +322,13 @@ pub(super) fn assets_note(ws: &Workspace, image_model: Option<&str>) -> String {
 /// Sent once when a Deep-mode build turn ended without decompiling anything.
 pub(super) const DECOMPILE_FIRST: &str = "You haven't decompiled anything yet, and Deep mode requires it. Do it now: open the original's main program with core_target_open, find the functions behind what you built (native_strings_find for names, settings and messages, then follow the references), and read each with native_function_pseudocode, waiting for every result. Put the real values, formulas and rules into app/MECHANICS.md with their function addresses, change the build to use them, and build it again.";
 
+/// Whether [`decompile_note`] may promise Ghidra's code: it is here, with a decompiler program for
+/// this computer (#2890).
+pub(super) fn decompiles_with_ghidra(settings: &craft_anything_engine::Settings) -> bool {
+    let st = settings.ghidra_status();
+    st.install.is_some() && st.missing_decompiler.is_none()
+}
+
 /// Deep mode: decompiling the target is required, not optional, before anything is estimated.
 /// `game`: point at a game's mechanics rather than the requested features.
 pub(super) fn decompile_note(game: bool, ghidra: bool) -> String {
@@ -336,7 +343,7 @@ pub(super) fn decompile_note(game: bool, ghidra: bool) -> String {
     s.push_str(if ghidra {
         " native_function_pseudocode reads the code with Ghidra, which has already analysed the program, so it answers in moments (the first call takes a minute or two while Ghidra opens it). If a call takes long, wait for it: never skip decompiling because it's slow."
     } else {
-        " Ghidra isn't installed, so native_function_pseudocode uses the built-in decompiler, which is rougher: check each value against a second function or the program's files before you trust it."
+        " Ghidra isn't installed or has no decompiler for this computer, so native_function_pseudocode uses the built-in decompiler, which is rougher: check each value against a second function or the program's files before you trust it."
     });
     s
 }
