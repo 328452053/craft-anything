@@ -1,6 +1,6 @@
 //! Reading and editing one client's config text, per format. Pure text in, text out.
 
-use crate::clients::{Client, Format, SERVER_NAME, Shape, is_owned_entry};
+use crate::clients::{Client, Format, SERVER_NAME, is_owned_entry};
 use crate::yaml;
 use craft_anything_formats::jsonc;
 use serde_json::Value;
@@ -48,24 +48,39 @@ pub fn is_disabled(client: &Client, text: &str) -> bool {
     parse(client, text).ok().and_then(|v| v.get("disabled_mcp_servers").and_then(|d| d.as_array()).map(|a| a.iter().any(|x| x == SERVER_NAME))).unwrap_or(false)
 }
 
-/// True when the person turned our entry off themselves (Codex's `enabled = false`). Setup leaves
-/// that as it is; the doctor says so.
-pub fn entry_turned_off(client: &Client, text: &str) -> bool {
-    client.shape == Shape::Codex && read_entry(client, text).ok().flatten().is_some_and(|e| e.get("enabled") == Some(&Value::Bool(false)))
+/// The setting with which the person turned our entry off themselves (`enabled = false` in Codex,
+/// `"disabled": true` in others), as the file has it. Setup leaves that as it is; the doctor says
+/// so. Where `enabled` is one of our fields, setup turns it on again.
+pub fn entry_turned_off(client: &Client, text: &str) -> Option<String> {
+    let entry = read_entry(client, text).ok().flatten()?;
+    let ours = client.desired_entry(&[]);
+    let (field, value) = [("enabled", false), ("disabled", true)].into_iter().find(|(f, v)| ours.get(f).is_none() && entry.get(f) == Some(&Value::Bool(*v)))?;
+    Some(if client.format == Format::Toml { format!("{field} = {value}") } else { format!("\"{field}\": {value}") })
 }
 
-/// Text with our entry set to `entry`.
+/// Text with our entry set to `entry`. In an entry of ours that is there already only our fields
+/// change: the person's other settings (`env`, a time limit) and comments stay. An entry that
+/// starts something else is replaced.
 pub fn set_entry(client: &Client, text: &str, entry: &Value) -> Result<String, String> {
+    let ours = read_entry(client, text)?.filter(is_owned_entry);
     match client.format {
         Format::Jsonc | Format::StrictJson => {
-            parse(client, text)?;
-            let doc = jsonc::parse(text, client.format == Format::StrictJson)?;
-            doc.set(&client.entry_path(), entry)
+            let set = |text: &str, path: &[&str], value: &Value| jsonc::parse(text, client.format == Format::StrictJson)?.set(path, value);
+            let path = client.entry_path();
+            let (Some(ours), Some(fields)) = (ours, entry.as_object()) else { return set(text, &path, entry) };
+            let mut text = text.to_string();
+            for (field, value) in fields.iter().filter(|(field, value)| ours.get(field) != Some(value)) {
+                text = set(&text, &[path.as_slice(), &[field.as_str()]].concat(), value)?;
+            }
+            Ok(text)
         }
         Format::Toml => toml_set(client, text, entry),
         Format::Yaml => {
             let table = client.table.first().copied().unwrap_or("mcp_servers");
-            yaml::set(text, table, SERVER_NAME, entry)
+            match ours {
+                Some(ours) => yaml::merge(text, table, SERVER_NAME, &ours, entry),
+                None => yaml::set(text, table, SERVER_NAME, entry),
+            }
         }
         Format::Manual => Err("this app's config is not edited automatically".into()),
     }
@@ -180,7 +195,7 @@ fn toml_set(client: &Client, text: &str, entry: &Value) -> Result<String, String
     // Only our own entry is merged into (a foreign one, such as an HTTP `url` Codex would refuse
     // beside a `command`, is replaced, as the plan says it will be). The person's other settings
     // and comments stay, whether the entry or its parent table is written inline.
-    let merge = client.shape == Shape::Codex && old.as_ref().is_some_and(is_owned_entry);
+    let merge = old.as_ref().is_some_and(is_owned_entry);
     if merge && let Some(existing) = servers.get_mut(SERVER_NAME).and_then(|i| i.as_table_like_mut()) {
         merge_in_place(existing, fields)?;
     } else if inline_parent {
@@ -271,8 +286,20 @@ mod tests {
         assert!(got.get("url").is_none(), "{got}");
         assert_eq!(got, e);
         let off = set_entry(&c, "", &e).unwrap().replace("startup_timeout_sec", "enabled = false\nstartup_timeout_sec");
-        assert!(entry_turned_off(&c, &off) && !entry_turned_off(&c, &set_entry(&c, "", &e).unwrap()));
+        assert_eq!(entry_turned_off(&c, &off).as_deref(), Some("enabled = false"));
+        assert_eq!(entry_turned_off(&c, &set_entry(&c, "", &e).unwrap()), None);
         assert!(c.entry_is_current(&read_entry(&c, &off).unwrap().unwrap(), &e), "setup keeps their choice");
+    }
+
+    /// Where `enabled` is one of our own fields, `false` is a value to put right, not a switch.
+    #[test]
+    fn a_field_of_ours_is_not_the_persons_switch() {
+        let c = client("hermes");
+        let e = c.desired_entry(&["/b/craft-anything-cli".into(), "mcp".into()]);
+        let on = set_entry(&c, "", &e).unwrap();
+        let off = on.replace("enabled: true", "enabled: false");
+        assert_eq!(entry_turned_off(&c, &off), None);
+        assert_eq!(set_entry(&c, &off, &e).unwrap(), on);
     }
 
     /// #540: our own entry written inline keeps the person's settings too.

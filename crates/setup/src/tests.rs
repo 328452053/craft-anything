@@ -309,6 +309,65 @@ fn foreign_entry_with_our_name_is_replaced_but_not_uninstalled() {
     assert!(p.actions[0].reason.as_deref().unwrap_or_default().contains("replaced"));
 }
 
+/// When the CLI has moved, setup changes the program in our entry and nothing else a person has
+/// there, as they wrote it: losing `env` can turn restricted mode off.
+#[test]
+fn setup_keeps_the_settings_a_person_added_to_our_entry() {
+    let claude = r#"{"mcpServers": {"craft-anything": {
+  "command": "/old/craft-anything-cli", // moved
+  "args": ["mcp"],
+  "env": {"CRAFT_ANYTHING_MCP_RESTRICTED": "1"} /* mine */
+}}}
+"#;
+    let grok = "[mcp_servers.craft-anything]\ncommand = \"/old/craft-anything-cli\" # moved\nargs = [\"mcp\"]\nstartup_timeout_sec = 30\n\n[mcp_servers.craft-anything.env] # mine\nCRAFT_ANYTHING_MCP_RESTRICTED = \"1\"\n";
+    let hermes = "mcp_servers:\n  craft-anything: # ours\n    command: /old/craft-anything-cli # moved\n    args:\n    - mcp\n    resources: no\n    env: # mine\n      CRAFT_ANYTHING_MCP_RESTRICTED: '1'\n    enabled: true\n  other:\n    command: other-server\n";
+    let ids = ["claude_code", "grok_build", "hermes"];
+    for eol in ["\n", "\r\n"] {
+        let fx = fixture();
+        let configs = ids.map(|id| clients(&fx.host).into_iter().find(|c| c.id == id).unwrap().config);
+        for (config, text) in configs.iter().zip([claude, grok, hermes]) {
+            std::fs::create_dir_all(config.parent().unwrap()).unwrap();
+            std::fs::write(config, text.replace('\n', eol)).unwrap();
+        }
+        assert_eq!(apply(&plan(&fx.host, &req(&fx, &ids)).unwrap()).status, "configured");
+
+        // Only the path changes, however each format writes it.
+        for ((id, config), text) in ids.iter().zip(&configs).zip([claude, grok, hermes]) {
+            let (new, text) = (read(config), text.replace('\n', eol));
+            let (before, after) = text.split_once("/old/craft-anything-cli").unwrap();
+            assert!(new.starts_with(before.trim_end_matches('"')) && new.ends_with(after.trim_start_matches('"')), "{id}: {new:?}");
+            let client = clients(&fx.host).into_iter().find(|c| c.id == *id).unwrap();
+            assert_eq!(config::read_entry(&client, &new).unwrap().unwrap()["command"], fx.cli.display().to_string(), "{id}");
+        }
+
+        // Their settings don't make the entry out of date, and one they turned off stays off.
+        std::fs::write(&configs[0], read(&configs[0]).replace("\"args\"", "\"disabled\": true, \"args\"")).unwrap();
+        assert!(plan(&fx.host, &req(&fx, &ids)).unwrap().actions.iter().all(|a| a.action == ActionKind::AlreadyCurrent));
+        let asked =
+            DoctorRequest { cli_path: Some(fx.cli.clone()), clients: ids.map(String::from).to_vec(), self_test: false, engines: false, ..Default::default() };
+        let checks = doctor(&fx.host, &asked).checks;
+        let status = |id: &str| checks.iter().find(|c| c.name == format!("registration:{id}")).unwrap().status;
+        assert_eq!(ids.map(status), [CheckStatus::Warn, CheckStatus::Ok, CheckStatus::Ok]);
+
+        // With its program gone too, turning it on again wouldn't be enough.
+        std::fs::remove_file(&fx.cli).unwrap();
+        let checks = doctor(&fx.host, &asked).checks;
+        let fix = checks.iter().find(|c| c.name == "registration:claude_code").and_then(|c| c.remediation.as_deref()).unwrap();
+        assert!(fix.contains("\"disabled\": true") && fix.contains("setup --client"), "{fix}");
+    }
+}
+
+/// An entry on one line stays on one, and what isn't ours in it stays as it is written, also when
+/// it is somewhere else in the file.
+#[test]
+fn setup_keeps_the_settings_in_a_one_line_yaml_entry() {
+    let old = "keys: &keys {K: v}\nmcp_servers:\n  craft-anything: {env: {K: 'a, b', \"1\": no, command: x}, headers: *keys, command: /old/craft-anything-cli, args: [mcp]} # mine\n";
+    let entry = serde_json::json!({"command": "/b/craft-anything-cli", "args": ["mcp"], "enabled": true});
+    let hermes = clients(&Host::with_home("/h")).into_iter().find(|c| c.id == "hermes").unwrap();
+    let want = old.replace("{env", "{enabled: true, env").replace("/old/craft-anything-cli", "\"/b/craft-anything-cli\"");
+    assert_eq!(config::set_entry(&hermes, old, &entry).unwrap(), want);
+}
+
 #[test]
 fn setup_keeps_a_crlf_config_crlf_and_a_second_run_changes_nothing() {
     let fx = fixture();

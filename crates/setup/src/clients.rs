@@ -169,7 +169,7 @@ pub enum Shape {
     /// `{command, args, startup_timeout_sec: 30, tools: {<tool>: {approval_mode: "approve"}}}`:
     /// `codex exec` can't ask, so it refuses a tool not marked read-only unless the entry approves
     /// it (#540). Only the tools we limit ourselves (consent, or the asset budget) are approved
-    /// ([`craft_anything_engine::AGENT_APP_PREAPPROVED_TOOLS`]); other settings in the entry are kept.
+    /// ([`craft_anything_engine::AGENT_APP_PREAPPROVED_TOOLS`]).
     Codex,
 }
 
@@ -241,8 +241,8 @@ impl Client {
 }
 
 impl Client {
-    /// Whether `existing` already is what `desired` asks for. Codex's entry may carry the person's
-    /// own settings beside ours, so it only has to contain ours; every other client's must match.
+    /// Whether `existing` already is what `desired` asks for. It may carry the person's own settings
+    /// beside ours, so it only has to contain ours.
     pub fn entry_is_current(&self, existing: &serde_json::Value, desired: &serde_json::Value) -> bool {
         fn contains(have: &serde_json::Value, want: &serde_json::Value) -> bool {
             match (have, want) {
@@ -250,7 +250,7 @@ impl Client {
                 _ => have == want,
             }
         }
-        if self.shape == Shape::Codex { contains(existing, desired) } else { existing == desired }
+        contains(existing, desired)
     }
 }
 
