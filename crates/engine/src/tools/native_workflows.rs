@@ -6,7 +6,7 @@ use super::native_common::{from_report, hex, image, native, params_json, resolve
 use crate::tool::{Ctx, Effects, Requires, ToolOutput, ToolSpec, Toolset, parse_params, schema_of};
 use craft_anything_analysis::native as an;
 use craft_anything_disasm::pseudo::lift;
-use craft_anything_evidence::{Confidence, Coverage, Limitation, Location, ToolError};
+use craft_anything_evidence::{Confidence, Coverage, CoverageStatus, Limitation, Location, ToolError};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -131,7 +131,7 @@ pub fn specs() -> Vec<ToolSpec> {
         spec(
             "apple_objc_protocols_list",
             "Objective-C protocols",
-            "Objective-C protocols with their methods, plus Swift protocols from symbols.",
+            "Objective-C protocols with their methods, plus Swift protocols.",
             "List the protocols (interfaces) a Mac or iPhone program defines.",
             Apple,
             e,
@@ -142,7 +142,7 @@ pub fn specs() -> Vec<ToolSpec> {
         spec(
             "apple_swift_types_list",
             "Swift types",
-            "Swift symbols grouped into classes, structs, enums, protocols, extensions and other, by type path and role (accessor, descriptor, method…).",
+            "The Swift types a program declares and its Swift symbols, grouped into classes, structs, enums, protocols, extensions and other, by type path and role (accessor, descriptor, method…).",
             "See the Swift types in a program.",
             Apple,
             e,
@@ -624,7 +624,7 @@ fn apple_objc_protocols_list(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOut
     select_document(ctx, &p.document)?;
     let img = image(ctx)?;
     let r = an::objc_protocols(&img.0);
-    from_report(ctx, "apple_objc_protocols_list", params_json(&p), r)
+    swift_report(ctx, "apple_objc_protocols_list", params_json(&p), r)
 }
 
 fn apple_swift_types_list(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOutput, ToolError> {
@@ -636,8 +636,17 @@ fn apple_swift_types_list(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOutput
         return Err(ToolError::invalid("category must be classes, structs, enums, protocols, extensions or other"));
     }
     let img = image(ctx)?;
-    let r = an::swift_types(&img.0.bin, p.category.as_deref(), p.pattern.as_deref());
-    from_report(ctx, "apple_swift_types_list", params_json(&p), r)
+    let r = an::swift_types(&img.0, p.category.as_deref(), p.pattern.as_deref());
+    swift_report(ctx, "apple_swift_types_list", params_json(&p), r)
+}
+
+/// The report as evidence, which is partial when records of Swift types were left out.
+fn swift_report(ctx: &Ctx<'_>, op: &str, params: Value, r: an::Report) -> Result<ToolOutput, ToolError> {
+    let mut coverage = Coverage::complete(1);
+    if r.limitations.iter().any(|l| l.code == "swift_types") {
+        coverage.status = CoverageStatus::Partial;
+    }
+    Ok(ToolOutput::evidence(super::native_common::report_evidence_with(ctx, op, params, r, coverage)?))
 }
 
 fn apple_dispatch_show(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOutput, ToolError> {
@@ -741,6 +750,19 @@ mod tests {
         let r = call(&e, "apple_objc_classes_list", json!({}));
         assert_eq!(r["result"]["classes"].as_array().unwrap().len(), 0);
         assert!(r["limitations"].as_array().unwrap().iter().any(|l| l["code"] == "not_macho"));
+    }
+
+    #[test]
+    fn a_swift_type_record_that_cannot_be_read_makes_the_lists_partial() {
+        let whole = 0i32.to_le_bytes();
+        let damaged = 0x100_0000i32.to_le_bytes();
+        for (records, status) in [(&whole[..], "complete"), (&damaged, "partial"), (&whole[1..], "partial")] {
+            let e = engine_with("app", &tk::apple::macho_min(tk::apple::CPU_ARM64, 6, &[], &[("__swift5_types", records)]));
+            for tool in ["apple_swift_types_list", "apple_objc_protocols_list"] {
+                let r = call(&e, tool, json!({}));
+                assert_eq!(r["coverage"]["status"], status, "{tool}: {r}");
+            }
+        }
     }
 
     #[test]

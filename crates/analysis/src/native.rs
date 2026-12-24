@@ -1021,9 +1021,19 @@ pub fn objc_classes(img: &Image, pattern: &str) -> Report {
 pub fn objc_protocols(img: &Image) -> Report {
     let meta = craft_anything_formats::macho::objc_metadata(&img.data, &img.bin);
     let mut protocols: Vec<Value> = meta.protocols.iter().map(|p| json!({"name": p.name, "address": hex(p.addr), "methods": p.methods})).collect();
-    // Swift protocol descriptors from symbols.
-    let swift: BTreeSet<String> =
-        img.bin.symbols.iter().filter_map(|s| craft_anything_formats::swift::classify(&s.name)).filter(|c| c.category == "protocols").map(|c| c.path).collect();
+    // Swift protocols from their records and from symbols.
+    let declared = craft_anything_formats::swift::declared_types(&img.data, &img.bin);
+    let mut swift: BTreeSet<String> = img
+        .bin
+        .symbols
+        .iter()
+        .filter(|s| s.defined)
+        .filter_map(|s| craft_anything_formats::swift::classify(&s.name))
+        // The other symbols can be those of an extension of another library's protocol.
+        .filter(|c| c.category == "protocols" && c.role == "protocol descriptor")
+        .map(|c| c.path)
+        .collect();
+    swift.extend(declared.types.into_iter().filter(|t| t.category == "protocols").map(|t| t.path));
     for s in &swift {
         protocols.push(json!({"name": s, "swift": true}));
     }
@@ -1032,11 +1042,23 @@ pub fn objc_protocols(img: &Image) -> Report {
     if img.bin.format != Format::MachO {
         r = r.limit("not_macho", "Objective-C metadata only exists in Mach-O images");
     }
+    r.limitations.extend(declared.warnings.into_iter().map(|w| Limitation::new("swift_types", w)));
     r
 }
 
-pub fn swift_types(bin: &Binary, category: Option<&str>, pattern: Option<&str>) -> Report {
+pub fn swift_types(img: &Image, category: Option<&str>, pattern: Option<&str>) -> Report {
+    let bin = &img.bin;
+    let declared = craft_anything_formats::swift::declared_types(&img.data, bin);
     let mut groups: BTreeMap<&str, BTreeMap<String, Vec<String>>> = BTreeMap::new();
+    let mut records = 0usize;
+    for t in &declared.types {
+        if category.is_some_and(|cat| cat != t.category) || pattern.is_some_and(|p| !glob_like(&t.path, p)) {
+            continue;
+        }
+        records += 1;
+        let role = if t.category == "protocols" { "protocol descriptor" } else { "type descriptor" };
+        groups.entry(t.category).or_default().insert(t.path.clone(), vec![role.into()]);
+    }
     let mut total = 0usize;
     for s in &bin.symbols {
         let Some(c) = craft_anything_formats::swift::classify(&s.name) else { continue };
@@ -1050,15 +1072,16 @@ pub fn swift_types(bin: &Binary, category: Option<&str>, pattern: Option<&str>) 
         }
     }
     let counts: BTreeMap<&str, usize> = groups.iter().map(|(k, v)| (*k, v.len())).collect();
-    let summary = format!("{total} Swift symbols describing {} types.", counts.values().sum::<usize>());
+    let summary = format!("{records} Swift type records and {total} Swift symbols describing {} types.", counts.values().sum::<usize>());
     let mut r = Report::new(json!({"counts": counts, "types": groups, "symbols_examined": bin.symbols.len()}), summary, Confidence::Inferred);
     r.limitations.push(Limitation::new(
         "mangling_heuristic",
-        "types are classified from the mangled names without a full demangler; nested generic types may be misfiled",
+        "types of other libraries that this file uses are listed too; the functions and properties of a nested type may be filed under the type around it or under \"other\"",
     ));
     if bin.mitigations.stripped {
-        r.limitations.push(Limitation::new("stripped_binary", "stripped images keep few Swift symbols"));
+        r.limitations.push(Limitation::new("stripped_binary", "stripped images keep few Swift symbols, so little is said about each type"));
     }
+    r.limitations.extend(declared.warnings.into_iter().map(|w| Limitation::new("swift_types", w)));
     r
 }
 
@@ -1472,10 +1495,51 @@ mod tests {
         let u = ui_action(&img, &p, "tapButton:", 4, 50, 100, &none);
         assert_eq!(u.result["handlers"].as_array().unwrap().len(), 1, "{}", u.result);
         assert!(u.summary.contains("1 handlers"));
-        let s = swift_types(&img.bin, None, None);
+        let s = swift_types(&img, None, None);
         assert_eq!(s.result["symbols_examined"], 4);
         let t = triage(&img.bin, &img.data, "app");
         assert!(t.result["recommended_toolsets"].as_array().unwrap().iter().any(|x| x == "apple"));
+    }
+
+    /// A type listed by its record and by its symbols is one type, and stripping loses none.
+    #[test]
+    fn swift_types_come_from_the_records_and_the_symbols() {
+        let word = |v: i32| v.to_le_bytes();
+        // `FarmKit` at 0 and its struct `Farm` at 12, then their two names.
+        let contexts = [&word(0)[..], &word(0), &word(16), &word(0x51), &word(-16), &word(12), b"FarmKit\0Farm\0\0\0\0"].concat();
+        let types = word(12 - 48);
+        let data = tk::apple::macho_min(tk::apple::CPU_ARM64, 6, &[], &[("__const", &contexts), ("__swift5_types", &types)]);
+        let mut img = Image::parse(Arc::from(data)).unwrap();
+        let stripped = swift_types(&img, None, None);
+        assert_eq!(stripped.result["counts"], json!({"structs": 1}));
+        assert!(stripped.result["types"]["structs"]["FarmKit.Farm"].is_array(), "{}", stripped.result);
+        assert_eq!(swift_types(&img, Some("classes"), None).result["counts"], json!({}));
+
+        let addr = img.bin.sections.iter().find(|s| s.name == "__const").unwrap().addr + 12;
+        for name in ["_$s7FarmKit0A0VMn", "_$s7FarmKit0A0VMa"] {
+            img.bin.symbols.push(craft_anything_formats::binary::Symbol {
+                name: name.into(),
+                demangled: None,
+                addr,
+                size: 0,
+                kind: craft_anything_formats::binary::SymbolKind::Data,
+                global: true,
+                weak: false,
+                defined: true,
+                dynamic: false,
+            });
+        }
+        let both = swift_types(&img, None, None);
+        assert_eq!(both.result["counts"], json!({"structs": 1}));
+        assert_eq!(both.result["types"]["structs"]["FarmKit.Farm"], json!(["type descriptor", "metadata accessor"]));
+        // `feed()`, which this library adds to a protocol of another one, declares no protocol here,
+        // nor does a symbol of a class with an unknown end.
+        for name in ["_$s4Food5FeedsP7FarmKitE4feedyyF", "_$s7FarmKit3CowCMpx"] {
+            img.bin.symbols[0].name = name.into();
+            assert_eq!(objc_protocols(&img).result["protocols"], json!([]), "{name}");
+        }
+        img.bin.symbols[0].name = "_$s7FarmKit5FeedsMp".into();
+        assert_eq!(objc_protocols(&img).result["protocols"], json!([{"name": "FarmKit.Feeds", "swift": true}]));
     }
 
     /// #351: feature_paths reports actual matching function count beyond CAP and records truncated limitation.

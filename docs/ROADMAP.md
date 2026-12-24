@@ -4207,6 +4207,12 @@ Owner: open · Status: in progress
       — claimed: Afloat16, branch bugfix/r3.12-objc-nonlazy-identity-20261111
 - [x] Require complete Objective-C method record strides before reading absolute or relative method fields.
       — claimed: Afloat16, branch bugfix/r3.12-objc-method-record-stride-20261109
+- [x] The list of Swift types has all of them. A type that shares a word with its module, a type
+      inside another one or inside an extension, and in a stripped program almost every type was
+      missing, because only the start of the symbol names was read. The types are now read from the
+      records that a Swift program keeps for them, and a symbol about a type is named by the Swift
+      name decoder. The list of Swift protocols is read the same way.
+      — claimed: haranishi, branch bugfix/r3.12-swift-type-list
 - [x] Keep Mach-O function starts within their declared payload.
       — claimed: Afloat16, branch bugfix/r3.12-macho-function-starts-payload-boundary-20261105
 - [x] Apply one indirect-import budget across all Mach-O sections and report when repeated table references exhaust it.

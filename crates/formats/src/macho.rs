@@ -460,7 +460,7 @@ fn cstr_at(data: &[u8], b: &Binary, va: u64) -> Option<String> {
     Some(String::from_utf8_lossy(bytes.get(..end)?).into_owned())
 }
 
-fn ptr_at(data: &[u8], b: &Binary, va: u64) -> Option<u64> {
+pub(crate) fn ptr_at(data: &[u8], b: &Binary, va: u64) -> Option<u64> {
     b.read_ptr(data, va).and_then(|raw| decode_ptr(b, raw))
 }
 
