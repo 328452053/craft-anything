@@ -107,3 +107,12 @@ fn utf8_multibyte_offsets_respect_byte_and_codepoint_boundaries() {
     let lifted_exact = lift(&img_exact, &prog_unsplit, prog_unsplit.function_by_name("main").unwrap(), &|_| None);
     assert!(lifted_exact.text.contains("puts(\"hello\")"), "expected +3 bytes past 3-byte '→' to inline \"hello\" (not \"llo\"), got:\n{}", lifted_exact.text);
 }
+
+/// A wide literal in Japanese is found whole, though some of its bytes read as narrow text.
+#[test]
+fn a_reference_to_a_japanese_wide_literal_inlines_it() {
+    let (img, prog) = elf_referencing_rodata(&utf16le_nul("あかさたな設定"), 0);
+    let main = prog.function_by_name("main").unwrap();
+    let lifted = lift(&img, &prog, main, &|_| None);
+    assert!(lifted.text.contains("puts(\"あかさたな設定\")"), "{}", lifted.text);
+}

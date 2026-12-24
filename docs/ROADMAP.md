@@ -4325,6 +4325,11 @@ Owner: open · Status: in progress
       — claimed: Chr0mium24, branch bugfix/r3.12-swift-demangle-witness-accessors
 - [x] Apply the extracted-string limit in file-offset order across UTF-16LE and narrow strings, so an early wide string is not hidden by later ASCII.
       — claimed: Afloat16, branch bugfix/r3.12-earliest-extracted-strings
+- [x] List UTF-16LE texts that go beyond plain English letters. One in Japanese, Chinese, Korean,
+      Russian, Greek or Arabic was missing from a program's strings, and one with an accent, a
+      typographic quote or "…" was cut there. Such a text is now listed whole when it stands between
+      two zero units, is in one writing system and does not look like a table of numbers.
+      — claimed: haranishi, branch bugfix/r3.12-utf16-text-beyond-ascii
 - [x] Keep quoted greater-than signs inside XML plist attributes instead of ending the tag early.
       — claimed: Plastic-time, branch bugfix/r3.12-plist-quoted-tag-delimiters-1112
 - [x] Visit XML plist values only inside a complete, correctly encoded document.
