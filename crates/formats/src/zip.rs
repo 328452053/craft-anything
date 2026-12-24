@@ -2,6 +2,24 @@
 pub(crate) use craft_zip::lenient::has_entry;
 pub use craft_zip::lenient::{ZipArchive, ZipEntry, ZipError, crc32, looks_like_zip, parse, raw_entry_data, read_entry, read_entry_unverified};
 
+/// The first `n` bytes of an entry (all of a shorter one), without unpacking the rest: for telling
+/// what it is. The checksum isn't checked, as it covers the whole entry. None when they can't be
+/// read, or the entry is neither stored nor deflated, as every one in a JAR is.
+pub fn read_entry_head(data: &[u8], e: &ZipEntry, n: usize) -> Option<Vec<u8>> {
+    let raw = raw_entry_data(data, e).ok().filter(|_| !e.encrypted)?;
+    // Deflated data can start with any number of empty blocks; no real one goes on for so long.
+    let raw = raw.get(..raw.len().min(n.saturating_add(4096)))?;
+    match e.method {
+        0 => Some(raw.iter().take(n).copied().collect()),
+        8 => match miniz_oxide::inflate::decompress_to_vec_with_limit(raw, n) {
+            // After any other failure the output isn't all from the entry.
+            Err(stopped) => (stopped.status == miniz_oxide::inflate::TINFLStatus::HasMoreOutput).then_some(stopped.output),
+            all => all.ok(),
+        },
+        _ => None,
+    }
+}
+
 #[cfg(test)]
 #[path = "zip_legacy_tests.rs"]
 pub(crate) mod legacy;

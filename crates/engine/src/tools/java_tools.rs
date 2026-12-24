@@ -365,19 +365,17 @@ fn java_archive_show(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOutput, Too
     let mut nested_jars = Vec::new();
     let mut native_libs = Vec::new();
     let mut resources = 0usize;
-    // Sample class-file versions from up to a few hundred classes (cheap: read the 8-byte header).
-    let mut sampled = 0usize;
+    let mut unread = 0usize;
     for e in z.entries.iter().filter(|e| !e.is_dir) {
         if is_class_entry(&e.name) {
             class_count += 1;
             let pkg = e.name.trim_end_matches(".class").rsplit_once('/').map(|(p, _)| p.replace('/', ".")).unwrap_or_default();
             *packages.entry(if pkg.is_empty() { "(default)".into() } else { pkg }).or_default() += 1;
-            if sampled < 512
-                && let Ok(b) = self_header(&src, e)
-                && let Some(major) = craft_anything_formats::bytes::Reader::new(&b).u16_be(6)
-            {
-                *versions.entry(java_class::Version { major, minor: 0 }.java_label()).or_default() += 1;
-                sampled += 1;
+            // Of every class: a jar's newest ones often come last, in META-INF/versions.
+            let head = zip::read_entry_head(src.bytes(), e, 8).filter(|head| java_class::is_class(head));
+            match head.and_then(|head| craft_anything_formats::bytes::Reader::new(&head).u16_be(6)) {
+                Some(major) => *versions.entry(java_class::Version { major, minor: 0 }.java_label()).or_default() += 1,
+                None => unread += 1,
             }
         } else if e.name.ends_with(".jar") {
             nested_jars.push(json!({"name": e.name, "bytes": e.uncompressed_size}));
@@ -401,7 +399,7 @@ fn java_archive_show(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOutput, Too
         resources,
     );
     let pkg_rows: Vec<Value> = packages.iter().map(|(k, v)| json!({"package": k, "classes": v})).collect();
-    let b = ev(ctx, "java_archive_show", &src, json!({"path": p.path}))
+    let mut b = ev(ctx, "java_archive_show", &src, json!({"path": p.path}))
         .result(json!({
             "kind": kind,
             "manifest": manifest,
@@ -422,16 +420,10 @@ fn java_archive_show(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOutput, Too
             "dependencies_from_manifest",
             "Dependencies are taken from the manifest Class-Path and bundled jars/native libraries; dependencies resolved at run time (module path, classloaders, reflection) are not listed.",
         ));
+    if unread > 0 {
+        b = b.limitation(Limitation::new("class_versions_unread", format!("The Java version of {unread} of the {class_count} classes couldn't be read.")));
+    }
     Ok(ToolOutput::evidence(b.build()?))
-}
-
-/// Read just the first 8 bytes of a class entry (magic + version) without decompressing it all.
-fn self_header(src: &Source, e: &zip::ZipEntry) -> Result<Vec<u8>, String> {
-    // Stored entries can be read cheaply; deflated ones need decompression, so cap the read.
-    src.read_entry(e).map(|mut b| {
-        b.truncate(8);
-        b
-    })
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -785,6 +777,19 @@ mod tests {
         assert_eq!(r["classes_total"], 2);
         assert!(r["packages"].as_array().unwrap().iter().any(|p| p["package"] == "com.example"));
         assert!(v["summary"].as_str().unwrap().contains("main class com.example.Hello"), "{}", v["summary"]);
+    }
+
+    #[test]
+    fn the_java_version_of_every_class_is_counted() {
+        let class = |major: u8| [0xca, 0xfe, 0xba, 0xbe, 0, 0, 0, major];
+        let (old, new) = (class(52), class(65));
+        let names: Vec<String> = (0..600).map(|i| format!("a/C{i}.class")).collect();
+        let mut files: Vec<(&str, &[u8])> = names.iter().map(|n| (n.as_str(), &old[..])).collect();
+        files.extend([("META-INF/versions/21/a/C0.class", &new[..]), ("a/Cut.class", &old[..5]), ("a/Odd.class", &[0; 8])]);
+        let path = craft_anything_testkit::temp_file("many.jar", &craft_anything_testkit::electron::zip_stored(&files));
+        let v = call(&Engine::new(crate::testing::session()), "java_archive_show", json!({"path": path}));
+        assert_eq!(v["result"]["class_file_versions"], json!({"Java 8": 600, "Java 21": 1}));
+        assert!(v["limitations"].as_array().unwrap().iter().any(|l| l["code"] == "class_versions_unread"), "{}", v["limitations"]);
     }
 
     #[test]
