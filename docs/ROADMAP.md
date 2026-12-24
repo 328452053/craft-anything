@@ -3574,6 +3574,13 @@ Owner: open · Status: in progress
 - [x] `core_archives_compare` reports `rows_capped` and a partial-coverage limitation when the
       added, removed, changed or moved lists are cut at `max_rows`, while its counts stay complete.
       — claimed: AlexJoaquimPereira, branch bugfix/r3.11-archive-compare-rows
+- [x] An archive that could not be read (half a download, a damaged directory) was listed by
+      `core_archive_show` as one that holds 0 files, with complete coverage; `core_archives_compare`
+      counted all its files as removed, or two such archives as identical, and the app graphs said
+      it was no app. The listing now says why it could not be read, the others stop with that
+      reason, and a broken archive inside another one or in a folder is named. A list cut short by a
+      limit has partial coverage, too
+      — claimed: haranishi, branch bugfix/r3.11-archives-that-cannot-be-read
 - [x] `core_archive_show` on a folder added every folder and link before any file, so when
       `max_entries` cut the list, folders pushed files out: a folder with 5 files and 2,001
       subfolders read "0 files in 100 entries". Folders, links and files are now one list in path

@@ -4,8 +4,8 @@
 //! evidence (or over a path, analysed on the spot).
 
 use super::artifact_tools::{
-    WalkOptions, abs_path, env, inventory_path, is_path_input, recorded_inventory, resolve_evidence_input, skipped_gitignores_limitation, unlisted_limitation,
-    walk_dir,
+    WalkOptions, abs_path, env, inventory_path, is_path_input, recorded_inventory, require_read, resolve_evidence_input, skipped_gitignores_limitation,
+    unlisted_limitation, unread_limitations, walk_dir,
 };
 use super::js_tools::{load_graph, load_graph_with_limitations};
 use crate::tool::{Ctx, Effects, Requires, ToolOutput, ToolSpec, Toolset, parse_params, schema_of};
@@ -830,6 +830,7 @@ fn projection_inventory(ctx: &Ctx<'_>, p: &ProjectionParams) -> Result<(Inventor
 fn project(ctx: &mut Ctx<'_>, params: Value, op: &'static str, f: fn(&Inventory) -> Value, platform: &str) -> Result<ToolOutput, ToolError> {
     let p: ProjectionParams = parse_params(params)?;
     let (inv, subject, id) = projection_inventory(ctx, &p)?;
+    require_read(&inv)?;
     let r = f(&inv);
     let recognised = r["recognised"].as_bool().unwrap_or(false);
     let lims: Vec<Limitation> = r["limitations"].as_array().into_iter().flatten().filter_map(Value::as_str).map(|m| Limitation::new("projection", m)).collect();
@@ -847,8 +848,12 @@ fn project(ctx: &mut Ctx<'_>, params: Value, op: &'static str, f: fn(&Inventory)
         .summary(summary)
         .confidence(Confidence::Inferred)
         .limitations(lims);
+    let mut missing = unread_limitations(&inv);
     if inv.truncated {
-        b = b.limitation(Limitation::new("truncated", "The inventory was cut short by a limit."));
+        missing.push(Limitation::new("truncated", "The inventory was cut short by a limit."));
+    }
+    if !missing.is_empty() {
+        b = b.limitations(missing).coverage(Coverage { status: CoverageStatus::Partial, ..Default::default() });
     }
     Ok(ToolOutput::evidence(with_links(b, [id]).build()?))
 }

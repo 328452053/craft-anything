@@ -6,7 +6,7 @@ use craft_anything_evidence::sha256_hex;
 use craft_anything_formats::{asar, is_zip_behind_script, java_class, zip};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 #[derive(Debug, Clone, Copy)]
 pub struct InvLimits {
@@ -402,6 +402,15 @@ impl<'c> Inventorier<'c> {
     }
 }
 
+/// Whether `inv` has a file at a path, or an archive around it, that couldn't be read, so nothing is
+/// known of it on that side.
+fn unread_in(inv: &Inventory) -> impl Fn(&str) -> bool {
+    let files: BTreeSet<&str> = inv.entries.iter().filter(|e| e.kind == "unread").map(|e| e.path.as_str()).collect();
+    let archives = inv.containers.iter().filter(|c| c["error"].is_string()).filter_map(|c| c["path"].as_str()?.strip_suffix("!/"));
+    let archives: BTreeSet<&str> = files.iter().copied().chain(archives).collect();
+    move |path| files.contains(path) || path.match_indices("!/").any(|(at, _)| path.get(..at).is_some_and(|archive| archives.contains(archive)))
+}
+
 /// Compare two inventories by path and content.
 pub fn compare_inventories(l: &Inventory, r: &Inventory, max_rows: usize) -> Value {
     let lm: BTreeMap<&str, &InvEntry> = l.entries.iter().filter(|e| e.sha256.is_some()).map(|e| (e.path.as_str(), e)).collect();
@@ -414,12 +423,13 @@ pub fn compare_inventories(l: &Inventory, r: &Inventory, max_rows: usize) -> Val
     // Where a file may have moved: the right's new paths by content, each taken once, so two
     // copies don't both move to one file (#283).
     let mut move_to: BTreeMap<&str, std::collections::VecDeque<&str>> = BTreeMap::new();
-    for x in rm.values().filter(|x| !lm.contains_key(x.path.as_str())) {
+    let (unknown_left, unknown_right) = (unread_in(l), unread_in(r));
+    for x in rm.values().filter(|x| !lm.contains_key(x.path.as_str()) && !unknown_left(&x.path)) {
         if let Some(h) = x.sha256.as_deref() {
             move_to.entry(h).or_default().push_back(x.path.as_str());
         }
     }
-    for (p, e) in &lm {
+    for (p, e) in lm.iter().filter(|(p, _)| !unknown_right(p)) {
         match rm.get(p) {
             Some(x) if x.sha256 == e.sha256 => unchanged += 1,
             Some(x) => changed.push(json!({"path": p, "kind": e.kind, "size": [e.size, x.size], "sha256": [e.sha256, x.sha256]})),
@@ -429,16 +439,18 @@ pub fn compare_inventories(l: &Inventory, r: &Inventory, max_rows: usize) -> Val
             },
         }
     }
-    let moved_to: std::collections::BTreeSet<String> = moved.iter().filter_map(|m| m["to"].as_str().map(String::from)).collect();
-    for (p, e) in &rm {
+    let moved_to: BTreeSet<String> = moved.iter().filter_map(|m| m["to"].as_str().map(String::from)).collect();
+    for (p, e) in rm.iter().filter(|(p, _)| !unknown_left(p)) {
         if !lm.contains_key(p) && !moved_to.contains(*p) {
             added.push(json!({"path": p, "kind": e.kind, "size": e.size}));
         }
     }
     let total = added.len() + removed.len() + changed.len() + moved.len();
     let rows_capped = [added.len(), removed.len(), changed.len(), moved.len()].iter().any(|n| *n > max_rows);
+    // Two files that couldn't be read may differ.
+    let unread = l.entries.iter().chain(&r.entries).any(|e| e.kind == "unread");
     json!({
-        "identical": total == 0 && l.content_id() == r.content_id(),
+        "identical": total == 0 && !unread && l.content_id() == r.content_id(),
         "rows_capped": rows_capped,
         "left": {"root": l.root, "content_id": l.content_id(), "files": lm.len()},
         "right": {"root": r.root, "content_id": r.content_id(), "files": rm.len()},
