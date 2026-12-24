@@ -4221,6 +4221,11 @@ Owner: open · Status: in progress
       zero-fill sections, records file offset 0 like `__TEXT`, and the entry was placed in that
       segment instead of in `__TEXT` (`/bin/cat` reads 0x100008588 for 0x100000588).
       — claimed: Chr0mium24, branch bugfix/r3.12-macho-entry-zero-fill
+- [x] What a Mach-O file exports is read from its export trie, as the loader does, so the list is
+      whole after the symbol table was trimmed (`strip -T`). A name that leads to another library
+      says which one instead of showing a made-up address. A damaged trie gives the names that could
+      be read, with a note; files without one still use the symbol table
+      — claimed: haranishi, branch bugfix/r3.12-macho-exports-from-the-trie
 - [x] Name DriverKit and visionOS simulator Mach-O binaries in the binary view: its platform table
       stopped at 9 and 11, so a `.dext` read "unknown" while the dependency view said "driverkit".
       — claimed: Chr0mium24, branch bugfix/r3.12-macho-platform-names

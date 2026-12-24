@@ -302,7 +302,7 @@ fn native_layout_show(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOutput, To
     let syms: Vec<Value> = bin.symbols.iter().take(CAP).map(|s| json!({"name": s.name, "demangled": s.demangled, "address": hex(s.addr), "size": s.size, "kind": s.kind, "global": s.global, "weak": s.weak, "defined": s.defined, "dynamic": s.dynamic})).collect();
     let relocs: Vec<Value> =
         bin.relocations.iter().take(CAP).map(|r| json!({"address": hex(r.addr), "kind": r.kind, "symbol": r.symbol, "addend": r.addend})).collect();
-    let linkage = json!({"interpreter": bin.info.get("interpreter"), "libraries": bin.libraries, "soname": bin.info.get("soname"), "rpath": bin.info.get("rpath"), "runpath": bin.info.get("runpath"), "imports": bin.imports.len(), "exports": bin.exports.len()});
+    let linkage = json!({"interpreter": bin.info.get("interpreter"), "libraries": bin.libraries, "soname": bin.info.get("soname"), "rpath": bin.info.get("rpath"), "runpath": bin.info.get("runpath"), "imports": bin.imports.len(), "exports": bin.exports.len() + bin.forwarded_exports.len()});
     let full = json!({
         "format": bin.format,
         "kind": bin.kind,
@@ -317,7 +317,7 @@ fn native_layout_show(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOutput, To
         "relocations": relocs,
         "relocation_count": bin.relocation_count,
         "imports": bin.imports,
-        "exports": bin.exports,
+        "exports": bin.export_rows(),
         "mitigations": bin.mitigations,
         "linkage": linkage,
         "info": bin.info,
@@ -362,7 +362,7 @@ fn native_layout_show(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOutput, To
         .build()?;
     if p.detail == Detail::Summary {
         let id = ev.id.clone();
-        let counts = json!({"sections": bin.sections.len(), "segments": bin.segments.len(), "symbols": bin.symbols.len(), "relocations": bin.relocation_count, "imports": bin.imports.len(), "exports": bin.exports.len()});
+        let counts = json!({"sections": bin.sections.len(), "segments": bin.segments.len(), "symbols": bin.symbols.len(), "relocations": bin.relocation_count, "imports": bin.imports.len(), "exports": bin.exports.len() + bin.forwarded_exports.len()});
         let view = ev.summary_view();
         ctx.session.record(ev)?;
         return Ok(ToolOutput::Value(

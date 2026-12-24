@@ -380,9 +380,10 @@ fn apple_macho_show(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOutput, Tool
     let (imports, exports, n_imp, n_exp) = match &bin {
         Some(b) => {
             let (i, ci) = page(&b.imports, p.offset, p.limit);
-            let (x, cx) = page(&b.exports, p.offset, p.limit);
+            let exports = b.export_rows();
+            let (x, cx) = page(&exports, p.offset, p.limit);
             let _ = (ci, cx);
-            (i, x, b.imports.len(), b.exports.len())
+            (i, x, b.imports.len(), exports.len())
         }
         None => (Vec::new(), Vec::new(), 0, 0),
     };

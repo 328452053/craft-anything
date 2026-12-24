@@ -605,6 +605,33 @@ pub fn macho_signed() -> Vec<u8> {
     m
 }
 
+/// An export trie shorter than 128 bytes. Each node is its export information (empty: none) and
+/// its edges: the characters they add to the name, and the number of the node they lead to.
+pub fn export_trie(nodes: &[(&[u8], &[(&str, usize)])]) -> Vec<u8> {
+    let sizes = nodes.iter().map(|(info, edges)| 2 + info.len() + edges.iter().map(|(text, _)| text.len() + 2).sum::<usize>());
+    let starts: Vec<usize> = sizes.scan(0, |at, size| Some(std::mem::replace(at, *at + size))).collect();
+    let mut trie = Vec::new();
+    for (info, edges) in nodes {
+        trie.push(info.len() as u8);
+        trie.extend_from_slice(info);
+        trie.push(edges.len() as u8);
+        for (text, node) in *edges {
+            trie.extend_from_slice(text.as_bytes());
+            trie.extend_from_slice(&[0, starts[*node] as u8]);
+        }
+    }
+    trie
+}
+
+/// [`crate::macho64`] with this export trie at its end, named by an `LC_DYLD_EXPORTS_TRIE`.
+pub fn macho_with_export_trie(trie: &[u8]) -> Vec<u8> {
+    let m = crate::macho64();
+    let command = [0x8000_0033, 16, m.len() as u32, trie.len() as u32].map(u32::to_le_bytes).concat();
+    let mut m = add_load_commands(m, &[command]);
+    m.extend_from_slice(trie);
+    m
+}
+
 /// A minimal 64-bit Mach-O: header, the given load commands, and optionally one `__TEXT` segment
 /// whose sections hold the given bytes.
 pub fn macho_min(cputype: u32, filetype: u32, cmds: &[Vec<u8>], sections: &[(&str, &[u8])]) -> Vec<u8> {

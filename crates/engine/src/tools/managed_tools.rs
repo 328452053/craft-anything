@@ -6,7 +6,7 @@
 use super::artifact_tools::{
     WALK_CUT_NOTE, WalkOptions, Walked, is_path_input, nothing_found_error, read_capped, resolve_evidence_input, unlisted_limitation, walk_dir,
 };
-use super::native_common::{page, spec};
+use super::native_common::{page, spec, unread_symbols};
 use super::static_input::{Input, builder, format_err, load, load_path};
 use crate::tool::{Ctx, Effects, Requires, ToolOutput, ToolSpec, Toolset, parse_params, schema_of};
 use craft_anything_evidence::{Authority, Confidence, Coverage, CoverageStatus, ErrorCode, Limitation, Location, Subject, ToolError};
@@ -607,6 +607,8 @@ struct NativeLib {
     name: String,
     norm: String,
     exports: BTreeSet<String>,
+    /// Whether part of its list of exports couldn't be read.
+    incomplete: bool,
     source: String,
 }
 
@@ -630,12 +632,13 @@ fn native_lib(ctx: &Ctx<'_>, v: &Value) -> Result<NativeLib, ToolError> {
     let from_path = |p: &str| -> Result<NativeLib, ToolError> {
         let input = load_path(p, 2 << 30)?;
         let bin = craft_anything_formats::parse_binary(&input.bytes).map_err(|e| format_err(e, "an ELF, PE or Mach-O library"))?;
-        let mut exports: BTreeSet<String> = bin.exports.iter().map(|e| e.name.clone()).collect();
+        let mut exports: BTreeSet<String> = bin.exports.iter().map(|e| e.name.clone()).chain(bin.forwarded_exports.iter().map(|e| e.name.clone())).collect();
         // Mach-O exports carry a leading underscore.
         if matches!(bin.format, craft_anything_formats::Format::MachO) {
             exports = exports.into_iter().map(|e| e.strip_prefix('_').map(String::from).unwrap_or(e)).collect();
         }
-        Ok(NativeLib { norm: norm_module(&input.name), name: input.name, exports, source: p.to_string() })
+        let incomplete = !unread_symbols(&bin, "exports").is_empty();
+        Ok(NativeLib { norm: norm_module(&input.name), name: input.name, exports, incomplete, source: p.to_string() })
     };
     if let Some(p) = is_path_input(v) {
         return from_path(p);
@@ -650,7 +653,9 @@ fn native_lib(ctx: &Ctx<'_>, v: &Value) -> Result<NativeLib, ToolError> {
                 .filter_map(|e| e.get("name").and_then(Value::as_str))
                 .map(|n| if macho { n.strip_prefix('_').unwrap_or(n).to_string() } else { n.to_string() })
                 .collect();
-            Ok(NativeLib { norm: norm_module(&name), name, exports, source: ev.id })
+            let warnings = ev.result.get("warnings").and_then(Value::as_array);
+            let incomplete = warnings.into_iter().flatten().any(|w| w.as_str().is_some_and(|w| w.starts_with("exports: ")));
+            Ok(NativeLib { norm: norm_module(&name), name, exports, incomplete, source: ev.id })
         }
         None => match ev.params.get("path").and_then(Value::as_str) {
             Some(p) => from_path(p),
@@ -707,6 +712,8 @@ fn managed_native_calls_verify(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolO
                     ("found-variant", Some(v.clone()), format!("the runtime also probes {v} for charset {}", pi.charset))
                 } else if let Some(d) = decorated {
                     ("found-decorated", Some(d.clone()), "stdcall-decorated name (x86)".into())
+                } else if l.incomplete {
+                    ("undetermined", None, format!("{} isn't known to export {e}, but part of its list of exports couldn't be read", l.name))
                 } else if let Some(c) = l.exports.iter().find(|x| x.eq_ignore_ascii_case(e)) {
                     ("case-mismatch", Some(c.clone()), "only a different-case export exists; symbol lookup is case-sensitive".into())
                 } else {
@@ -1165,6 +1172,23 @@ mod tests {
         assert_eq!(super::norm_module("libcraft.so.1"), "craft");
         assert_eq!(super::norm_module("C:\\x\\Craft.DLL"), "craft");
         assert_eq!(super::norm_module("lib"), "lib");
+    }
+
+    /// A name that isn't in a list of exports may be in the part of it that can't be read.
+    #[test]
+    fn a_function_missing_from_a_damaged_list_of_exports_is_undetermined() {
+        use craft_anything_testkit::apple::{export_trie, macho_with_export_trie};
+        let e = Engine::new(crate::testing::session());
+        let asm = craft_anything_testkit::temp_file("Sample.dll", &fx::managed_assembly(1));
+        for (next, status) in [(2, "missing"), (0, "undetermined")] {
+            let trie = export_trie(&[(&[], &[("_helper", 1), ("_next", next)]), (&[0, 0x10], &[]), (&[0, 0x20], &[])]);
+            let lib = craft_anything_testkit::temp_file("libcraft.dylib", &macho_with_export_trie(&trie));
+            for native in [json!(lib), retained(&call(&e, "native_layout_show", json!({"path": lib})))] {
+                let checked = call(&e, "managed_native_calls_verify", json!({"managed": asm, "native": [native]}));
+                let rows = checked["result"]["pinvokes"].as_array().unwrap();
+                assert_eq!((&rows[0]["status"], &rows[1]["status"]), (&json!("found"), &json!(status)), "{checked}");
+            }
+        }
     }
 
     /// A source folder that couldn't be listed read as "the folder walk stopped at a limit", and

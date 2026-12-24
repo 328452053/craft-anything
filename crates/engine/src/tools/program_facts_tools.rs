@@ -530,7 +530,12 @@ fn native_offered_symbols_list(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolO
                 rows.extend(b.exports.iter().map(|x| plain(x.name.clone(), x.addr)));
             }
         },
-        Format::MachO => rows.extend(b.exports.iter().map(|x| plain(x.name.clone(), x.addr))),
+        Format::MachO => {
+            rows.extend(b.exports.iter().map(|x| plain(x.name.clone(), x.addr)));
+            notes = unread_symbols(&b, "exports");
+            truncated = !notes.is_empty();
+            rows.extend(b.forwarded_exports.iter().map(|x| ExportEntry { address: None, forwarder: Some(x.forwarder.clone()), ..plain(x.name.clone(), 0) }));
+        }
         other => {
             return Err(ToolError::unsupported(format!("{} files don't list exports here.", other.plain())).with_remediation("Pass an ELF, PE or Mach-O file."));
         }
@@ -1442,6 +1447,35 @@ mod tests {
         assert_eq!(v["result"]["matching"], 1);
         let v = call(&e, "native_offered_symbols_list", json!({"limit": 1, "offset": 1}));
         assert_eq!(v["coverage"]["next_offset"], 2);
+    }
+
+    #[test]
+    fn a_macho_name_from_another_library_is_forwarded_and_a_damaged_list_says_so() {
+        use craft_anything_testkit::apple;
+        let e = engine();
+        // `_own`, `_puts` (from the first library), and in the second file an edge to nowhere.
+        let whole = apple::export_trie(&[(&[], &[("_own", 1), ("_puts", 2)]), (&[0, 0x20], &[]), (&[8, 1, 0], &[])]);
+        let mut damaged = whole.clone();
+        damaged[14] = 0x7f;
+        let p = temp_file("whole", &apple::macho_with_export_trie(&whole));
+        let v = call(&e, "native_offered_symbols_list", json!({"path": p}));
+        assert_eq!((&v["result"]["total"], &v["result"]["forwarded"]), (&json!(2), &json!(1)));
+        let puts = &v["result"]["exports"][1];
+        assert_eq!(puts["name"], "_puts");
+        assert!(puts["forwarder"].as_str().unwrap().contains("libSystem"), "{puts}");
+        assert!(puts.get("address").is_none(), "its code is in another library");
+        assert_eq!(v["coverage"]["status"], "complete");
+        let v = call(&e, "apple_macho_show", json!({"path": p}));
+        assert_eq!((&v["result"]["exports_total"], &v["result"]["exports"][1]["name"]), (&json!(2), &json!("_puts")));
+
+        let p = temp_file("damaged", &apple::macho_with_export_trie(&damaged));
+        for id in ["native_offered_symbols_list", "apple_macho_show"] {
+            let v = call(&e, id, json!({"path": p}));
+            let names: Vec<_> = v["result"]["exports"].as_array().unwrap().iter().filter_map(|x| x["name"].as_str()).collect();
+            assert!(names.contains(&"_own") && names.contains(&"_main") && !names.contains(&"_puts"), "{id}: {names:?}");
+            assert_eq!(v["coverage"]["status"], "partial", "{id}");
+            assert!(limitation(&v, "reader_notes").is_some(), "{id}: {}", v["limitations"]);
+        }
     }
 
     #[test]

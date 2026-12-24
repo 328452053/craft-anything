@@ -348,7 +348,7 @@ pub fn overview(img: &Image, prog: &Program, file_name: &str) -> Report {
             "instructions": prog.stats.instructions,
             "strings": prog.strings.len(),
             "imports": bin.imports.len(),
-            "exports": bin.exports.len(),
+            "exports": bin.exports.len() + bin.forwarded_exports.len(),
             "symbols": bin.symbols.len(),
             "cross_references": prog.stats.xrefs,
             "jump_tables": prog.stats.jump_tables,
