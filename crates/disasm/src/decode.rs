@@ -275,6 +275,7 @@ pub struct Insn {
     pub operands: String,
     pub kind: Kind,
     pub flow: Flow,
+    /// The condition of a branch, a 32-bit ARM call or an x86 `cmovcc`.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub cond: Option<Cond>,
     /// Addresses the operands point at (memory, address-like immediates), not branch targets.
@@ -362,9 +363,23 @@ fn full_name(r: Register) -> Option<String> {
 fn x86_kind(m: Mnemonic) -> Kind {
     use Mnemonic as M;
     match m {
-        M::Mov | M::Cmove | M::Cmovne | M::Cmovl | M::Cmovle | M::Cmovg | M::Cmovge | M::Cmovb | M::Cmovbe | M::Cmova | M::Cmovae | M::Cmovs | M::Cmovns => {
-            Kind::Mov
-        }
+        M::Mov
+        | M::Cmove
+        | M::Cmovne
+        | M::Cmovl
+        | M::Cmovle
+        | M::Cmovg
+        | M::Cmovge
+        | M::Cmovb
+        | M::Cmovbe
+        | M::Cmova
+        | M::Cmovae
+        | M::Cmovs
+        | M::Cmovns
+        | M::Cmovo
+        | M::Cmovno
+        | M::Cmovp
+        | M::Cmovnp => Kind::Mov,
         M::Movsx | M::Movsxd => Kind::MovSx,
         M::Movzx => Kind::MovZx,
         M::Lea => Kind::Lea,
@@ -529,6 +544,8 @@ fn decode_x86(bitness: u32, bytes: &[u8], addr: u64, fmt: bool) -> Option<Insn> 
             Mnemonic::Jcxz | Mnemonic::Jecxz | Mnemonic::Jrcxz => Some(Cond::RegZero("rcx".into())),
             _ => x86_cond(ins.condition_code()),
         },
+        // `cmovcc`; a plain `mov` has no condition.
+        _ if kind == Kind::Mov => x86_cond(ins.condition_code()),
         _ => None,
     };
     // Branch targets are not data references.
@@ -557,6 +574,13 @@ fn decode_x86(bitness: u32, bytes: &[u8], addr: u64, fmt: bool) -> Option<Insn> 
     // The stack adjustment above is implicit, but POP into SP replaces its value.
     if kind == Kind::Pop && matches!(ops.first(), Some(Op::Reg(r)) if canonical_reg(r) == "rsp") {
         push_unique(&mut writes, "rsp".into());
+    }
+    // A conditional move keeps the destination's value when its condition fails.
+    if kind == Kind::Mov
+        && cond.is_some()
+        && let Some(Op::Reg(r)) = ops.first()
+    {
+        push_unique(&mut reads, canonical_reg(r));
     }
     // xor r, r / sub r, r define r without reading it.
     if matches!(kind, Kind::Xor | Kind::Sub)

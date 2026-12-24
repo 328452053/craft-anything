@@ -380,6 +380,17 @@ mod tests {
         }
     }
 
+    /// A conditional move leaves the earlier value there when its condition fails.
+    #[test]
+    fn the_value_a_conditional_move_may_keep_reaches_the_return() {
+        // mov rax, rdi; test rsi, rsi; cmovne rax, rsi; ret
+        let flow = raw_flow(vec![0x48, 0x89, 0xf8, 0x48, 0x85, 0xf6, 0x48, 0x0f, 0x45, 0xc6, 0xc3], craft_anything_formats::Arch::X86_64, false);
+        let at = |addr| flow.nodes.iter().find(|n| n.addr == Some(addr)).unwrap().id;
+        for (from, to) in [(0x1000, 0x1006), (0x1006, 0x100a)] {
+            assert!(flow.edges.iter().any(|e| e.from == at(from) && e.to == at(to) && e.register == "rax"), "{flow:?}");
+        }
+    }
+
     #[test]
     fn helper_def_use() {
         let (elf, _) = tk::elf64(tk::ElfArch::X86_64, true);

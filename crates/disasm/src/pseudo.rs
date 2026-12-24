@@ -78,6 +78,33 @@ fn invalidate_dependents<K: Ord>(map: &mut BTreeMap<K, PendingAssign>, written: 
     }
 }
 
+/// The name the last compare is pending under: no register is called this.
+const FLAGS: &str = "flags";
+
+/// The registers an operand is made of, by full-width name.
+fn op_regs(o: &Op) -> Vec<String> {
+    match o {
+        Op::Reg(reg) | Op::Shifted { reg, .. } => vec![canonical_reg(reg)],
+        Op::Mem(m) => m.base.iter().chain(&m.index).map(|r| canonical_reg(r)).collect(),
+        _ => Vec::new(),
+    }
+}
+
+/// Whether what is printed of an x86 instruction says if `c` holds: the two values it compares, or
+/// the one it leaves, which shows neither carry nor overflow. A shift by `cl` may be one by no
+/// places, which leaves older flags.
+fn shows_condition(f: &Insn, c: &Cond) -> bool {
+    let of_the_value = matches!(c, Cond::Eq | Cond::Ne | Cond::Sign | Cond::NotSign);
+    match f.kind {
+        Kind::Cmp => true,
+        // These clear carry and overflow, so "less than zero" is the sign.
+        Kind::Test | Kind::And | Kind::Or | Kind::Xor => !c.unsigned(),
+        Kind::Add | Kind::Sub | Kind::Neg | Kind::Inc | Kind::Dec => of_the_value,
+        Kind::Shl | Kind::Shr | Kind::Sar => of_the_value && matches!(f.ops.get(1), Some(Op::Imm(_))),
+        _ => false,
+    }
+}
+
 /// Registers that can be distinguished from static addresses in this function and block.
 #[derive(Clone, Copy)]
 struct FrameBases {
@@ -873,8 +900,23 @@ impl Lifter<'_> {
                 (Kind::Mov | Kind::MovSx | Kind::MovZx, _) if i.ops.len() >= 2 => {
                     let (dd, ss) = (d.clone().unwrap_or_default(), s.clone().unwrap_or_default());
                     let zero_dst = self.mode == Mode::A64 && is_zero_reg(i.ops.first());
-                    if (frame_reg(&dd) && dest_reg.is_some()) || dd == ss || zero_dst {
+                    if (frame_reg(&dd) && dest_reg.is_some() && i.cond.is_none()) || dd == ss || zero_dst {
                         // frame setup (mov rbp, rsp / mov x29, sp) or discarded write to wzr/xzr
+                    } else if let Some(c) = &i.cond {
+                        let when = match (defs.get(FLAGS).map(|p| p.inline.is_some()), flag_src) {
+                            (Some(true), Some(f)) if shows_condition(f, c) => {
+                                // It names the register `f` leaves: that assignment stays, too.
+                                for r in f.ops.iter().flat_map(op_regs) {
+                                    if let Some(named) = defs.get_mut(&r) {
+                                        named.inline = None;
+                                    }
+                                }
+                                self.condition(Some(c), flag_src)
+                            }
+                            (Some(_), Some(f)) => format!("/* {c:?} after {} */ flags", f.text()),
+                            _ => self.condition(Some(c), None),
+                        };
+                        stmt = Some(format!("if ({when}) {dd} = {ss};"));
                     } else {
                         stmt = Some(format!("{dd} = {ss};"));
                     }
@@ -973,7 +1015,10 @@ impl Lifter<'_> {
                     stmt = Some(format!("{}--;", d.clone().unwrap_or_default()));
                 }
                 (Kind::Not, _) => stmt = Some(format!("{0} = ~{0};", d.clone().unwrap_or_default())),
-                (Kind::Neg, _) => stmt = Some(format!("{0} = -{0};", d.clone().unwrap_or_default())),
+                (Kind::Neg, _) => {
+                    flag_src = Some(i);
+                    stmt = Some(format!("{0} = -{0};", d.clone().unwrap_or_default()));
+                }
                 (Kind::Load, _) if i.ops.len() >= 2 => {
                     let e = match i.refs.first() {
                         Some(&r) => self.addr_name(r).unwrap_or_else(|| scalar_deref(self.mode, i, &format!("{r:#x}"))),
@@ -1034,6 +1079,20 @@ impl Lifter<'_> {
             // already consumed above so post-call register clobbers still invalidate surviving slots.
             invalidate_dependents(&mut defs, &i.writes);
             invalidate_dependents(&mut stack_args, &i.writes);
+            // PUSH and POP list neither the stack pointer they move nor the memory they write.
+            if matches!(i.kind, Kind::Push | Kind::Pop)
+                && let Some(flags) = defs.get_mut(FLAGS)
+                && flags.inline.as_ref().is_some_and(|e| e.mem.is_some() || e.deps.iter().any(|r| r == "rsp"))
+            {
+                flags.inline = None;
+            }
+            // What a conditional move prints of this instruction holds until its operands change.
+            if flag_src.is_some_and(|f| std::ptr::eq(f, i)) {
+                let shown = i.ops.get(..if matches!(i.kind, Kind::Cmp | Kind::Test) { 2 } else { 1 }).unwrap_or(&i.ops);
+                let deps = shown.iter().flat_map(op_regs).collect();
+                let mem = shown.iter().find_map(|o| if let Op::Mem(m) = o { Some(accessed(self.mode, i, m)) } else { None });
+                defs.insert(FLAGS.into(), PendingAssign { target: FLAGS.into(), inline: Some(InlineExpr { idx: 0, expr: String::new(), deps, mem }) });
+            }
             if let Some(st) = stmt {
                 stmts.push(st);
                 if self.win64
@@ -1061,10 +1120,9 @@ impl Lifter<'_> {
                     match expr {
                         Some(e) if !e.contains(';') && !matches!(i.flow, Flow::Call { .. } | Flow::IndirectCall { .. }) => {
                             let deps = if const_def.is_some() { Vec::new() } else { i.reads.clone() };
-                            defs.insert(
-                                r.clone(),
-                                PendingAssign { target: r.clone(), inline: Some(InlineExpr { idx: stmts.len() - 1, expr: e, deps, mem: read_mem.clone() }) },
-                            );
+                            // A conditional move may leave the earlier value: the register is passed by name.
+                            let inline = i.cond.is_none().then(|| InlineExpr { idx: stmts.len() - 1, expr: e, deps, mem: read_mem.clone() });
+                            defs.insert(r.clone(), PendingAssign { target: r.clone(), inline });
                         }
                         _ => {
                             defs.remove(r);
@@ -1187,6 +1245,7 @@ impl Lifter<'_> {
                 }
             }
             Kind::Add if zero_dst => format!("({a} + {b}) {op} 0{unsigned}"),
+            Kind::Neg if !shows_condition(src, c) => format!("/* {c:?} after {} */ flags", src.mnemonic),
             _ => format!("{a} {op} 0{unsigned}"),
         }
     }
@@ -1636,7 +1695,7 @@ pub fn lift(img: &Image, prog: &Program, f: &Function, names: &dyn Fn(u64) -> Op
     let mut limitations: Vec<(String, String)> = vec![
         ("register_level".into(), "variables are machine registers and stack slots; types are not recovered".into()),
         ("calling_convention_assumed".into(), format!("call arguments follow the usual {} convention and may be wrong for unusual functions", mode.name())),
-        ("conditions_from_flags".into(), "branch conditions are rebuilt from the last compare and may be approximate".into()),
+        ("conditions_from_flags".into(), "conditions are rebuilt from the last compare and may be approximate".into()),
     ];
     limitations.extend(f.undecoded_limitation());
     // Decode every block.
@@ -1906,6 +1965,79 @@ mod tests {
         assert!(main2.text.contains("sum_to(5)"), "{}", main2.text);
         let d = lift(&img, &p, p.function_by_name("dispatch").unwrap(), &none);
         assert!(d.text.contains("return"), "{}", d.text);
+    }
+
+    /// `code` at 0x1000, with a function that only returns at 0x1020 for it to call.
+    fn lift_x64(code: &[u8]) -> Pseudo {
+        let mut bytes = vec![0xcc; 0x21];
+        bytes[..code.len()].copy_from_slice(code);
+        bytes[0x20] = 0xc3;
+        let mut bin = craft_anything_formats::Binary::raw(craft_anything_formats::Arch::X86_64, 0x1000, bytes.len() as u64, 0);
+        bin.entry = Some(0x1000);
+        let image = Image::from_binary(Arc::from(bytes), bin);
+        let program = Program::analyze(&image, &Limits::default(), &NoControl).unwrap();
+        lift(&image, &program, program.functions.get(&0x1000).unwrap(), &|_| None)
+    }
+
+    /// `a > b ? a : b` came out as `eax = esi; eax = edi;`: always `a`.
+    #[test]
+    fn a_conditional_move_says_when_it_happens() {
+        // mov eax, esi; cmp edi, esi; cmovg eax, edi; ret
+        let p = lift_x64(&[0x89, 0xf0, 0x39, 0xf7, 0x0f, 0x4f, 0xc7, 0xc3]);
+        assert!(p.text.contains("eax = esi;") && p.text.contains("if (edi > esi) eax = edi;"), "{}", p.text);
+        // mov eax, edi; cmp esi, edx; neg eax; cmovs eax, edi; ret: the sign is NEG's, not the compare's
+        let p = lift_x64(&[0x89, 0xf8, 0x39, 0xd6, 0xf7, 0xd8, 0x0f, 0x48, 0xc7, 0xc3]);
+        assert!(p.text.contains("if (eax < 0) eax = edi;"), "{}", p.text);
+        // test rdi, rdi; cmovne rsp, rdi; ret
+        let p = lift_x64(&[0x48, 0x85, 0xff, 0x48, 0x0f, 0x45, 0xe7, 0xc3]);
+        assert!(p.text.contains("if (rdi != 0) rsp = rdi;"), "{}", p.text);
+    }
+
+    /// The condition is printed from the compare's operands, which may have changed since, and
+    /// from a result that doesn't hold the carry.
+    #[test]
+    fn a_conditional_move_claims_no_comparison_that_no_longer_holds() {
+        // cmp edi, esi; cmovl edi, esi; cmovl eax, ecx; ret
+        let p = lift_x64(&[0x39, 0xf7, 0x0f, 0x4c, 0xfe, 0x0f, 0x4c, 0xc1, 0xc3]);
+        assert!(p.text.contains("if (edi < esi) edi = esi;"), "{}", p.text);
+        assert!(!p.text.contains("(edi < esi) eax") && p.text.contains("flags) eax = ecx;"), "{}", p.text);
+        for code in [
+            // cmp dword [rdi], 0; mov dword [rdi], 1; cmove eax, ecx; ret
+            &[0x83, 0x3f, 0x00, 0xc7, 0x07, 0x01, 0x00, 0x00, 0x00, 0x0f, 0x44, 0xc1, 0xc3][..],
+            // cmp dword [rsp], 0; push rdi; cmove eax, ecx; pop rdi; ret
+            &[0x83, 0x3c, 0x24, 0x00, 0x57, 0x0f, 0x44, 0xc1, 0x5f, 0xc3],
+            // cmp dword [rdi], 0; pop qword [rdi]; cmove eax, ecx; ret
+            &[0x83, 0x3f, 0x00, 0x8f, 0x07, 0x0f, 0x44, 0xc1, 0xc3],
+            // cmp rsp, rdi; push rdi; cmove eax, ecx; pop rdi; ret
+            &[0x48, 0x39, 0xfc, 0x57, 0x0f, 0x44, 0xc1, 0x5f, 0xc3],
+            // add eax, edi; cmovb eax, ecx; ret (a sum that stops at the largest number)
+            &[0x01, 0xf8, 0x0f, 0x42, 0xc1, 0xc3],
+            // neg eax; cmovl eax, ecx; ret: the smallest number stays negative but isn't "less"
+            &[0xf7, 0xd8, 0x0f, 0x4c, 0xc1, 0xc3],
+            // cmp edi, esi; shl edx, cl; cmove eax, ecx; ret: with cl = 0 the flags are CMP's
+            &[0x39, 0xf7, 0xd3, 0xe2, 0x0f, 0x44, 0xc1, 0xc3],
+            // test edi, esi; cmovb eax, ecx; ret: there is never a carry
+            &[0x85, 0xf7, 0x0f, 0x42, 0xc1, 0xc3],
+        ] {
+            let p = lift_x64(code);
+            assert!(p.text.contains("flags) eax = ecx;"), "{}", p.text);
+        }
+        // cmp esi, edx; neg edi; jl over the next one; mov eax, ecx; ret
+        let p = lift_x64(&[0x39, 0xd6, 0xf7, 0xdf, 0x7c, 0x02, 0x89, 0xc8, 0xc3]);
+        assert!(p.text.contains("neg */ flags") && p.text.contains("eax = ecx;"), "{}", p.text);
+    }
+
+    /// The call was shown taking the moved value, as if the condition always held.
+    #[test]
+    fn a_conditionally_moved_argument_is_passed_by_name() {
+        // mov edi, 5; test esi, esi; cmovne edi, esi; call 0x1020; ret
+        let p = lift_x64(&[0xbf, 5, 0, 0, 0, 0x85, 0xf6, 0x0f, 0x45, 0xfe, 0xe8, 0x11, 0, 0, 0, 0xc3]);
+        assert!(p.text.contains("edi = 5;") && p.text.contains("if (esi != 0) edi = esi;"), "{}", p.text);
+        assert!(p.text.contains("sub_1020(rdi)"), "{}", p.text);
+        // neg edi; cmovs esi, edx; call 0x1020; ret: the condition names the negated value
+        let p = lift_x64(&[0xf7, 0xdf, 0x0f, 0x48, 0xf2, 0xe8, 0x16, 0, 0, 0, 0xc3]);
+        assert!(p.text.contains("edi = -edi;") && p.text.contains("if (edi < 0) esi = edx;"), "{}", p.text);
+        assert!(p.text.contains("sub_1020(rdi, rsi)"), "{}", p.text);
     }
 
     #[test]

@@ -3472,6 +3472,11 @@ Owner: open · Status: in progress
 - [x] Fold an AArch64 MOVZ/MOVK sequence into one constant in pseudo-C: `mov w9, #0x2493` then
       `movk w9, #0x9249, lsl #16` reads as two statements, not `w9 = 0x92492493;`
       — claimed: Jensen-Yao, branch bugfix/r3.11-a64-movz-movk-constants
+- [x] The pseudo-C of x86 code shows when a conditional move happens, as in
+      `if (edi > esi) eax = edi;`. It used to read as a plain assignment, so `a > b ? a : b` always
+      gave `a`. When the comparison no longer holds at the move, the line names the instruction that
+      set the flags. The value-flow tool keeps the value a 64-bit move may leave in place
+      — claimed: haranishi, branch bugfix/r3.11-x86-pseudo-conditional-moves
 - [x] Slice interior string literal references in pseudo-C by encoded byte offset for UTF-8 and UTF-16LE strings, rejecting misaligned interior addresses instead of skipping characters by byte count.
       — claimed: Plastic-time, branch bugfix/r3.11-pseudo-string-slice-offsets
 - [x] Decode eBPF/sBPF `ja32` (`0x06`, RFC 9669 §4.3) as an unconditional jump using its 32-bit `imm` slot offset (`Flow::Jump`) and reject undefined `BPF_X` jump/exit encodings (`0x0d`, `0x0e`, and `V1` `0x9d`) as `Flow::Unknown` while keeping Solana `V2` `return` (`0x9d`).
