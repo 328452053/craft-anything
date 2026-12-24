@@ -6503,3 +6503,94 @@ fn saved_findings_are_browsed_and_asked_about_by_keyboard() {
         "the message shows its attachment"
     );
 }
+
+/// More records of one kind than a page holds are all reached, by keyboard or a screen reader's
+/// press, and stay reached while a study saves more; with fewer records the newest are shown again.
+#[test]
+fn older_saved_findings_are_reached_a_page_at_a_time() {
+    use craft_anything_engine::evidence::{Environment, EvidenceBuilder, Subject};
+    use craft_anything_engine::tools::evidence_groups::Group;
+    use craft_anything_ui_egui::state::Fill;
+    const OPERATION: &str = "native_library_calls_list";
+    fn record(engine: &craft_anything_engine::Engine, n: usize) {
+        let e = EvidenceBuilder::new(OPERATION, Subject::default(), Environment::builtin(false))
+            .summary(format!("Calls {n}"))
+            .result(serde_json::json!({ "n": n }));
+        engine.session().record(e.build().unwrap()).unwrap();
+    }
+    let mut h = harness(|| {
+        let engine = demo::engine(Mode::Experienced, true);
+        for n in 0..1_001 {
+            record(&engine, n);
+        }
+        let mut a = demo::app(engine);
+        a.state.rail = RailKind::Saved;
+        a.state.saved_group = Group::Imports;
+        a
+    });
+    let page_at = |h: &mut Harness<'static, CraftApp>, offset: u64, total: u64| {
+        let there = |a: &CraftApp| matches!(a.state.lists.get(&RailKind::Saved), Some(Fill::Value(v)) if v["offset"] == offset && v["total"] == total);
+        assert!(wait(h, there), "the page {offset} records in, of {total}");
+        h.run_steps(2);
+    };
+    let ids = |h: &Harness<'static, CraftApp>| -> Vec<String> {
+        let Some(Fill::Value(v)) = h.state().state.lists.get(&RailKind::Saved) else { panic!("the list isn't read") };
+        v["records"].as_array().unwrap().iter().map(|r| r["evidence_id"].as_str().unwrap().to_string()).collect()
+    };
+    let press = |h: &mut Harness<'static, CraftApp>, link: &str| {
+        h.get_by_label(link).scroll_to_me();
+        h.get_by_label(link).focus();
+        h.run_steps(2);
+        h.key_press(egui::Key::Enter);
+    };
+    page_at(&mut h, 0, 1_001);
+    let mut reached = ids(&h);
+    press(&mut h, "… 501 older");
+    page_at(&mut h, 500, 1_001);
+    assert!(h.get_by_label("… 500 newer").is_focused(), "the keyboard is on the page it turned to");
+    let top = h.get_by_label("… 500 newer").rect();
+    reached.extend(ids(&h));
+    // A screen reader presses a link while the keyboard is somewhere else.
+    h.get_by_label("… 1 older").scroll_to_me();
+    h.get_by_label("Reload").focus();
+    h.run_steps(2);
+    h.get_by_label("… 1 older").click_accesskit();
+    page_at(&mut h, 1_000, 1_001);
+    assert!(h.get_by_label("… 1000 newer").is_focused(), "and so is a screen reader");
+    reached.extend(ids(&h));
+    assert!(h.query_by_label_contains(" older").is_none(), "nothing is older than the last page");
+    let saved: Vec<String> = h.state().engine.session().ledger().filter(|e| e.operation == OPERATION).map(|e| e.id.clone()).collect();
+    assert_eq!(reached, saved, "every record once, newest first");
+
+    // A study saves one more: the page in front of the person stays.
+    record(&h.state().engine, 1_001);
+    h.state_mut().mark_dirty();
+    page_at(&mut h, 1_000, 1_002);
+    press(&mut h, "… 1000 newer");
+    page_at(&mut h, 500, 1_002);
+    let newer = h.get_by_label("… 500 newer");
+    assert!(newer.is_focused() && newer.rect() == top, "back on a page left at its end, its start is in view");
+    newer.click();
+    page_at(&mut h, 0, 1_002);
+    h.get_by_label("… 502 older").scroll_to_me();
+    h.run_steps(3);
+    h.get_by_label("… 502 older").click();
+    page_at(&mut h, 500, 1_002);
+    assert_eq!(h.get_by_label("… 500 newer").rect(), top, "with the mouse too");
+
+    // Reload, pressed before the older page has come, asks for that page again.
+    let engine = h.state().engine.clone();
+    let busy = engine.session();
+    h.state_mut().load_saved(1_000);
+    h.run_steps(2);
+    h.get_by_label("Reload").click();
+    h.run_steps(2);
+    drop(busy);
+    page_at(&mut h, 1_000, 1_002);
+
+    engine.session().clear_ledger();
+    record(&engine, 0);
+    h.state_mut().mark_dirty();
+    page_at(&mut h, 0, 1);
+    assert_eq!(ids(&h).len(), 1);
+}

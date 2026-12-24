@@ -734,6 +734,8 @@ pub struct CraftApp {
     roles_wanted: Vec<(craft_anything_ai::Role, Option<String>)>,
     /// The job saving role choices, while one runs.
     roles_job: Option<u64>,
+    /// The request each rail list waits for or shows: any other answer, come late, isn't shown.
+    rail_jobs: std::collections::HashMap<RailKind, u64>,
     /// A Start that waits for role choices to be saved, so the build uses them.
     start_after_roles: Option<state::MakeDraft>,
     /// Jobs started before the last role save ended have this smaller id: their list of AIs may
@@ -837,6 +839,7 @@ impl CraftApp {
             extractor: None,
             roles_wanted: Vec::new(),
             roles_job: None,
+            rail_jobs: std::collections::HashMap::new(),
             start_after_roles: None,
             roles_floor: 0,
             missing_key: Default::default(),
@@ -1240,6 +1243,13 @@ impl CraftApp {
         };
         drop(s);
         self.view = view;
+        if self.view_project_root != project_root {
+            // Another project may have as many records: read its list, from the newest.
+            self.state.lists.remove(&RailKind::Saved);
+            self.rail_jobs.remove(&RailKind::Saved);
+            self.state.saved_offset = 0;
+            self.state.saved_turned = Some(false);
+        }
         self.view_project_root = project_root;
         self.view_dirty = false;
         self.last_view = Some(Instant::now());
@@ -1309,6 +1319,7 @@ impl CraftApp {
         let title = spec.title.to_string();
         self.log(false, format!("Running {id}"));
         let chat = matches!(route, Route::Chat { .. });
+        let rail = if let Route::Rail(k) = &route { Some(*k) } else { None };
         let writes = self.changes_project_list(tool, &params);
         let job = self.jobs.spawn(title, true, move |j| {
             let detached_no_target = if detach_workspace {
@@ -1337,6 +1348,9 @@ impl CraftApp {
         }
         if chat {
             self.chat_jobs.push(job);
+        }
+        if let Some(k) = rail {
+            self.rail_jobs.insert(k, job);
         }
     }
 
@@ -1683,9 +1697,10 @@ impl CraftApp {
 
     pub fn load_rail(&mut self, kind: RailKind) {
         if kind == RailKind::Saved {
-            self.load_saved();
+            self.load_saved(self.state.saved_offset);
             return;
         }
+        self.rail_jobs.remove(&kind);
         let target = self.view.active_target().map(|t| (t.kind, t.path.display().to_string()));
         let Some(tool) = self.first_tool(kind.tools(target.as_ref().map(|t| t.0))) else {
             self.state.lists.insert(kind, Fill::Unavailable(i18n::trf("{name} isn't available yet in this build.", &[("name", &tr(kind.title()))])));
@@ -1700,15 +1715,24 @@ impl CraftApp {
         self.run_tool(tool, params, Route::Rail(kind), Consent::NotAsked);
     }
 
-    /// Read one kind of saved findings (`core_evidence_groups_list`) into the Saved findings list.
-    pub fn load_saved(&mut self) {
+    /// Another target: its lists are still to be read.
+    fn clear_lists(&mut self) {
+        self.state.lists.clear();
+        self.rail_jobs.clear();
+    }
+
+    /// Read one kind of saved findings (`core_evidence_groups_list`) into the Saved findings list,
+    /// a page at a time: the page starts `offset` records after the newest one.
+    pub fn load_saved(&mut self, offset: usize) {
         use craft_anything_engine::tools::evidence_groups::GROUPS_TOOL;
         self.state.saved_seen = Some(self.view.ledger_len);
+        self.state.saved_offset = offset;
+        self.rail_jobs.remove(&RailKind::Saved);
         if let Some(blocked) = self.blocked(GROUPS_TOOL) {
             self.state.lists.insert(RailKind::Saved, blocked);
             return;
         }
-        let params = json!({"group": self.state.saved_group, "offset": 0, "limit": 500});
+        let params = json!({"group": self.state.saved_group, "offset": offset, "limit": 500});
         self.run_tool(GROUPS_TOOL, params, Route::Rail(RailKind::Saved), Consent::NotAsked);
     }
 
@@ -2209,6 +2233,10 @@ impl CraftApp {
                     }
                 }
                 self.conversation_job_failed(job);
+                // An earlier answer isn't shown in place of a list's latest: say why there is none.
+                if let Some(kind) = self.rail_jobs.iter().find_map(|(kind, id)| (*id == job).then_some(*kind)) {
+                    self.state.lists.insert(kind, Fill::Error(e.clone(), None));
+                }
                 // A question whose worker failed says why where its answer would be.
                 if let Some(asked) = self.asked.values_mut().flatten().find(|a| a.job == Some(job)) {
                     asked.settle(Err(e));
@@ -2303,7 +2331,7 @@ impl CraftApp {
                         streaming: false,
                     });
                 } else {
-                    self.tool_done(tool, params, route, result, detach_workspace);
+                    self.tool_done(job, tool, params, route, result, detach_workspace);
                 }
             }
             Done::Acted { tool, params, result } => self.acted(job, tool, &params, result),
@@ -2322,7 +2350,7 @@ impl CraftApp {
                     self.settings.recent.insert(0, path.clone());
                     self.settings.recent.truncate(12);
                     self.settings_changed();
-                    self.state.lists.clear();
+                    self.clear_lists();
                     self.state.views.clear();
                     self.state.selection = None;
                     self.view_dirty = true;
@@ -2553,7 +2581,7 @@ impl CraftApp {
         }
     }
 
-    fn tool_done(&mut self, tool: String, params: Value, route: Route, result: Result<ToolOutput, ToolError>, detach: bool) {
+    fn tool_done(&mut self, job: u64, tool: String, params: Value, route: Route, result: Result<ToolOutput, ToolError>, detach: bool) {
         self.view_dirty = true;
         let fill = match &result {
             Ok(ToolOutput::Evidence(e)) => Fill::Ready(e.clone()),
@@ -2568,7 +2596,9 @@ impl CraftApp {
         }
         match route {
             Route::Rail(k) => {
-                self.state.lists.insert(k, fill);
+                if self.rail_jobs.get(&k) == Some(&job) {
+                    self.state.lists.insert(k, fill);
+                }
             }
             Route::View(t) => {
                 self.state.views.insert(t, fill);
@@ -3777,6 +3807,59 @@ mod backend_snapshot_tests {
         app.refresh_view();
         assert_eq!(app.view.ledger.len(), 1);
         assert_eq!(app.view.ledger[0].id, ev_c.id, "refreshed view reloads when head id changes with the same project and count");
+    }
+
+    /// Answers a request for the Saved findings list that `load_saved` started.
+    fn answer_saved(app: &mut CraftApp, job: u64, offset: usize) {
+        app.tool_done(job, "t".into(), json!({}), Route::Rail(RailKind::Saved), Ok(ToolOutput::Value(json!({ "offset": offset }))), false);
+    }
+
+    /// Another kind of saved finding, page or target can be asked for before the last answer came.
+    #[test]
+    fn a_list_shows_the_answer_to_its_latest_request() {
+        let mut app = demo::app(demo::engine(Mode::Experienced, true));
+        app.load_saved(500);
+        let first = app.rail_jobs[&RailKind::Saved];
+        app.load_saved(0);
+        let second = app.rail_jobs[&RailKind::Saved];
+        answer_saved(&mut app, second, 0);
+        answer_saved(&mut app, first, 500);
+        assert!(matches!(app.state.lists.get(&RailKind::Saved), Some(Fill::Value(v)) if v["offset"] == 0), "{:?}", app.state.lists.get(&RailKind::Saved));
+        app.load_saved(1_000);
+        let third = app.rail_jobs[&RailKind::Saved];
+        app.handle_done(jobs::Finished { job: third, result: Err("It stopped.".into()) });
+        answer_saved(&mut app, second, 0);
+        assert!(matches!(app.state.lists.get(&RailKind::Saved), Some(Fill::Error(why, _)) if why == "It stopped."), "not left loading");
+        app.clear_lists();
+        answer_saved(&mut app, third, 1_000);
+        assert!(!app.state.lists.contains_key(&RailKind::Saved), "it was asked for before another target was picked");
+    }
+
+    /// Two projects can hold as many records, so their number doesn't say that they are others, and
+    /// the list of the one before can still come when the next one is open.
+    #[test]
+    fn another_projects_saved_findings_replace_the_ones_shown() {
+        use craft_anything_engine::project::{Project, Purpose};
+        let dir = tempfile::Builder::new().prefix("ca").tempdir().unwrap();
+        let engine = demo::engine(Mode::Experienced, true);
+        let mut app = demo::app(engine.clone());
+        let mut asked = None;
+        for name in ["one", "two"] {
+            engine.session().open_project(Project::create(&dir.path().join(name), name, Purpose::default()).unwrap()).unwrap();
+            app.mark_dirty();
+            app.refresh_view();
+            if let Some(job) = asked {
+                answer_saved(&mut app, job, 500);
+            }
+            assert!(!app.state.lists.contains_key(&RailKind::Saved), "{name}: its list is still to be read");
+            assert_eq!((app.state.saved_offset, app.state.saved_turned.take()), (0, Some(false)), "{name}: from the newest record, at its top");
+            app.load_saved(500);
+            asked = app.rail_jobs.get(&RailKind::Saved).copied();
+            app.mark_dirty();
+            app.refresh_view();
+            assert!(app.state.lists.contains_key(&RailKind::Saved), "{name}: the list stays while its project does");
+            assert_eq!(app.state.saved_turned, None, "{name}: where it was scrolled to");
+        }
     }
 
     /// Local loopback HTTP server that answers every request with HTTP 500 so `ApiConversation`

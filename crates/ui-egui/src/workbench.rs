@@ -284,15 +284,17 @@ fn saved_list(app: &mut CraftApp, ui: &mut Ui, fill: &Fill) {
         Fill::Value(v) => Some(v),
         _ => None,
     };
+    let number = |k: &str| v.and_then(|v| v.get(k)).and_then(Value::as_u64).map(|n| n as usize);
+    let offset = app.state.saved_offset;
     // New evidence (a study or the agent saved more): read the list again.
     if matches!(fill, Fill::Idle) || (!matches!(fill, Fill::Loading) && app.state.saved_seen != Some(app.view.ledger_len) && !app.view_dirty) {
-        app.load_saved();
+        app.load_saved(offset);
     }
     ui.horizontal(|ui| {
-        panel_title(ui, RailKind::Saved.title(), v.and_then(|v| v.get("total")).and_then(Value::as_u64).map(|n| n as usize));
+        panel_title(ui, RailKind::Saved.title(), number("total"));
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
             if icons::button(ui, "refresh-cw", theme::ControlSize::Small, false, "Reload").clicked() {
-                app.load_saved();
+                app.load_saved(offset);
             }
         });
     });
@@ -312,8 +314,9 @@ fn saved_list(app: &mut CraftApp, ui: &mut Ui, fill: &Fill) {
             let text = format!("{} {}", tr(g.title()), count(g));
             if ui.add(egui::Button::selectable(on, text)).clicked() && !on {
                 app.state.saved_group = g;
+                app.state.saved_turned = Some(false);
                 app.state.rail_filter.clear();
-                app.load_saved();
+                app.load_saved(0);
             }
         }
     });
@@ -328,33 +331,66 @@ fn saved_list(app: &mut CraftApp, ui: &mut Ui, fill: &Fill) {
         Fill::Ready(_) | Fill::Value(_) => {
             let records: &[Value] = v.and_then(|v| v.get("records")).and_then(Value::as_array).map(Vec::as_slice).unwrap_or(&[]);
             if records.is_empty() {
+                // Fewer records than before the page that was open.
+                if offset > 0 {
+                    app.state.saved_turned = Some(false);
+                    app.load_saved(0);
+                }
                 widgets::empty_state(ui, RailKind::Saved.icon(), "No saved findings yet", "What tools find is saved here; nothing runs again to show it.");
                 return;
             }
-            let mut clicked = None;
-            egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
+            let end = offset.saturating_add(records.len());
+            let older = number("total").unwrap_or(end).saturating_sub(end);
+            let turned = app.state.saved_turned.take();
+            let mut focus = turned == Some(true);
+            let mut land = |r: &egui::Response| {
+                if std::mem::take(&mut focus) {
+                    r.request_focus();
+                }
+            };
+            let by_mouse = |r: &egui::Response| r.clicked_by(egui::PointerButton::Primary);
+            let (mut clicked, mut page) = (None, None);
+            let mut area = egui::ScrollArea::vertical().auto_shrink([false, false]);
+            if turned.is_some() {
+                area = area.vertical_scroll_offset(0.0);
+            }
+            area.show(ui, |ui| {
+                if offset > 0 {
+                    let link = widgets::link_text(ui, RichText::new(crate::i18n::trf("… {n} newer", &[("n", &offset.to_string())])));
+                    land(&link);
+                    if link.clicked() {
+                        page = Some((offset.saturating_sub(number("limit").unwrap_or(offset)), !by_mouse(&link)));
+                    }
+                }
                 for r in records {
                     let id = r.get("evidence_id").and_then(Value::as_str);
                     let selected = id.is_some() && app.state.selected_evidence.as_deref() == id;
-                    if saved_row(ui, r, selected) {
+                    let row = saved_row(ui, r, selected);
+                    land(&row);
+                    if row.clicked() {
                         clicked = Some(r.clone());
                     }
                 }
-                let shown = records.len() as u64;
-                let total = v.and_then(|v| v.get("total")).and_then(Value::as_u64).unwrap_or(shown);
-                if total > shown {
-                    ui.label(RichText::new(crate::i18n::trf("… {n} older", &[("n", &(total - shown).to_string())])).color(t.text_faint));
+                if older > 0 {
+                    let link = widgets::link_text(ui, RichText::new(crate::i18n::trf("… {n} older", &[("n", &older.to_string())])));
+                    if link.clicked() {
+                        page = Some((end, !by_mouse(&link)));
+                    }
                 }
             });
             if let Some(r) = clicked {
                 select_saved(app, r);
+            }
+            if let Some((offset, by_key)) = page {
+                app.state.saved_turned = Some(by_key);
+                app.load_saved(offset);
             }
         }
     }
 }
 
 /// One saved record: its summary, and the tool and engine that made it.
-fn saved_row(ui: &mut Ui, r: &Value, selected: bool) -> bool {
+fn saved_row(ui: &mut Ui, r: &Value, selected: bool) -> egui::Response {
     let t = Tokens::get(ui.ctx());
     let s = |k: &str| r.get(k).and_then(Value::as_str).unwrap_or_default().to_string();
     let summary = Some(s("summary")).filter(|x| !x.is_empty()).unwrap_or_else(|| s("operation"));
@@ -373,7 +409,7 @@ fn saved_row(ui: &mut Ui, r: &Value, selected: bool) -> bool {
     ui.painter().with_clip_rect(clip).galley(egui::pos2(x, rect.top() + 4.0), g, t.text);
     let g = ui.painter().layout_no_wrap(detail, theme::mono(theme::TINY), t.text_faint);
     ui.painter().with_clip_rect(clip).galley(egui::pos2(x, rect.top() + 23.0), g, t.text_faint);
-    resp.clicked()
+    resp
 }
 
 /// Show a saved record in the Result view and the Inspector (with "Ask about this").
@@ -478,7 +514,7 @@ fn targets_list(app: &mut CraftApp, ui: &mut Ui) {
     }
     if let Some(id) = pick {
         app.run_tool("core_target_select", json!({"target_id": id}), Route::Silent, Consent::NotAsked);
-        app.state.lists.clear();
+        app.clear_lists();
         app.state.views.clear();
         app.state.selection = None;
     }

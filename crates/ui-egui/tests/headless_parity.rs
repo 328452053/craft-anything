@@ -182,6 +182,7 @@ const ACTIONS: &[Action] = &[
 const PLUMBING: &[(&str, &str)] = &[
     ("approval_set", "shows the project_approvals_set result for set_approval"),
     ("load_asked", "loads kept questions for open_workspace and ask_about_build"),
+    ("clear_lists", "part of opening a file or picking a target: the workbench lists are read again"),
     ("question_done", "shows the rebuild_question_ask result for ask_about_build"),
     ("run_tool_with", "dispatches run_tool with the caller's investigation-detachment choice"),
     ("act_detached", "dispatches a button's registered tool after detaching its investigation"),
