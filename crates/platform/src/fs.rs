@@ -194,6 +194,34 @@ pub fn write_atomic_private(path: &Path, bytes: &[u8]) -> Result<(), ToolError> 
     write_impl(path, bytes, true)
 }
 
+/// Symbolic links followed by [`follow_links`] before it gives up, as many as Linux follows.
+const MAX_LINKS: usize = 40;
+
+/// The file a write to `path` should replace: `path` itself, or what it leads to when it is a
+/// symbolic link (through a chain of them, and whether or not that file exists yet). The atomic
+/// writes replace a link rather than follow it, so a writer of a config file that people keep as
+/// a link (into a dotfiles folder, say) passes them this. Other callers must not: replacing or
+/// refusing a link can be what keeps them from writing outside their own folder.
+pub fn follow_links(path: &Path) -> Result<std::path::PathBuf, ToolError> {
+    let mut at = path.to_path_buf();
+    for _ in 0..=MAX_LINKS {
+        match std::fs::symlink_metadata(&at) {
+            Ok(metadata) if metadata.file_type().is_symlink() => {
+                let to = std::fs::read_link(&at).map_err(|e| ToolError::io(at.display(), e))?;
+                // A relative target starts at the link's folder; an absolute one replaces it.
+                at = match at.parent() {
+                    Some(dir) => dir.join(to),
+                    None => to,
+                };
+            }
+            Ok(_) => return Ok(at),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(at),
+            Err(e) => return Err(ToolError::io(at.display(), e)),
+        }
+    }
+    Err(ToolError::io(path.display(), std::io::Error::other("too many levels of symbolic links")))
+}
+
 /// Restrict an existing, caller-selected private-data directory to its owner (0700 on Unix).
 /// This changes the supplied directory, including an existing custom config directory, not its
 /// ancestors. The caller must select a dedicated directory, not an unrelated shared folder.
@@ -445,6 +473,30 @@ mod tests {
             assert_eq!(temporary, dir.path().join(format!(".craft-anything.tmp-{}-{}", std::process::id(), next_counter - 1)));
             assert_eq!(file.metadata().unwrap().len(), 0);
         }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn follow_links_finds_the_file_behind_a_chain_of_links() {
+        use std::os::unix::fs::symlink;
+
+        let dir = tempfile::tempdir().unwrap();
+        let away = dir.path().join("away");
+        std::fs::create_dir(&away).unwrap();
+        let file = away.join("config");
+        assert_eq!(follow_links(&file).unwrap(), file, "nothing there yet");
+        let (first, second) = (dir.path().join("first"), away.join("second"));
+        symlink("away/second", &first).unwrap();
+        symlink("config", &second).unwrap();
+        assert_eq!(follow_links(&first).unwrap(), file, "the last link has no file yet");
+        std::fs::write(&file, "old").unwrap();
+        write_atomic(&follow_links(&first).unwrap(), b"new").unwrap();
+        assert_eq!(std::fs::read(&file).unwrap(), b"new");
+        assert_eq!(std::fs::read_link(&first).unwrap(), Path::new("away/second"));
+        assert_eq!(std::fs::read_link(&second).unwrap(), Path::new("config"));
+        let round = dir.path().join("round");
+        symlink("round", &round).unwrap();
+        assert!(follow_links(&round).is_err());
     }
 
     #[test]

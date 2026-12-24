@@ -903,7 +903,9 @@ impl Settings {
             _ => self.clone(),
         };
         let text = toml::to_string_pretty(&written).map_err(|e| bad(e.to_string()))?;
-        craft_anything_platform::write_atomic_private(path, text.as_bytes())?;
+        // A config.toml that is a symbolic link stays one: the file it leads to is written. A
+        // link without its target was already refused by `on_disk_for_save`.
+        craft_anything_platform::write_atomic_private(&craft_anything_platform::follow_links(path)?, text.as_bytes())?;
         self.saved = SavedView::of(self);
         Ok(())
     }
@@ -1857,6 +1859,22 @@ default = "Claude Code"
         assert_eq!(Settings::load_from(&path), Settings::default());
         std::fs::write(&path, "language = \"de\"\n").unwrap();
         assert_eq!(link_without_target(&path), None);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn saving_through_a_config_link_updates_its_target_and_keeps_the_link() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir(dir.path().join("away")).unwrap();
+        let target = dir.path().join("away").join("config.toml");
+        std::fs::write(&target, "language = \"fr\"\n").unwrap();
+        let path = dir.path().join("config.toml");
+        std::os::unix::fs::symlink(&target, &path).unwrap();
+        let mut s = Settings::load_from(&path);
+        s.language = "de".into();
+        s.save_to(&path).unwrap();
+        assert_eq!(std::fs::read_link(&path).unwrap(), target);
+        assert_eq!(Settings::load_from(&target).language, "de");
     }
 
     /// The same through a real link: it used to load as plain defaults, and the next save, or a

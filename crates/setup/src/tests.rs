@@ -196,6 +196,86 @@ fn failed_readback_rolls_everything_back() {
     assert!(r.results.iter().any(|x| x.outcome == Outcome::Failed));
 }
 
+/// Turns the fixture's configs into links: to a file, through two links, and to no file yet.
+#[cfg(unix)]
+fn link_configs(home: &Path) -> [(PathBuf, PathBuf); 3] {
+    use std::os::unix::fs::symlink;
+    let dotfiles = home.join("dotfiles");
+    std::fs::create_dir_all(&dotfiles).unwrap();
+    std::fs::rename(home.join(".codex/config.toml"), dotfiles.join("codex.toml")).unwrap();
+    symlink(dotfiles.join("codex.toml"), home.join(".codex/config.toml")).unwrap();
+    std::fs::rename(home.join(".claude.json"), dotfiles.join("claude.json")).unwrap();
+    symlink("claude.json", dotfiles.join("claude-link.json")).unwrap();
+    symlink("dotfiles/claude-link.json", home.join(".claude.json")).unwrap();
+    symlink("../dotfiles/cursor.json", home.join(".cursor/mcp.json")).unwrap();
+    [
+        (home.join(".codex/config.toml"), dotfiles.join("codex.toml")),
+        (home.join(".claude.json"), dotfiles.join("claude.json")),
+        (home.join(".cursor/mcp.json"), dotfiles.join("cursor.json")),
+    ]
+}
+
+#[cfg(unix)]
+fn is_link(path: &Path) -> bool {
+    std::fs::symlink_metadata(path).unwrap().file_type().is_symlink()
+}
+
+#[cfg(unix)]
+#[test]
+fn setup_and_uninstall_write_through_linked_configs() {
+    let fx = fixture();
+    let links = link_configs(&fx.host.home);
+    let p = plan(&fx.host, &req(&fx, &["claude_code", "cursor", "codex"])).unwrap();
+    let r = apply(&p);
+    assert_eq!(r.status, "configured", "{r:?}");
+    for (link, target) in &links {
+        assert!(is_link(link), "{}", link.display());
+        assert!(read(target).contains("craft-anything"), "{}", target.display());
+    }
+    uninstall(&fx.host);
+    for (link, target) in &links {
+        assert!(is_link(link), "{}", link.display());
+        assert!(!read(target).contains("craft-anything-cli"), "{}", target.display());
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn a_failed_setup_restores_linked_configs_and_keeps_the_links() {
+    let fx = fixture();
+    let links = link_configs(&fx.host.home);
+    let p = plan(&fx.host, &req(&fx, &["claude_code", "cursor", "codex"])).unwrap();
+    let calls = std::cell::Cell::new(0);
+    let bad = |path: &Path, b: &[u8]| -> Result<(), ToolError> {
+        calls.set(calls.get() + 1);
+        if calls.get() == 3 { craft_anything_platform::write_atomic(path, b"[mcp_servers]\n") } else { craft_anything_platform::write_atomic(path, b) }
+    };
+    assert_eq!(apply_with(&p, &bad).status, "failed");
+    for (link, _) in &links {
+        assert!(is_link(link), "{}", link.display());
+    }
+    assert_eq!(read(&links[0].1), CODEX);
+    assert_eq!(read(&links[1].1), CLAUDE);
+    assert!(!links[2].1.exists(), "the file created behind a link is removed");
+}
+
+#[cfg(unix)]
+#[test]
+fn two_apps_linked_to_one_config_are_both_set_up() {
+    let fx = fixture();
+    let h = &fx.host.home;
+    let (first, second, shared) = (h.join(".claude.json"), h.join(".cursor/mcp.json"), h.join("shared.json"));
+    std::fs::rename(&first, &shared).unwrap();
+    for link in [&first, &second] {
+        std::os::unix::fs::symlink(&shared, link).unwrap();
+    }
+    let r = apply(&plan(&fx.host, &req(&fx, &["claude_code", "cursor"])).unwrap());
+    assert_eq!(r.status, "configured", "{r:?}");
+    assert!(is_link(&first) && is_link(&second));
+    assert!(read(&shared).contains("craft-anything-cli"));
+    assert_eq!(read(h.join(".cursor/mcp.json.craft-anything.backup")), CLAUDE);
+}
+
 #[test]
 fn file_changed_after_plan_is_refused() {
     let fx = fixture();
