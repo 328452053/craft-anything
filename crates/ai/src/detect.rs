@@ -24,6 +24,44 @@ fn cfg_at(name: &str, kind: BackendKind, model: &str, base: &str) -> BackendConf
     BackendConfig { base_url: Some(base.into()), ..cfg(name, kind, model) }
 }
 
+/// The structured parts of a detected AI's reason, so a UI can translate it without parsing the
+/// English sentence.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum DetectReason {
+    FoundInEnvironment { variable: String },
+    FoundAgent { name: String, path: String },
+    FoundServerAt { name: String, address: String },
+    FoundServerOneModel { name: String },
+    FoundServerModels { name: String, models: usize },
+    SshHost { host: String, agent: String },
+    GeminiNeedsKey,
+    OpenRouterNeedsKey,
+    OpenCodeGoReady,
+}
+
+impl DetectReason {
+    /// The English sentence for this reason, as shown when no translation is available.
+    pub fn sentence(&self) -> String {
+        match self {
+            Self::FoundInEnvironment { variable } => format!("Found {variable} in your environment"),
+            Self::FoundAgent { name, path } => format!("Found {name} at {path}"),
+            Self::FoundServerAt { name, address } => format!("Found {name} running at {address}"),
+            Self::FoundServerOneModel { name } => format!("Found {name} running with 1 model"),
+            Self::FoundServerModels { name, models } => format!("Found {name} running with {models} models"),
+            Self::SshHost { host, agent } => format!("SSH host {host} from ~/.ssh/config (adding it checks that {agent} is installed there)"),
+            Self::GeminiNeedsKey => "Gemini: paste a free key from Google AI Studio (aistudio.google.com/api-keys)".into(),
+            Self::OpenRouterNeedsKey => "OpenRouter: paste your key (it starts with sk-or-), then choose any model it offers".into(),
+            Self::OpenCodeGoReady => "OpenCode Go, with its key in your environment".into(),
+        }
+    }
+}
+
+fn detected(suggestion: BackendConfig, reason: DetectReason, needs_key: bool) -> Detected {
+    let reason_text = reason.sentence();
+    Detected { suggestion, reason: reason_text, reason_parts: Some(reason), needs_key }
+}
+
 /// Environment keys that are set.
 pub fn env_keys(get: impl Fn(&str) -> Option<String>) -> Vec<Detected> {
     let mut out = Vec::new();
@@ -33,49 +71,34 @@ pub fn env_keys(get: impl Fn(&str) -> Option<String>) -> Vec<Detected> {
         ("OPENROUTER_API_KEY", "OpenRouter", BackendKind::Openrouter, crate::openai::OPENROUTER_DEFAULT_MODEL),
     ] {
         if get(var).is_some_and(|v| !v.trim().is_empty()) {
-            out.push(Detected { suggestion: cfg(name, kind, model), reason: format!("Found {var} in your environment"), needs_key: false });
+            out.push(detected(cfg(name, kind, model), DetectReason::FoundInEnvironment { variable: var.into() }, false));
         }
     }
     // Hosted APIs we know by name. Offered only when their key is already set, like OpenAI and
     // Anthropic, so a paid service is never advertised to someone who has no key for it.
     for p in crate::providers::PROVIDERS {
         if let Some(var) = p.key_names().find(|var| get(var).is_some_and(|v| !v.trim().is_empty())) {
-            out.push(Detected {
-                suggestion: cfg_at(p.name, p.kind, p.default_model, p.base_url),
-                reason: format!("Found {var} in your environment"),
-                needs_key: false,
-            });
+            out.push(detected(cfg_at(p.name, p.kind, p.default_model, p.base_url), DetectReason::FoundInEnvironment { variable: var.into() }, false));
         }
     }
     // A Google AI Studio key is free and the easiest one to get (#646): always offered, found or pasted.
     let gemini = get("GEMINI_API_KEY").is_some_and(|v| !v.trim().is_empty());
-    out.push(Detected {
-        suggestion: cfg(GEMINI_NAME, BackendKind::Gemini, crate::openai::GEMINI_DEFAULT_MODEL),
-        reason: if gemini {
-            "Found GEMINI_API_KEY in your environment".into()
-        } else {
-            "Gemini: paste a free key from Google AI Studio (aistudio.google.com/api-keys)".into()
-        },
-        needs_key: !gemini,
-    });
+    let gemini_reason = if gemini { DetectReason::FoundInEnvironment { variable: "GEMINI_API_KEY".into() } } else { DetectReason::GeminiNeedsKey };
+    out.push(detected(cfg(GEMINI_NAME, BackendKind::Gemini, crate::openai::GEMINI_DEFAULT_MODEL), gemini_reason, !gemini));
     // OpenRouter reaches many models with one key: when its key isn't set the card is offered to
     // paste it (with the key set, the first loop above already offers it).
     if !get("OPENROUTER_API_KEY").is_some_and(|v| !v.trim().is_empty()) {
-        out.push(Detected {
-            suggestion: cfg("OpenRouter", BackendKind::Openrouter, crate::openai::OPENROUTER_DEFAULT_MODEL),
-            reason: "OpenRouter: paste your key (it starts with sk-or-), then choose any model it offers".into(),
-            needs_key: true,
-        });
+        out.push(detected(cfg("OpenRouter", BackendKind::Openrouter, crate::openai::OPENROUTER_DEFAULT_MODEL), DetectReason::OpenRouterNeedsKey, true));
     }
     // OpenCode Go: a paid subscription, so it is offered only when its key is already set. Gemini
     // and OpenRouter are offered keyless because they are general model APIs.
     let go = ["OPENCODEGO_API_KEY", "OPENCODE_GO_API_KEY"].iter().any(|v| get(v).is_some_and(|k| !k.trim().is_empty()));
     if go {
-        out.push(Detected {
-            suggestion: cfg_at(OPENCODE_GO_NAME, BackendKind::OpenaiCompatible, crate::openai::OPENCODE_GO_DEFAULT_MODEL, crate::openai::OPENCODE_GO_BASE),
-            reason: "OpenCode Go, with its key in your environment".into(),
-            needs_key: false,
-        });
+        out.push(detected(
+            cfg_at(OPENCODE_GO_NAME, BackendKind::OpenaiCompatible, crate::openai::OPENCODE_GO_DEFAULT_MODEL, crate::openai::OPENCODE_GO_BASE),
+            DetectReason::OpenCodeGoReady,
+            false,
+        ));
     }
     out
 }
@@ -161,13 +184,13 @@ fn list_local(label: &str, base: &str) -> Option<Detected> {
         None => return None,
     };
     let reason = match models.len() {
-        0 => format!("Found {label} running at {base}"),
-        1 => format!("Found {label} running with 1 model"),
-        n => format!("Found {label} running with {n} models"),
+        0 => DetectReason::FoundServerAt { name: label.into(), address: base.to_string() },
+        1 => DetectReason::FoundServerOneModel { name: label.into() },
+        n => DetectReason::FoundServerModels { name: label.into(), models: n },
     };
     let mut c = cfg(&format!("{label} (local)"), BackendKind::OpenaiCompatible, &model);
     c.base_url = Some(base.to_string());
-    Some(Detected { suggestion: c, reason, needs_key: false })
+    Some(detected(c, reason, false))
 }
 
 /// Agent CLIs on PATH, found with one listing of each folder for all of them.
@@ -184,10 +207,8 @@ fn detect_agent_clis(include: impl Fn(&str) -> bool, probe_timeout: Option<Durat
         .iter()
         .filter(|(id, _, _)| include(id))
         .filter_map(|(id, prog, display)| {
-            crate::cli_agents::find_program_scan(prog, &mut lookup, probe_budget).map(|p| Detected {
-                suggestion: cfg(display, BackendKind::AgentCli, id),
-                reason: format!("Found {display} at {}", p.display()),
-                needs_key: false,
+            crate::cli_agents::find_program_scan(prog, &mut lookup, probe_budget).map(|p| {
+                detected(cfg(display, BackendKind::AgentCli, id), DetectReason::FoundAgent { name: display.to_string(), path: p.display().to_string() }, false)
             })
         })
         .collect()
@@ -599,11 +620,7 @@ fn remote_agents(host: String) -> Vec<Detected> {
         .map(|(id, label)| {
             let mut c = cfg(&format!("{label} on {host}"), BackendKind::AgentCli, id);
             c.ssh_host = Some(host.clone());
-            Detected {
-                suggestion: c,
-                reason: format!("SSH host {host} from ~/.ssh/config (adding it checks that {label} is installed there)"),
-                needs_key: false,
-            }
+            detected(c, DetectReason::SshHost { host: host.clone(), agent: label.to_string() }, false)
         })
         .collect()
 }
@@ -703,6 +720,7 @@ mod tests {
         let oc = &found[1].suggestion;
         assert_eq!(oc.name, "OpenCode on test-box");
         assert_eq!(oc.ssh_host.as_deref(), Some("test-box"));
+        assert_eq!(found[0].reason_parts, Some(DetectReason::SshHost { host: "test-box".into(), agent: "Claude Code".into() }));
     }
 
     #[test]
@@ -710,6 +728,7 @@ mod tests {
         let d = env_keys(|v| (v == "OPENROUTER_API_KEY").then(|| "k".to_string()));
         let find = |name: &str| d.iter().find(|x| x.suggestion.name == name).unwrap_or_else(|| panic!("{name} offered"));
         assert!(find("OpenRouter").reason.contains("OPENROUTER_API_KEY"));
+        assert_eq!(find("OpenRouter").reason_parts, Some(DetectReason::FoundInEnvironment { variable: "OPENROUTER_API_KEY".into() }));
         // Gemini is always offered; without its key it asks for one.
         assert!(find(GEMINI_NAME).needs_key);
         // With its key found, OpenRouter is offered once, as ready.
@@ -745,6 +764,7 @@ mod tests {
         let d = env_keys(|v| (v == "GEMINI_API_KEY").then(|| "k".to_string()));
         let g = d.iter().find(|x| x.suggestion.kind == BackendKind::Gemini).expect("Gemini offered");
         assert!(!g.needs_key && g.reason.contains("GEMINI_API_KEY"));
+        assert_eq!(g.reason_parts, Some(DetectReason::FoundInEnvironment { variable: "GEMINI_API_KEY".into() }));
         assert_eq!(g.suggestion.model, crate::openai::GEMINI_DEFAULT_MODEL);
         assert!(BackendKind::Gemini.needs_key());
     }
@@ -793,6 +813,7 @@ mod tests {
             let found = probe_local("vLLM", &url).unwrap();
             assert_eq!(found.suggestion.name, format!("{label} (local)"));
             assert_eq!(found.reason, format!("Found {label} running with 1 model"));
+            assert_eq!(found.reason_parts, Some(DetectReason::FoundServerOneModel { name: label.into() }));
             assert_eq!(found.suggestion.model, "qwen3-8b");
             assert_eq!(found.suggestion.base_url.as_deref(), Some(url.as_str()));
         }

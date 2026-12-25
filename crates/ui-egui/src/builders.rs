@@ -556,6 +556,7 @@ mod tests {
             },
             reason: String::new(),
             needs_key: false,
+            reason_parts: None,
         };
         app.detected = Some(vec![agent("Claude Code on pi5", Some("pi5")), agent("Claude Code", None)]);
         let choices: Vec<String> = app.builder_choices().into_iter().map(|c| c.name).collect();

@@ -1266,9 +1266,10 @@ fn ai(app: &mut CraftApp, ui: &mut Ui) {
             let text_right = if right.width() > 0.0 { right.left() - ui.spacing().item_spacing.x } else { top.right() };
             let mut left_ui =
                 ui.new_child(egui::UiBuilder::new().max_rect(top.with_max_x(text_right.max(top.left()))).layout(egui::Layout::top_down(egui::Align::Min)));
+            let reason = crate::detect_tabs::reason_words(&d);
             left_ui.add(egui::Label::new(RichText::new(&d.suggestion.name).font(theme::medium(theme::SMALL))).wrap());
             left_ui.add(
-                egui::Label::new(RichText::new(&d.reason).color(t.text_faint).size(theme::CAPTION).line_height(Some(theme::leading(theme::CAPTION)))).wrap(),
+                egui::Label::new(RichText::new(&reason).color(t.text_faint).size(theme::CAPTION).line_height(Some(theme::leading(theme::CAPTION)))).wrap(),
             );
             ui.advance_cursor_after_rect(left_ui.min_rect().union(right));
             // A host from ~/.ssh/config may run the agent under another name or path: give it
@@ -3173,6 +3174,7 @@ mod model_options_tests {
                 },
                 reason: "Found OPENAI_API_KEY in your environment".into(),
                 needs_key: false,
+                reason_parts: None,
             },
             Detected {
                 suggestion: BackendConfig {
@@ -3185,6 +3187,7 @@ mod model_options_tests {
                 },
                 reason: "Found REQUESTY_API_KEY in your environment".into(),
                 needs_key: false,
+                reason_parts: None,
             },
             Detected {
                 suggestion: BackendConfig {
@@ -3197,6 +3200,7 @@ mod model_options_tests {
                 },
                 reason: "Paste a key from Google AI Studio.".into(),
                 needs_key: true,
+                reason_parts: None,
             },
             Detected {
                 suggestion: BackendConfig {
@@ -3209,6 +3213,7 @@ mod model_options_tests {
                 },
                 reason: "Found Ollama running with 2 models.".into(),
                 needs_key: false,
+                reason_parts: None,
             },
             Detected {
                 suggestion: BackendConfig {
@@ -3221,6 +3226,7 @@ mod model_options_tests {
                 },
                 reason: "Found the claude command on this computer.".into(),
                 needs_key: false,
+                reason_parts: None,
             },
         ]);
 
@@ -3360,6 +3366,7 @@ mod model_options_tests {
                 },
                 reason: "Found OPENAI_API_KEY in your environment".into(),
                 needs_key: false,
+                reason_parts: None,
             },
             Detected {
                 suggestion: BackendConfig {
@@ -3372,6 +3379,7 @@ mod model_options_tests {
                 },
                 reason: "Found Ollama running.".into(),
                 needs_key: false,
+                reason_parts: None,
             },
         ]);
 
@@ -3442,6 +3450,7 @@ mod model_options_tests {
             },
             reason: "Found OPENROUTER_API_KEY in your environment".into(),
             needs_key: false,
+            reason_parts: None,
         }]);
         let mut ready = false;
         let mut h = egui_kittest::Harness::builder().with_size(egui::vec2(820.0, 900.0)).with_step_dt(1.0 / 60.0).build_ui_state(

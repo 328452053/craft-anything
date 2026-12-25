@@ -447,6 +447,10 @@ pub struct Detected {
     pub suggestion: BackendConfig,
     /// Plain words: "Found Ollama running with 3 models", "Found ANTHROPIC_API_KEY".
     pub reason: String,
+    /// The parts of [`Self::reason`] when it has a known form, so a UI can translate it without
+    /// parsing the English sentence.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason_parts: Option<detect::DetectReason>,
     /// True when a key is still needed before it works.
     pub needs_key: bool,
 }

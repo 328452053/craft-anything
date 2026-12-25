@@ -380,8 +380,9 @@ fn brain_card(app: &mut CraftApp, ui: &mut Ui, d: &Detected) {
         #[cfg(test)]
         lead.ctx().data_mut(|data| data.insert_temp(provider_icon_rect_id(&name), icon));
         lead.vertical(|ui| {
+            let reason = crate::detect_tabs::reason_words(d);
             ui.add(egui::Label::new(theme::heading(&name, theme::CARD)).truncate());
-            ui.add(egui::Label::new(RichText::new(&d.reason).color(t.text_dim).size(theme::SMALL)).truncate()).on_hover_text(d.reason.as_str());
+            ui.add(egui::Label::new(RichText::new(&reason).color(t.text_dim).size(theme::SMALL)).truncate()).on_hover_text(reason);
         });
         // Hosted API providers accept a pasted key even when the environment already has one, so a
         // different key can be stored without editing environment variables (#1358).
@@ -521,6 +522,7 @@ mod tests {
             },
             reason: reason.clone(),
             needs_key: false,
+            reason_parts: None,
         };
         let mut app = crate::demo::app(crate::demo::engine(Mode::Beginner, true));
         app.state.first_run = step;
@@ -660,6 +662,7 @@ mod tests {
             suggestion: BackendConfig { name: name.to_owned(), kind, model: "fixture-model".to_owned(), base_url: None, ssh_host: None, enabled: true },
             reason: synthetic_reason(),
             needs_key,
+            reason_parts: None,
         };
         for (size, scale) in [(egui::vec2(2048.0, 1300.0), 1.0), (egui::vec2(520.0, 720.0), 1.5)] {
             let mut h = guide(FirstRunStep::Brain, size, scale);

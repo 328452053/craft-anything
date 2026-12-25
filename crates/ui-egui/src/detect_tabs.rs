@@ -6,7 +6,7 @@
 //! The line naming the searches a scan left out is here too, for every screen that lists results.
 
 use craft_anything_ai::Detected;
-use craft_anything_ai::detect::{LeftOut, Part};
+use craft_anything_ai::detect::{DetectReason, LeftOut, Part};
 
 /// Which half of the detected list is showing.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -103,6 +103,29 @@ fn tab_of_part(part: &Part) -> DetectTab {
     if part.finds_agents() { DetectTab::Harnesses } else { DetectTab::Providers }
 }
 
+/// The plain-words reason a detected AI card carries, in the app's language. Reasons the AI crate
+/// gives structured parts for are translated part by part; anything else is shown as given.
+pub(crate) fn reason_words(detected: &Detected) -> String {
+    use crate::i18n::{tr, trf};
+    let Some(parts) = &detected.reason_parts else { return detected.reason.clone() };
+    match parts {
+        DetectReason::FoundInEnvironment { variable } => trf("Found {var} in your environment", &[("var", variable)]),
+        DetectReason::FoundAgent { name, path } => trf("Found {name} at {path}", &[("name", name), ("path", path)]),
+        DetectReason::FoundServerAt { name, address } => trf("Found {name} running at {address}", &[("name", name), ("address", address)]),
+        DetectReason::FoundServerOneModel { name } => trf("Found {name} running with 1 model", &[("name", name)]),
+        DetectReason::FoundServerModels { name, models } => {
+            let count = models.to_string();
+            trf("Found {name} running with {n} models", &[("name", name), ("n", &count)])
+        }
+        DetectReason::SshHost { host, agent } => {
+            trf("SSH host {host} from ~/.ssh/config (adding it checks that {label} is installed there)", &[("host", host), ("label", agent)])
+        }
+        DetectReason::GeminiNeedsKey => tr("Gemini: paste a free key from Google AI Studio (aistudio.google.com/api-keys)"),
+        DetectReason::OpenRouterNeedsKey => tr("OpenRouter: paste your key (it starts with sk-or-), then choose any model it offers"),
+        DetectReason::OpenCodeGoReady => tr("OpenCode Go, with its key in your environment"),
+    }
+}
+
 /// One line naming the searches of `tab` that the last scan left out, so a short list isn't taken for
 /// all there is. It is a live region: it appears when the scan ends, away from keyboard focus. Nothing
 /// is drawn when each of the tab's searches answered.
@@ -170,7 +193,24 @@ mod tests {
 
     fn detected(kind: BackendKind) -> Detected {
         let suggestion = BackendConfig { name: "X".into(), kind, model: "m".into(), base_url: None, ssh_host: None, enabled: true };
-        Detected { suggestion, reason: String::new(), needs_key: false }
+        Detected { suggestion, reason: String::new(), needs_key: false, reason_parts: None }
+    }
+
+    #[test]
+    fn reasons_use_structured_parts_and_keep_unknown_text() {
+        let mut agent = detected(BackendKind::AgentCli);
+        agent.reason = "Found Codex at /opt/AI at work/codex".into();
+        agent.reason_parts = Some(DetectReason::FoundAgent { name: "Codex".into(), path: "/opt/AI at work/codex".into() });
+        assert_eq!(reason_words(&agent), "Found Codex at /opt/AI at work/codex");
+
+        let mut server = detected(BackendKind::OpenaiCompatible);
+        server.reason = "Found Ollama running at http://127.0.0.1:11434/v1".into();
+        server.reason_parts = Some(DetectReason::FoundServerAt { name: "Ollama".into(), address: "http://127.0.0.1:11434/v1".into() });
+        assert_eq!(reason_words(&server), "Found Ollama running at http://127.0.0.1:11434/v1");
+
+        let mut plain = detected(BackendKind::Openai);
+        plain.reason = "Fixture reason".into();
+        assert_eq!(reason_words(&plain), "Fixture reason");
     }
 
     /// An agent app is a harness; an API backend and a local server are providers.
@@ -204,6 +244,7 @@ mod tests {
             suggestion: BackendConfig { name: "X".into(), kind, model: "m".into(), base_url: url.map(str::to_string), ssh_host: None, enabled: true },
             reason: String::new(),
             needs_key,
+            reason_parts: None,
         };
         for kind in [BackendKind::Openai, BackendKind::Anthropic, BackendKind::Openrouter, BackendKind::Gemini] {
             assert!(can_paste_key(&with_url(kind, None, false)), "{kind:?} with env key must be pastable");

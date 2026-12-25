@@ -911,7 +911,12 @@ fn a_switched_off_agent_is_found_again() {
     let (h, _d) = hub();
     add(&h, "Claude Code", BackendKind::AgentCli, "http://127.0.0.1:9", None);
     let saved = h.backends().into_iter().next().unwrap();
-    let found = |name: &str| Detected { suggestion: BackendConfig { name: name.into(), ..saved.clone() }, reason: "Found".into(), needs_key: false };
+    let found = |name: &str| Detected {
+        suggestion: BackendConfig { name: name.into(), ..saved.clone() },
+        reason: "Found".into(),
+        needs_key: false,
+        reason_parts: None,
+    };
     let offered =
         |h: &AiHub| leave_out_set_up(vec![found("Claude Code"), found("Codex")], &h.backends()).into_iter().map(|d| d.suggestion.name).collect::<Vec<_>>();
     assert_eq!(offered(&h), ["Codex"], "on: Claude Code is set up, so it isn't offered");

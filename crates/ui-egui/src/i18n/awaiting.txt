@@ -2,6 +2,15 @@
 # One per line, written as in a catalog's first column (\n for a line break).
 # `cargo xtask i18n-coverage` lets these be missing from the catalogs, and fails once a string
 # here is translated in every catalog or no longer shown: the translation PR takes it out.
+Found {var} in your environment
+Found {name} at {path}
+Found {name} running at {address}
+Found {name} running with 1 model
+Found {name} running with {n} models
+SSH host {host} from ~/.ssh/config (adding it checks that {label} is installed there)
+Gemini: paste a free key from Google AI Studio (aistudio.google.com/api-keys)
+OpenRouter: paste your key (it starts with sk-or-), then choose any model it offers
+OpenCode Go, with its key in your environment
 Open in its own window
 Copy these lines
 Wrap long lines
