@@ -172,7 +172,12 @@ fn next_line_flow_blocks_and_child_indent_flow_tokens_are_refused() {
 
     let mut host = Host::with_home(dir.path());
     host.env.insert("HERMES_HOME".into(), hermes_dir.display().to_string());
-    let req = PlanRequest { clients: vec!["hermes".into()], all_detected: false, command: clients::mcp_command(cli.display().to_string(), dir.path()), include_skill: false };
+    let req = PlanRequest {
+        clients: vec!["hermes".into()],
+        all_detected: false,
+        command: clients::mcp_command(cli.display().to_string(), dir.path()),
+        include_skill: false,
+    };
     let p = plan(&host, &req).unwrap();
     assert!(p.blocked, "{:?}", p.actions);
     assert_eq!(std::fs::read_to_string(&cfg).unwrap(), trap_owned);
