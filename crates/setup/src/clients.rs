@@ -379,8 +379,9 @@ pub fn command_start_problem(command: &[String]) -> Option<String> {
     let inbox_parents: Vec<String> =
         flag_values(args, "--inbox").iter().filter_map(|inbox| Path::new(inbox).parent().map(|p| p.display().to_string())).collect();
     retained.extend(inbox_parents.into_iter().map(|parent| ("the folder holding --inbox", parent)));
-    let all_absolute = reads.iter().chain(&writes).chain(retained.iter().map(|(_, v)| v)).all(|p| Path::new(p).is_absolute());
-    if !all_absolute {
+    // Containment needs the roots themselves absolute; a relative retained path is deferred, but an
+    // absolute one is checked even beside it.
+    if !reads.iter().chain(&writes).all(|p| Path::new(p).is_absolute()) {
         return None;
     }
     let read_roots: Vec<PathBuf> = reads.iter().map(PathBuf::from).collect();
@@ -389,7 +390,7 @@ pub fn command_start_problem(command: &[String]) -> Option<String> {
         Err(error) => return Some(error.message),
     };
     use craft_anything_engine::automation::Access;
-    retained.iter().find_map(|(flag, path)| {
+    retained.iter().filter(|(_, path)| Path::new(path).is_absolute()).find_map(|(flag, path)| {
         let inside = roots.contains(Access::Read, Path::new(path)) && roots.contains(Access::Write, Path::new(path));
         (!inside).then(|| format!("{flag} {path} is not inside both {READ_ROOT_FLAG} and {WRITE_ROOT_FLAG}; choose roots that contain it"))
     })

@@ -766,7 +766,14 @@ fn dispatch(io: &mut Io<'_>, cli: Cli) -> i32 {
                 return usage(io, UsageError::Automation(message));
             }
             if let Some(dir) = inbox {
-                engine.session().ext.insert(Arc::new(craft_anything_engine::inbox::InboxDir(dir.clone())));
+                // Store the inbox by its resolved parent, so the builder's workspace stays the folder
+                // startup checked inside the roots even if a link on the given path is later
+                // redirected elsewhere.
+                let dir = match (dir.parent().and_then(|parent| std::fs::canonicalize(parent).ok()), dir.file_name()) {
+                    (Some(parent), Some(name)) => parent.join(name),
+                    _ => dir.clone(),
+                };
+                engine.session().ext.insert(Arc::new(craft_anything_engine::inbox::InboxDir(dir)));
                 // A builder can generate game assets with the person's keys (one per asset
                 // provider), read here from the keychain so none appears on a command line or in
                 // a log.
