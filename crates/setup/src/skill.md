@@ -20,8 +20,11 @@ instead; that is faster and more direct.
 - If the tools are missing or failing to start, run `craft-anything-cli doctor` and then
   `craft-anything-cli setup --dry-run` and show the user the plan before applying anything. After a
   successful setup the user must restart or reconnect their app.
+- `setup` registers the server with the person's home folder as both `--automation-read-root` and
+  `--automation-write-root`, which are required. An entry that already has roots keeps them and setup
+  doesn't widen them; an entry without roots (from before they were required) gets the home folder.
 - `setup` keeps the arguments an entry already has after `mcp` (`--all-tools`, `--restricted`) and
-  its other settings (`env`), and adds no argument of its own. An older `craft-anything-cli` can drop
+  its other settings (`env`), and adds no argument of its own besides the roots above. An older `craft-anything-cli` can drop
   them, and any version replaces an entry with an option before `mcp`, so don't apply a plan that
   removes one. To list every tool from the start, add `--all-tools` after `mcp` in the app's config
   file by hand.

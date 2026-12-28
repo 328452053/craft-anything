@@ -9,7 +9,7 @@ integration does, why it is shaped this way, and what remains to confirm.
   as a child process in headless mode, as documented by Anthropic: `claude -p <task>
   --output-format stream-json --verbose`, with `--resume <session>` to continue a project.
 - The working folder is the project folder. Craft Anything's own tools are offered through
-  `--mcp-config` (our MCP server, `craft-anything-cli mcp --project … --inbox …`) with
+  `--mcp-config` (our MCP server, `craft-anything-cli mcp --automation-read-root … --automation-write-root … --project … --inbox …`) with
   `--strict-mcp-config`. A build checks that `craft-anything-cli` starts before doing anything
   else, and says so plainly if not. Without the server Claude Code stops at its first approval
   with `MCP tool mcp__craft-anything__core_action_approve … not found. Available MCP tools: none`,

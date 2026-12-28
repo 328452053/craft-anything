@@ -83,7 +83,8 @@ fn a_bad_log_variable_only_warns_for_the_server_and_the_builder_hook() {
     assert!(text(&hook.stdout).contains("make it blue"), "{}", text(&hook.stdout));
     assert!(text(&hook.stderr).contains("warning: CRAFT_ANYTHING_LOG: invalid value 'verbose'"), "{}", text(&hook.stderr));
     // The MCP server starts: here it stops at the bad shared target it was given, not at the variable.
-    let server = run(cfg.path(), &["mcp", "--target", "{"], &bad);
+    let cfg_root = cfg.path().display().to_string();
+    let server = run(cfg.path(), &["mcp", "--automation-read-root", &cfg_root, "--automation-write-root", &cfg_root, "--target", "{"], &bad);
     assert_eq!(server.status.code(), Some(1), "{}", text(&server.stderr));
     assert!(text(&server.stderr).contains("warning: CRAFT_ANYTHING_LOG") && text(&server.stderr).contains("Invalid shared target"), "{}", text(&server.stderr));
     // Typed on the command line, a bad level is still the person's to fix.
@@ -94,8 +95,15 @@ fn a_bad_log_variable_only_warns_for_the_server_and_the_builder_hook() {
 #[test]
 fn mcp_starts_with_a_bad_log_variable() {
     let cfg = tempfile::tempdir().unwrap();
-    let mut child =
-        cli(cfg.path()).arg("mcp").env("CRAFT_ANYTHING_LOG", "1").stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().unwrap();
+    let root = cfg.path().display().to_string();
+    let mut child = cli(cfg.path())
+        .args(["mcp", "--automation-read-root", &root, "--automation-write-root", &root])
+        .env("CRAFT_ANYTHING_LOG", "1")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
     let request =
         r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18","capabilities":{},"clientInfo":{"name":"t","version":"1"}}}"#;
     writeln!(child.stdin.take().unwrap(), "{request}").unwrap();
@@ -110,7 +118,14 @@ fn mcp_starts_with_a_bad_log_variable() {
 #[test]
 fn mcp_writes_nothing_but_protocol_to_stdout() {
     let cfg = tempfile::tempdir().unwrap();
-    let mut child = cli(cfg.path()).arg("mcp").stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().unwrap();
+    let root = cfg.path().display().to_string();
+    let mut child = cli(cfg.path())
+        .args(["mcp", "--automation-read-root", &root, "--automation-write-root", &root])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
     let request =
         r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18","capabilities":{},"clientInfo":{"name":"t","version":"1"}}}"#;
     writeln!(child.stdin.take().unwrap(), "{request}").unwrap();

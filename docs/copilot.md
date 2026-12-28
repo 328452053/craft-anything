@@ -97,7 +97,7 @@ Copilot's built-in MCP servers and custom-instruction loading are disabled for t
 the person's own CLI configuration and credentials are not rewritten.
 
 The adapter passes a session-only `--additional-mcp-config` with the installed
-`craft-anything-cli mcp` command, investigation and inbox. CLI 1.0.105 did not expose the test
+`craft-anything-cli mcp` command (with its automation roots), investigation and inbox. CLI 1.0.105 did not expose the test
 server when it was supplied only through ACP's `session/new`, so both forms are supplied.
 
 Questions about a build start a fresh session, never load or change the builder's session, and

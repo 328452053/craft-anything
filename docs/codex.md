@@ -103,7 +103,8 @@ agent, so our server asks before it runs. Who can answer depends on how the serv
 
 - **Builds started from the app** run the server with the project's inbox, so the person answers
   in the app (Allow / Don't allow).
-- **The entry from `setup`** starts `craft-anything-cli mcp` on its own, with no app attached, so
+- **The entry from `setup`** starts `craft-anything-cli mcp` on its own, with the person's home folder as
+  its read and write roots (narrow them by editing the entry's `--automation-*-root` arguments), with no app attached, so
   there is no approval card: the call returns `consent_required` and nothing runs. To let Codex
   start builds this way, add `"--allow-run"` to the entry's `args` (every tool that runs code is
   then treated as allowed, so only do it for a Codex you trust), or start the build from the app.

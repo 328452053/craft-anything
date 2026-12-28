@@ -107,8 +107,17 @@ pub struct Cli {
 
 #[derive(Debug, Subcommand)]
 pub enum Command {
-    /// Run the MCP server on stdin/stdout.
+    /// Run the MCP server on stdin/stdout. It needs `--automation-read-root` and `--automation-write-root`,
+    /// and refuses a file path outside them.
     Mcp {
+        /// A folder the server may read: a tool's input files, the target and the project. Repeat it
+        /// for each folder. Must exist; symlinks are followed to where they point.
+        #[arg(long = "automation-read-root", value_name = "DIR", required = true)]
+        automation_read_roots: Vec<PathBuf>,
+        /// The one folder the server may write: outputs, and the project and its inbox. Must exist.
+        /// Give it once; it is separate from the read folders, so a read folder isn't writable.
+        #[arg(long = "automation-write-root", value_name = "DIR", required = true)]
+        automation_write_root: PathBuf,
         /// List every tool instead of the Essentials plus enabled toolsets.
         #[arg(long)]
         all_tools: bool,
@@ -412,7 +421,7 @@ impl Context {
     pub fn mcp_command(&self) -> Result<Vec<String>, ToolError> {
         match &self.mcp_command {
             Some(command) => Ok(command.clone()),
-            None => craft_anything_setup::default_command(),
+            None => craft_anything_setup::default_command_for(&self.host().home),
         }
     }
 
@@ -475,6 +484,31 @@ pub fn make_engine_in(context: &Context, project: Option<&Path>, deep_for_run: O
     let mut layer_tools = craft_anything_ai::tools();
     layer_tools.extend(craft_anything_setup::tools::specs());
     Ok(Engine::shared_with(session, layer_tools, plugins))
+}
+
+/// The paths `mcp` opens at startup must be inside the automation roots: the project and the inbox
+/// (read and write, since the server writes to both), and each shared target (read). A path that
+/// doesn't exist yet is checked where it would be. Returns the message for the usage error.
+fn check_mcp_paths(
+    roots: &craft_anything_engine::automation::AutomationRoots,
+    project: Option<&Path>,
+    inbox: Option<&Path>,
+    targets: &[craft_anything_engine::target::TargetContext],
+) -> Result<(), String> {
+    use craft_anything_engine::automation::Access;
+    let both = |p: &Path| roots.contains(Access::Read, p) && roots.contains(Access::Write, p);
+    if let Some(p) = project.filter(|p| !both(p)) {
+        return Err(format!("--project {} must be inside both --automation-read-root and --automation-write-root", p.display()));
+    }
+    if let Some(p) = inbox.filter(|p| !both(p)) {
+        return Err(format!("--inbox {} must be inside both --automation-read-root and --automation-write-root", p.display()));
+    }
+    for target in targets {
+        if !roots.contains(Access::Read, &target.path) {
+            return Err(format!("the shared target {} must be inside an --automation-read-root", target.path.display()));
+        }
+    }
+    Ok(())
 }
 
 fn open_or_create_project(dir: &Path) -> Result<Project, ToolError> {
@@ -675,11 +709,29 @@ fn dispatch(io: &mut Io<'_>, cli: Cli) -> i32 {
                 _ => 0,
             }
         }
-        Command::Mcp { all_tools, restricted, allow_web, allow_capture, inbox, targets } => {
+        Command::Mcp { automation_read_roots, automation_write_root, all_tools, restricted, allow_web, allow_capture, inbox, targets } => {
             // The server reads the process's standard input and answers on its standard output
             // (the binary's, protocol only): a given input would be ignored and the real one waited on.
             if !cli.context.process_stdio || cli.context.stdin.is_some() {
                 return usage(io, UsageError::McpNeedsProcessStdio);
+            }
+            // The roots come first: a bad root or a path outside them stops the start before any
+            // engine, project or inbox is created.
+            let roots = match craft_anything_engine::automation::AutomationRoots::new(automation_read_roots, automation_write_root) {
+                Ok(roots) => roots,
+                Err(e) => return usage(io, UsageError::Automation(e.message)),
+            };
+            // Share target metadata without reading original files in Clean room.
+            let targets: Result<Vec<craft_anything_engine::target::TargetContext>, _> = targets.iter().map(|target| serde_json::from_str(target)).collect();
+            let targets = match targets {
+                Ok(targets) => targets,
+                Err(error) => {
+                    errln!(io, "craft-anything mcp: Invalid shared target: {error}");
+                    return 1;
+                }
+            };
+            if let Err(message) = check_mcp_paths(&roots, cli.project.as_deref(), inbox.as_deref(), &targets) {
+                return usage(io, UsageError::Automation(message));
             }
             let engine = match make_engine_in(&cli.context, cli.project.as_deref(), cli.deep_for_run()) {
                 Ok(e) => e,
@@ -698,12 +750,7 @@ fn dispatch(io: &mut Io<'_>, cli: Cli) -> i32 {
                 engine.session().ext.insert(Arc::new(keys));
             }
             let mut opts = craft_anything_mcp::ServerOptions::from_env();
-            // Share target metadata without reading original files in Clean room.
-            let targets: Result<Vec<craft_anything_engine::target::TargetContext>, _> = targets.iter().map(|target| serde_json::from_str(target)).collect();
-            let restored = targets
-                .map_err(|error| ToolError::invalid(format!("Invalid shared target: {error}")))
-                .and_then(|targets| engine.session().restore_targets(&targets));
-            if let Err(error) = restored {
+            if let Err(error) = engine.session().restore_targets(&targets) {
                 errln!(io, "craft-anything mcp: {}", error.message);
                 return 1;
             }
@@ -712,6 +759,7 @@ fn dispatch(io: &mut Io<'_>, cli: Cli) -> i32 {
             opts.allow_web |= *allow_web;
             opts.allow_capture |= *allow_capture;
             opts.allow_run = cli.allow_run;
+            opts.roots = Some(roots);
             match craft_anything_mcp::serve_stdio(engine, opts) {
                 Ok(()) => 0,
                 Err(e) => {

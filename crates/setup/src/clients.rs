@@ -3,7 +3,7 @@
 
 use serde::Serialize;
 use std::collections::BTreeMap;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 /// The name our server is registered under in every client.
 pub const SERVER_NAME: &str = "craft-anything";
@@ -269,13 +269,57 @@ pub fn entry_command(entry: &serde_json::Value) -> Option<Vec<String>> {
     }
 }
 
-/// The command an entry of ours should hold when `command` is registered again: the arguments the
-/// person added after `mcp` (`--all-tools`, `--restricted`) stay, unless `command` brings its own.
-pub fn command_keeping_args(command: &[String], existing: &serde_json::Value) -> Vec<String> {
-    let mut kept = command.to_vec();
-    if command.len() == 2 && is_owned_entry(existing) {
-        kept.extend(entry_command(existing).into_iter().flatten().skip(2));
+/// The automation root flags `mcp` takes (rule 18): a read folder (repeatable) and the write folder.
+const ROOT_FLAGS: &[&str] = &["--automation-read-root", "--automation-write-root"];
+
+/// The registration for `program`: `mcp` with both automation roots set to `home`. Setup registers
+/// for the person's own coding agent, which already runs as them, so the home folder bounds it to
+/// their files instead of the whole disk; they can narrow the roots in the client's config.
+pub fn mcp_command(program: String, home: &Path) -> Vec<String> {
+    std::iter::once(program).chain(mcp_args(home)).collect()
+}
+
+/// The arguments of that registration after the program: `mcp` and both roots set to `home`.
+pub fn mcp_args(home: &Path) -> Vec<String> {
+    let home = home.display().to_string();
+    vec!["mcp".into(), "--automation-read-root".into(), home.clone(), "--automation-write-root".into(), home]
+}
+
+/// Splits `args` into the arguments that aren't automation roots and the root flags (each with its
+/// value, in either `--flag value` or `--flag=value` form), in their order.
+fn split_roots(args: &[String]) -> (Vec<String>, Vec<String>) {
+    let (mut rest, mut roots) = (Vec::new(), Vec::new());
+    let mut it = args.iter();
+    while let Some(arg) = it.next() {
+        if ROOT_FLAGS.contains(&arg.as_str()) {
+            roots.push(arg.clone());
+            roots.extend(it.next().cloned());
+        } else if ROOT_FLAGS.iter().any(|flag| arg.strip_prefix(flag).is_some_and(|tail| tail.starts_with('='))) {
+            roots.push(arg.clone());
+        } else {
+            rest.push(arg.clone());
+        }
     }
+    (rest, roots)
+}
+
+/// The command an entry of ours should hold when `command` is registered again. The arguments the
+/// person added after `mcp` (`--all-tools`, `--restricted`) stay, unless `command` brings its own.
+/// Automation roots: an entry that already has the person's roots keeps them, and is never widened
+/// with `command`'s roots; an entry with none (registered before roots were required) takes
+/// `command`'s. A `command` with arguments of its own (other than roots) is used as it is.
+pub fn command_keeping_args(command: &[String], existing: &serde_json::Value) -> Vec<String> {
+    let Some((program, args)) = command.split_first() else { return command.to_vec() };
+    let (own, command_roots) = split_roots(args);
+    if own != ["mcp"] || !is_owned_entry(existing) {
+        return command.to_vec();
+    }
+    let existing_args = entry_command(existing).unwrap_or_default();
+    let (existing_own, existing_roots) = split_roots(existing_args.get(1..).unwrap_or_default());
+    let roots = if existing_roots.is_empty() { command_roots } else { existing_roots };
+    let mut kept = vec![program.clone(), "mcp".to_string()];
+    kept.extend(roots);
+    kept.extend(existing_own.into_iter().skip(1));
     kept
 }
 

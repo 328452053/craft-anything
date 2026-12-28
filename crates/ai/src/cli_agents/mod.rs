@@ -464,15 +464,23 @@ pub struct McpCommand {
 }
 
 impl McpCommand {
-    /// Our installed CLI (`craft-anything-cli mcp [--project <dir>] [--inbox <dir>]`). Remote runs
-    /// use the name on the remote PATH and have no local project or inbox.
-    pub fn local_or_remote(remote: bool, project: Option<PathBuf>, inbox: Option<PathBuf>) -> McpCommand {
+    /// Our installed CLI (`craft-anything-cli mcp [--project <dir>] [--inbox <dir>]`), with the
+    /// automation roots (rule 18): `read_roots` and `write_root` are the folders this run's server may
+    /// use (see [`automation_folders`]). Remote runs use the name on the remote PATH and have no local
+    /// project, inbox or targets; their roots are `.`, the remote server's own working folder, since
+    /// this computer's folders mean nothing there.
+    pub fn local_or_remote(remote: bool, project: Option<PathBuf>, inbox: Option<PathBuf>, read_roots: &[PathBuf], write_root: &Path) -> McpCommand {
         let command = if remote {
             "craft-anything-cli".to_string()
         } else {
             craft_anything_platform::self_cli_path().map(|p| p.display().to_string()).unwrap_or_else(|| "craft-anything-cli".to_string())
         };
         let mut args = vec!["mcp".to_string()];
+        if remote {
+            args.extend(automation_root_args(&[PathBuf::from(".")], Path::new(".")));
+        } else {
+            args.extend(automation_root_args(read_roots, write_root));
+        }
         if let Some(p) = project.filter(|_| !remote) {
             args.push("--project".into());
             args.push(p.display().to_string());
@@ -484,6 +492,42 @@ impl McpCommand {
         }
         McpCommand { command, args, notes }
     }
+}
+
+/// The `--automation-read-root` (one per folder) and `--automation-write-root` arguments.
+fn automation_root_args(read_roots: &[PathBuf], write_root: &Path) -> Vec<String> {
+    let mut args = Vec::new();
+    for root in read_roots {
+        args.extend(["--automation-read-root".to_string(), root.display().to_string()]);
+    }
+    args.extend(["--automation-write-root".to_string(), write_root.display().to_string()]);
+    args
+}
+
+/// The folders a local run's MCP server may read and write. The write root is the folder the run
+/// writes into: for a builder, the folder that holds its investigation and its inbox (the builder's
+/// project, since the inbox is beside the investigation, not inside it), else the working folder.
+/// The read roots are the write root, the project, the inbox, the working folder and each shared
+/// target's folder. Only folders that exist are used, since the server refuses a root that doesn't
+/// (and this never creates one). Without an existing candidate for the write root, the current
+/// folder, else the temp folder.
+fn automation_folders(spec: &CliSpec, project: Option<&Path>, inbox: Option<&Path>) -> (Vec<PathBuf>, PathBuf) {
+    let builder_project = spec.builder.as_ref().and_then(|b| b.investigation.as_deref()).and_then(Path::parent);
+    let write_root = [builder_project, project, spec.project.as_deref()]
+        .into_iter()
+        .flatten()
+        .find(|p| p.is_dir())
+        .map(Path::to_path_buf)
+        .or_else(|| std::env::current_dir().ok().filter(|p| p.is_dir()))
+        .unwrap_or_else(std::env::temp_dir);
+    let target_folders = spec.targets.iter().rev().take(128).filter_map(|t| t.path.parent());
+    let mut read_roots: Vec<PathBuf> = Vec::new();
+    for folder in [Some(write_root.as_path()), builder_project, project, inbox, spec.project.as_deref()].into_iter().flatten().chain(target_folders) {
+        if folder.is_dir() && !read_roots.iter().any(|r| r == folder) {
+            read_roots.push(folder.to_path_buf());
+        }
+    }
+    (read_roots, write_root)
 }
 
 /// Whether the `craft-anything-cli` a builder's tool server runs from (None: there isn't one) can
@@ -1020,10 +1064,12 @@ pub struct Builder {
 /// Our MCP server for `spec`, in the run's mode whatever the saved settings say; a builder's lists
 /// every tool in Deep mode.
 fn mcp_for(spec: &CliSpec, remote: bool) -> McpCommand {
-    let mut mcp = match &spec.builder {
-        Some(b) => McpCommand::local_or_remote(remote, b.investigation.clone(), Some(b.inbox.clone())),
-        None => McpCommand::local_or_remote(remote, spec.project.clone(), None),
+    let (project, inbox) = match &spec.builder {
+        Some(b) => (b.investigation.clone(), Some(b.inbox.clone())),
+        None => (spec.project.clone(), None),
     };
+    let (read_roots, write_root) = automation_folders(spec, project.as_deref(), inbox.as_deref());
+    let mut mcp = McpCommand::local_or_remote(remote, project, inbox, &read_roots, &write_root);
     mcp.args.push(if spec.deep { "--deep" } else { "--clean-room" }.into());
     if spec.deep && spec.builder.is_some() {
         mcp.args.push("--all-tools".into());
@@ -3287,10 +3333,13 @@ mod tests {
         assert_eq!(odd["hooks"]["PostToolUse"][0]["hooks"][0]["args"][1], "/p/$(x)`y`\"z'; w/notes");
         let no_hook = build_args(adapter_for("claude-code").as_ref(), &BackendOptions::default(), "q", "PRE", &local, None, Access::Analyse);
         assert!(!no_hook.contains(&"--settings".to_string()));
-        assert!(McpCommand::local_or_remote(true, None, Some(PathBuf::from("/p/inbox"))).notes.is_none(), "a remote builder can't reach this computer's files");
-        let m = McpCommand::local_or_remote(false, Some("/p/inv.cany".into()), Some("/p/inbox".into()));
+        assert!(
+            McpCommand::local_or_remote(true, None, Some(PathBuf::from("/p/inbox")), &[], Path::new("/p")).notes.is_none(),
+            "a remote builder can't reach this computer's files"
+        );
+        let m = McpCommand::local_or_remote(false, Some("/p/inv.cany".into()), Some("/p/inbox".into()), &[PathBuf::from("/p")], Path::new("/p"));
         assert!(m.args.windows(2).any(|w| w[0] == "--inbox" && w[1] == "/p/inbox"));
-        assert!(!McpCommand::local_or_remote(true, None, Some("/p/inbox".into())).args.contains(&"--inbox".to_string()));
+        assert!(!McpCommand::local_or_remote(true, None, Some("/p/inbox".into()), &[], Path::new("/p")).args.contains(&"--inbox".to_string()));
     }
 
     /// #564: in Clean room a chat's reads aren't left to Claude Code's defaults. Its own file, shell
@@ -3390,6 +3439,38 @@ mod tests {
         // A chat's server runs in the chat's mode too, whatever was saved.
         assert!(args(true, false).contains(&"--deep".to_string()) && !args(true, false).contains(&"--all-tools".to_string()));
         assert!(args(false, false).contains(&"--clean-room".to_string()));
+    }
+
+    /// A local builder's server gets the folders it needs as roots: the workspace (its write root),
+    /// the investigation, the inbox once it exists, the working folder and each shared target's folder.
+    /// A folder that doesn't exist yet is left out, so the server doesn't refuse to start.
+    #[test]
+    fn a_local_builder_gets_the_folders_it_needs_as_roots() {
+        use craft_anything_engine::{TargetKind, target::TargetContext};
+        let dir = tempfile::tempdir().unwrap();
+        let ws = dir.path().join("ws");
+        let investigation = ws.join("investigation.cany");
+        let app = ws.join("app");
+        let inbox = ws.join("inbox");
+        let shared = dir.path().join("shared");
+        for folder in [&investigation, &app, &shared] {
+            std::fs::create_dir_all(folder).unwrap();
+        }
+        let config =
+            BackendConfig { name: "Local".into(), kind: BackendKind::AgentCli, model: "claude-code".into(), base_url: None, ssh_host: None, enabled: true };
+        let mut spec = CliSpec::new(config, BackendOptions::default(), false, Some(app.clone()));
+        spec.builder = Some(Builder { investigation: Some(investigation.clone()), inbox: inbox.clone() });
+        spec.targets = vec![TargetContext { path: shared.join("target.bin"), sha256: "0".repeat(64), kind: TargetKind::Elf, raw: None }];
+        let m = mcp_for(&spec, false);
+        let values = |flag: &str| -> Vec<PathBuf> { m.args.windows(2).filter(|w| w[0] == flag).map(|w| PathBuf::from(&w[1])).collect() };
+        assert_eq!(values("--automation-write-root"), [ws.clone()], "{:?}", m.args);
+        let reads = values("--automation-read-root");
+        for folder in [&ws, &investigation, &app, &shared] {
+            assert!(reads.contains(folder), "{folder:?} is a read root: {reads:?}");
+        }
+        assert!(!reads.contains(&inbox), "the inbox doesn't exist yet, so it isn't a root: {reads:?}");
+        assert!(reads.iter().all(|r| r.is_dir()), "every root exists: {reads:?}");
+        assert!(m.args.windows(2).any(|w| w[0] == "--project" && w[1] == investigation.display().to_string()));
     }
 
     #[test]
@@ -4511,8 +4592,11 @@ echo '{"type":"turn.completed","usage":{"input_tokens":1,"output_tokens":1}}'
     /// only `--all-tools`). A flag outside them needs the remote CLI checked first, or an older one
     /// stops the build at its first tool. Of our own variables the remote side gets only
     /// `CRAFT_ANYTHING_AGENT`, which no release up to 0.5.0 reads (R2.8 keeps that open).
+    /// The remote CLI gets `mcp`, the run's mode and `--all-tools`, and the automation roots (`.`, the
+    /// remote server's own folder, for both: rule 18 makes them required). Roots are a new flag, so a
+    /// remote CLI older than them refuses to start; that break is part of rule 18, not a bug to hide.
     #[test]
-    fn a_remote_tool_server_gets_only_flags_every_release_knows() {
+    fn a_remote_tool_server_gets_only_flags_the_current_release_knows() {
         use craft_anything_engine::{TargetKind, target::TargetContext};
         for deep in [false, true] {
             for builder in [false, true] {
@@ -4530,7 +4614,8 @@ echo '{"type":"turn.completed","usage":{"input_tokens":1,"output_tokens":1}}'
                 spec.targets = vec![TargetContext { path: PathBuf::from("/p/original.bin"), sha256: "0".repeat(64), kind: TargetKind::Elf, raw: None }];
                 let mcp = mcp_for(&spec, true);
                 assert_eq!(mcp.command, "craft-anything-cli", "the remote PATH's");
-                assert!(mcp.args.iter().all(|a| ["mcp", "--deep", "--clean-room", "--all-tools"].contains(&a.as_str())), "{deep} {builder}: {:?}", mcp.args);
+                assert_eq!(mcp.args[..5], ["mcp", "--automation-read-root", ".", "--automation-write-root", "."], "{deep} {builder}: {:?}", mcp.args);
+                assert!(mcp.args[5..].iter().all(|a| ["--deep", "--clean-room", "--all-tools"].contains(&a.as_str())), "{deep} {builder}: {:?}", mcp.args);
                 assert!(mcp.args.contains(&if deep { "--deep" } else { "--clean-room" }.to_string()), "the run's mode, whatever the remote settings say");
             }
         }

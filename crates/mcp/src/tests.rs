@@ -951,3 +951,155 @@ fn stdio_cancel_running_job_transcript() {
     assert!(out.iter().all(|m| m["id"] != json!(1)), "cancelled running call must not emit a response: {out:?}");
     assert_eq!(out, vec![craft_mcp_server::response(json!(2), json!({}))]);
 }
+
+// Automation roots (rule 18): a path a tool call names is checked before the tool runs.
+
+/// Two disjoint folders, the read root and the write root, and one outside both.
+fn root_layout() -> (tempfile::TempDir, PathBuf, PathBuf, PathBuf) {
+    let dir = tempfile::tempdir().unwrap();
+    let read = dir.path().join("read");
+    let write = dir.path().join("write");
+    let outside = dir.path().join("outside");
+    for folder in [&read, &write, &outside] {
+        std::fs::create_dir_all(folder).unwrap();
+    }
+    (dir, read, write, outside)
+}
+
+fn rooted(read: &Path, write: &Path) -> ServerOptions {
+    ServerOptions { roots: Some(AutomationRoots::new(&[read.to_path_buf()], write).unwrap()), ..Default::default() }
+}
+
+/// The `details` of a call refused for a path outside the roots, or `None` for any other result.
+fn outside_refusal(out: &[Value]) -> Option<Value> {
+    let text = response(out, 1)["result"]["content"][0]["text"].as_str()?.to_string();
+    let details = serde_json::from_str::<Value>(&text).ok()?["error"]["details"].clone();
+    (details["reason"] == "outside_automation_root").then_some(details)
+}
+
+fn call(name: &str, arguments: Value) -> Value {
+    req(1, "tools/call", json!({"name": name, "arguments": arguments}))
+}
+
+#[test]
+fn a_write_outside_the_write_root_is_refused_and_writes_nothing() {
+    let (_dir, read, write, outside) = root_layout();
+    let target = outside.join("bundle.json");
+    let out = run_with(rooted(&read, &write), &[call("core_evidence_export", json!({"path": target}))]);
+    let details = outside_refusal(&out).expect("refused as outside the roots");
+    assert_eq!(details["access"], "write");
+    assert_eq!(details["param"], "/path");
+    assert!(!target.exists(), "a refused call writes nothing");
+}
+
+#[test]
+fn a_write_inside_the_write_root_is_allowed() {
+    let (_dir, read, write, _outside) = root_layout();
+    let target = write.join("bundle.json");
+    let out = run_with(rooted(&read, &write), &[call("core_evidence_export", json!({"path": target}))]);
+    assert!(outside_refusal(&out).is_none(), "{out:?}");
+    assert_eq!(response(&out, 1)["result"]["isError"], false, "{out:?}");
+    assert!(target.is_file());
+}
+
+#[test]
+fn the_read_root_is_not_writable_and_the_write_root_is_not_readable() {
+    let (_dir, read, write, _outside) = root_layout();
+    let opts = || rooted(&read, &write);
+    // The read root can't take an export.
+    let out = run_with(opts(), &[call("core_evidence_export", json!({"path": read.join("bundle.json")}))]);
+    assert_eq!(outside_refusal(&out).expect("refused")["access"], "write");
+    assert!(!read.join("bundle.json").exists());
+    // The write root isn't read by an import.
+    let out = run_with(opts(), &[call("core_evidence_import", json!({"path": write.join("bundle.json")}))]);
+    assert_eq!(outside_refusal(&out).expect("refused")["access"], "read");
+}
+
+#[test]
+fn a_read_outside_the_read_root_is_refused_and_inside_is_not() {
+    let (_dir, read, write, outside) = root_layout();
+    let out = run_with(rooted(&read, &write), &[call("core_evidence_import", json!({"path": outside.join("bundle.json")}))]);
+    let details = outside_refusal(&out).expect("refused as outside the roots");
+    assert_eq!(details["access"], "read");
+    // Inside the read root the import runs; the file isn't a bundle, so the tool says that instead.
+    std::fs::write(read.join("bundle.json"), b"not a bundle").unwrap();
+    let out = run_with(rooted(&read, &write), &[call("core_evidence_import", json!({"path": read.join("bundle.json")}))]);
+    assert!(outside_refusal(&out).is_none(), "{out:?}");
+}
+
+#[test]
+fn a_dot_dot_out_of_the_write_root_is_refused() {
+    let (_dir, read, write, outside) = root_layout();
+    let escape = write.join("..").join("outside").join("bundle.json");
+    let out = run_with(rooted(&read, &write), &[call("core_evidence_export", json!({"path": escape}))]);
+    assert!(outside_refusal(&out).is_some());
+    assert!(!outside.join("bundle.json").exists());
+}
+
+#[test]
+fn restricted_mode_does_not_lift_the_roots() {
+    let (_dir, read, write, outside) = root_layout();
+    let opts = ServerOptions { restricted: true, ..rooted(&read, &write) };
+    let out = run_with(opts, &[call("core_evidence_export", json!({"path": outside.join("bundle.json")}))]);
+    assert!(outside_refusal(&out).is_some(), "{out:?}");
+}
+
+#[test]
+fn a_relative_path_is_resolved_against_the_working_directory() {
+    let (_dir, read, write, _outside) = root_layout();
+    // The test runs in the crate's folder, which is outside these roots.
+    let out = run_with(rooted(&read, &write), &[call("core_evidence_export", json!({"path": "bundle-from-cwd.json"}))]);
+    assert!(outside_refusal(&out).is_some(), "{out:?}");
+    assert!(!Path::new("bundle-from-cwd.json").exists());
+}
+
+#[test]
+fn a_path_under_a_nested_key_is_checked_too() {
+    let (_dir, read, write, outside) = root_layout();
+    let engine = Arc::new(Engine::new(craft_anything_engine::testing::session()));
+    let registry = engine.registry();
+    let import = registry.get("core_evidence_import").expect("the tool exists");
+    let roots = AutomationRoots::new(std::slice::from_ref(&read), &write).unwrap();
+    let inside_array = json!({"path": [outside.join("a.json")]});
+    assert!(automation::check_arguments(&roots, Some(import), &inside_array).is_err(), "a path in an array under a path key");
+    let inside_object = json!({"options": {"path": outside.join("b.json")}});
+    assert!(automation::check_arguments(&roots, Some(import), &inside_object).is_err(), "a path under an object key");
+    let not_a_path = json!({"note": outside.join("c.json")});
+    assert!(automation::check_arguments(&roots, Some(import), &not_a_path).is_ok(), "a key that doesn't name a path isn't checked");
+}
+
+#[test]
+fn a_deeply_nested_argument_is_refused_rather_than_partly_checked() {
+    let (_dir, read, write, _outside) = root_layout();
+    let engine = Arc::new(Engine::new(craft_anything_engine::testing::session()));
+    let roots = AutomationRoots::new(std::slice::from_ref(&read), &write).unwrap();
+    let mut nested = json!({"path": "/unused"});
+    for _ in 0..40 {
+        nested = json!({"x": nested});
+    }
+    let import = engine.registry().get("core_evidence_import");
+    assert!(automation::check_arguments(&roots, import, &nested).is_err());
+}
+
+#[test]
+fn project_relative_build_paths_are_not_read_against_the_working_directory() {
+    let (_dir, read, write, _outside) = root_layout();
+    let engine = Arc::new(Engine::new(craft_anything_engine::testing::session()));
+    let roots = AutomationRoots::new(std::slice::from_ref(&read), &write).unwrap();
+    let build = engine.registry().get("build_file_read").expect("the tool exists");
+    assert!(automation::check_arguments(&roots, Some(build), &json!({"path": "app/src/main.rs"})).is_ok());
+    assert!(automation::check_arguments(&roots, Some(build), &json!({"path": "/etc/hosts"})).is_err(), "an absolute path is still checked");
+}
+
+/// The tables name real tools and real prefixes; a renamed tool must not leave an exception behind.
+#[test]
+fn the_tables_name_real_tools() {
+    let engine = Arc::new(Engine::new(craft_anything_engine::testing::session()));
+    let (ids, prefixes) = automation::named_tools();
+    for id in ids {
+        assert!(engine.registry().get(id).is_some(), "{id} is named in automation.rs but isn't a tool");
+    }
+    for prefix in prefixes {
+        assert!(engine.registry().all().iter().any(|spec| spec.id.starts_with(prefix)), "no tool starts with {prefix}");
+    }
+}

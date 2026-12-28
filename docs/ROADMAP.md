@@ -2259,8 +2259,9 @@ Owner: open · Status: in progress
 Owner: maintainers · Status: in progress
 - [x] A remote (SSH) builder needs a craft-anything-cli that knows `--deep` and `--clean-room`.
       Every release from 0.1.0 declares both as global flags and applies them in `mcp`, and has
-      `mcp --all-tools`, the only flags a remote tool server gets; a test fails when `mcp_for`
-      gives it another. Claude Code and Codex builds over SSH now check the host has
+      `mcp --all-tools`, and since #833 the automation roots `.` (both flags are required), the only
+      flags a remote tool server gets; a test fails when `mcp_for` gives it another. A remote CLI
+      from before #833 refuses to start. Claude Code and Codex builds over SSH now check the host has
       `craft-anything-cli` before starting, as OpenCode's did — PR #1211; claimed: rmsff, branch
       test/r2.8-remote-cli-flags
 - [ ] A remote builder's `craft-anything-cli` should know `CRAFT_ANYTHING_AGENT` (#1022), which no

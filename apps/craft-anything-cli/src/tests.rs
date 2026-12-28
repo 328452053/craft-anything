@@ -172,7 +172,14 @@ fn sandbox() -> (tempfile::TempDir, crate::Context) {
         config_dir: Some(dir.path().join("config")),
         host: Some(host),
         // Inside the folder of the test and never created, so the program is missing on every computer.
-        mcp_command: Some(vec![dir.path().join("absent/craft-anything-cli").display().to_string(), "mcp".into()]),
+        mcp_command: Some(vec![
+            dir.path().join("absent/craft-anything-cli").display().to_string(),
+            "mcp".into(),
+            "--automation-read-root".into(),
+            dir.path().join("home").display().to_string(),
+            "--automation-write-root".into(),
+            dir.path().join("home").display().to_string(),
+        ]),
         stdin: None,
         // Nothing installed here, whatever this computer has.
         detected: Some(Default::default()),
@@ -345,14 +352,42 @@ fn the_default_context_is_this_computers() {
 }
 
 #[test]
+fn mcp_refuses_to_start_without_both_automation_roots() {
+    let (dir, cx) = sandbox();
+    let cx = crate::Context { process_stdio: true, ..cx };
+    let root = dir.path().display().to_string();
+    let missing = dir.path().join("nope").display().to_string();
+    for args in [
+        vec!["mcp"],
+        vec!["mcp", "--automation-read-root", root.as_str()],
+        vec!["mcp", "--automation-write-root", root.as_str()],
+        vec!["mcp", "--automation-read-root", root.as_str(), "--automation-write-root", root.as_str(), "--automation-write-root", root.as_str()],
+        vec!["mcp", "--automation-read-root", missing.as_str(), "--automation-write-root", root.as_str()],
+        vec!["mcp", "--automation-read-root", root.as_str(), "--automation-write-root", missing.as_str()],
+    ] {
+        let r = invoke_in(&cx, &args);
+        assert_eq!((r.code, r.out.as_str()), (2, ""), "{args:?}: {}", r.err);
+        assert!(r.err.contains("automation"), "{args:?}: {}", r.err);
+    }
+    // A project outside the roots stops the start too, before it is created.
+    let outside = tempfile::tempdir().unwrap();
+    let project = outside.path().join("p.cany").display().to_string();
+    let r = invoke_in(&cx, &["--project", &project, "mcp", "--automation-read-root", &root, "--automation-write-root", &root]);
+    assert_eq!((r.code, r.out.as_str()), (2, ""), "{}", r.err);
+    assert!(!outside.path().join("p.cany").exists(), "nothing is created for a refused start");
+}
+
+#[test]
 fn mcp_refuses_a_bad_shared_target_before_serving() {
     // These checks run before anything is served, so the context owns the process's stdio here.
     let (dir, cx) = sandbox();
     let cx = crate::Context { process_stdio: true, ..cx };
     let inbox = dir.path().join("inbox").display().to_string();
+    let root = dir.path().display().to_string();
+    let roots = ["--automation-read-root", root.as_str(), "--automation-write-root", root.as_str()];
     for (args, needle) in [
-        (vec!["mcp", "--inbox", inbox.as_str(), "--target", "{"], "Invalid shared target: EOF while parsing"),
-        (vec!["mcp", "--target", "{\"x\":1}"], "unknown field `x`"),
+        (vec!["mcp", roots[0], roots[1], roots[2], roots[3], "--inbox", inbox.as_str(), "--target", "{"], "Invalid shared target: EOF while parsing"),
+        (vec!["mcp", roots[0], roots[1], roots[2], roots[3], "--target", "{\"x\":1}"], "unknown field `x`"),
     ] {
         let r = invoke_in(&cx, &args);
         assert_eq!((r.code, r.out.as_str()), (1, ""), "{args:?}");
@@ -560,7 +595,7 @@ fn output_that_cannot_be_written_is_a_failure_except_for_a_closed_pipe() {
 fn mcp_is_refused_by_a_run_that_is_not_the_binarys() {
     // `run` writes to the caller's writers; the process's stdin and stdout belong to the binary.
     let (mut out, mut err) = (Vec::new(), Vec::new());
-    let code = run(["craft-anything-cli", "mcp"], &mut out, &mut err);
+    let code = run(["craft-anything-cli", "mcp", "--automation-read-root", ".", "--automation-write-root", "."], &mut out, &mut err);
     assert_eq!(code, 2, "{}", String::from_utf8_lossy(&err));
     assert!(out.is_empty(), "nothing is served on the caller's writers");
     assert!(String::from_utf8_lossy(&err).contains("craft-anything-cli binary"), "{}", String::from_utf8_lossy(&err));
@@ -633,7 +668,7 @@ fn watcher_failure_is_reported_once_on_the_given_writer() {
 #[test]
 fn mcp_is_refused_over_a_given_input() {
     let (_dir, cx) = sandbox();
-    let r = invoke_in(&with_input(&cx, ""), &["mcp"]);
+    let r = invoke_in(&with_input(&cx, ""), &["mcp", "--automation-read-root", ".", "--automation-write-root", "."]);
     assert_eq!((r.code, r.out.as_str()), (2, ""));
     assert!(r.err.contains("standard input and output"), "{}", r.err);
 }
@@ -682,8 +717,9 @@ fn a_project_that_cannot_be_made_stops_every_command_that_needs_the_engine() {
     std::fs::write(&file, "x").unwrap();
     let project = file.join("project").display().to_string();
     let target = dir.path().join("t.txt").display().to_string();
+    let root = dir.path().display().to_string();
     for args in [
-        vec!["--project", &project, "mcp"],
+        vec!["--project", &project, "mcp", "--automation-read-root", &root, "--automation-write-root", &root],
         vec!["--project", &project, "triage", &target],
         vec!["--project", &project, "report"],
         vec!["--project", &project, "capabilities"],
