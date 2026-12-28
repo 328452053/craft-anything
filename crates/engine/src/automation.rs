@@ -142,8 +142,10 @@ fn resolve(path: &Path) -> Option<PathBuf> {
                     // It exists, a link included: follow it now, so a later `..` pops the target's
                     // parent, not the link's.
                     Ok(_) => resolved = std::fs::canonicalize(&next).ok()?,
-                    // Missing: nothing below it can exist, so the rest of the walk is lexical.
-                    Err(err) if err.kind() == std::io::ErrorKind::NotFound => resolved = next,
+                    // Missing, or below a file: nothing below it can exist, so the rest of the walk
+                    // is lexical. (A project under a file is inside the root by location; making
+                    // it is the engine's error to report, not a root refusal.)
+                    Err(err) if matches!(err.kind(), std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory) => resolved = next,
                     Err(_) => return None,
                 }
             }
