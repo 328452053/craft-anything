@@ -42,8 +42,9 @@ the shell does, when it is typed.
 
 A file path a tool call names that is outside the roots is refused before the tool runs, with
 `reason: outside_automation_root` in the error's details. This holds in restricted mode too. The
-project, the inbox and each shared target are checked when the server starts: the project and the
-inbox must be inside both roots, and each target inside a read root. A path outside them stops the
+project, the inbox and each shared target are checked when the server starts: the project, the
+inbox and the folder holding the inbox (the builder's workspace, which the `build_*` tools confine
+their paths to) must be inside both roots, and each target inside a read root. A path outside them stops the
 start with exit 2. The project and the inbox are checked before anything is created. In Clean room a
 shared target that no longer exists (its folder moved or was removed) is restored from its recorded
 metadata and needs no read root; an existing one is still checked, and Deep mode checks every target.

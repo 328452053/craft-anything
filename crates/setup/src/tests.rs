@@ -351,18 +351,20 @@ fn setup_and_doctor_keep_the_arguments_added_after_mcp() {
     }
 }
 
-/// An entry with only a read root can't start `mcp`: doctor warns about it, and a refresh gives it the
-/// write root from the folder the person already chose, never from home.
+/// An entry with only a read root can't start `mcp`: doctor warns about it, and a refresh is
+/// blocked rather than inferring a write root from the read root. The config is left unchanged
+/// until the person chooses the missing root.
 #[test]
-fn a_read_only_entry_gets_its_write_root_from_its_read_root() {
+fn a_read_only_entry_blocks_the_refresh_instead_of_gaining_a_write_root() {
     let fx = fixture();
     let folder = fx.host.home.join("notes");
     std::fs::create_dir_all(&folder).unwrap();
     let folder = folder.display().to_string();
     let c = clients(&fx.host).into_iter().find(|c| c.id == "claude_code").unwrap();
-    let old: Vec<String> = vec![fx.cli.display().to_string(), "mcp".into(), "--automation-read-root".into(), folder.clone()];
+    let old: Vec<String> = vec![fx.cli.display().to_string(), "mcp".into(), "--automation-read-root".into(), folder];
     let text = std::fs::read_to_string(&c.config).unwrap_or_default();
     std::fs::write(&c.config, config::set_entry(&c, &text, &c.desired_entry(&old)).unwrap()).unwrap();
+    let before_text = read(&c.config);
     let request = DoctorRequest { cli_path: Some(fx.cli.clone()), clients: vec!["claude_code".into()], self_test: false, engines: false, ..Default::default() };
 
     let before = doctor(&fx.host, &request);
@@ -370,15 +372,39 @@ fn a_read_only_entry_gets_its_write_root_from_its_read_root() {
     assert_eq!(check.status, CheckStatus::Warn, "{check:?}");
     assert!(check.message.contains("--automation-write-root"), "{check:?}");
 
-    assert_eq!(apply(&plan(&fx.host, &req(&fx, &["claude_code"])).unwrap()).status, "configured");
-    let entry = config::read_entry(&c, &read(&c.config)).unwrap().unwrap();
-    assert_eq!(
-        clients::entry_command(&entry).unwrap(),
-        vec![fx.cli.display().to_string(), "mcp".into(), "--automation-read-root".into(), folder.clone(), "--automation-write-root".into(), folder],
-        "the write root is the chosen folder"
-    );
-    let after = doctor(&fx.host, &request);
-    assert_eq!(after.checks.iter().find(|x| x.name == "registration:claude_code").unwrap().status, CheckStatus::Ok);
+    let p = plan(&fx.host, &req(&fx, &["claude_code"])).unwrap();
+    let action = p.actions.iter().find(|a| a.client == "claude_code").unwrap();
+    assert_eq!(action.action, ActionKind::Invalid, "{action:?}");
+    assert!(action.reason.as_deref().unwrap_or_default().contains("--automation-write-root"), "{action:?}");
+    assert_ne!(apply(&p).status, "configured");
+    assert_eq!(read(&c.config), before_text, "a blocked refresh writes nothing");
+}
+
+/// An absolute root that isn't an existing folder blocks the refresh even when a retained path is
+/// relative, since the server refuses that root whatever the client's working folder is.
+#[test]
+fn a_missing_absolute_root_blocks_despite_a_relative_inbox() {
+    let fx = fixture();
+    let c = clients(&fx.host).into_iter().find(|c| c.id == "claude_code").unwrap();
+    let old: Vec<String> = vec![
+        fx.cli.display().to_string(),
+        "mcp".into(),
+        "--automation-read-root".into(),
+        fx.host.home.display().to_string(),
+        "--automation-write-root".into(),
+        fx.host.home.join("no-such-folder").display().to_string(),
+        "--inbox".into(),
+        "relative-inbox".into(),
+    ];
+    let text = std::fs::read_to_string(&c.config).unwrap_or_default();
+    std::fs::write(&c.config, config::set_entry(&c, &text, &c.desired_entry(&old)).unwrap()).unwrap();
+    let before_text = read(&c.config);
+
+    let p = plan(&fx.host, &req(&fx, &["claude_code"])).unwrap();
+    let action = p.actions.iter().find(|a| a.client == "claude_code").unwrap();
+    assert_eq!(action.action, ActionKind::Invalid, "{action:?}");
+    assert!(action.reason.as_deref().unwrap_or_default().contains("not an existing folder"), "{action:?}");
+    assert_eq!(read(&c.config), before_text, "a blocked refresh writes nothing");
 }
 
 /// A rootless entry with a `--inbox` outside the home folder: a refresh would give it home roots that

@@ -321,11 +321,12 @@ fn flag_values(args: &[String], flag: &str) -> Vec<String> {
 
 /// The command an entry of ours should hold when `command` is registered again. The arguments the
 /// person added after `mcp` (`--all-tools`, `--restricted`) stay, unless `command` brings its own.
-/// Automation roots: an entry that already has both of the person's roots keeps them, and is never
-/// widened with `command`'s roots. An entry with only one kind takes the missing one from the folder
-/// the person already chose (a read root for a missing write root, and the write root for a missing
-/// read root), never the home folder. An entry with none (registered before roots were required)
-/// takes `command`'s. A `command` with arguments of its own (other than roots) is used as it is.
+/// Automation roots: an entry that already has the person's roots keeps them as they are, and is
+/// never widened with `command`'s roots. An entry with only one kind stays incomplete: setup does
+/// not infer a write root from a read root, or the other way, and [`command_start_problem`] blocks
+/// the refresh until the person chooses the missing root. An entry with none (registered before
+/// roots were required) takes `command`'s. A `command` with arguments of its own (other than
+/// roots) is used as it is.
 pub fn command_keeping_args(command: &[String], existing: &serde_json::Value) -> Vec<String> {
     let Some((program, args)) = command.split_first() else { return command.to_vec() };
     let (own, command_roots) = split_roots(args);
@@ -334,13 +335,8 @@ pub fn command_keeping_args(command: &[String], existing: &serde_json::Value) ->
     }
     let existing_args = entry_command(existing).unwrap_or_default();
     let (existing_own, mut roots) = split_roots(existing_args.get(1..).unwrap_or_default());
-    let reads = flag_values(&roots, READ_ROOT_FLAG);
-    let writes = flag_values(&roots, WRITE_ROOT_FLAG);
-    match (reads.first(), writes.first()) {
-        (Some(_), Some(_)) => {}
-        (Some(read), None) => roots.extend([WRITE_ROOT_FLAG.to_string(), read.clone()]),
-        (None, Some(write)) => roots.extend([READ_ROOT_FLAG.to_string(), write.clone()]),
-        (None, None) => roots = command_roots,
+    if roots.is_empty() {
+        roots = command_roots;
     }
     let mut kept = vec![program.clone(), "mcp".to_string()];
     kept.extend(roots);
@@ -350,8 +346,10 @@ pub fn command_keeping_args(command: &[String], existing: &serde_json::Value) ->
 
 /// Why `command` (a program, then `mcp` and its arguments) would not start `mcp`, or `None` when it
 /// would, or when it isn't an `mcp` command. The server needs a read root and a write root, each an
-/// existing folder, and a `--inbox` or `--project` inside both. Containment is only checked when every
-/// path is absolute: a relative one is resolved in the client's working folder, which setup can't see.
+/// existing folder, and a `--inbox` (with the folder holding it, the builder's workspace) or
+/// `--project` inside both. An absolute root is checked as an existing folder whatever else the
+/// command holds. Containment is only checked when every path is absolute: a relative one is
+/// resolved in the client's working folder, which setup can't see.
 pub fn command_start_problem(command: &[String]) -> Option<String> {
     if command.get(1).is_none_or(|arg| arg != "mcp") {
         return None;
@@ -368,7 +366,19 @@ pub fn command_start_problem(command: &[String]) -> Option<String> {
     if writes.len() > 1 {
         return Some(format!("it has more than one {WRITE_ROOT_FLAG}"));
     }
-    let retained: Vec<(&str, String)> = ["--inbox", "--project"].iter().flat_map(|flag| flag_values(args, flag).into_iter().map(move |v| (*flag, v))).collect();
+    // An absolute root that isn't an existing folder refuses the start whatever the retained paths
+    // look like, so it is checked before any relative path defers the containment check.
+    for (flag, root) in reads.iter().map(|r| (READ_ROOT_FLAG, r)).chain(writes.iter().map(|w| (WRITE_ROOT_FLAG, w))) {
+        if Path::new(root).is_absolute() && !Path::new(root).is_dir() {
+            return Some(format!("{flag} {root} is not an existing folder"));
+        }
+    }
+    let mut retained: Vec<(&str, String)> =
+        ["--inbox", "--project"].iter().flat_map(|flag| flag_values(args, flag).into_iter().map(move |v| (*flag, v))).collect();
+    // The builder's workspace is the folder holding the inbox, so it must be inside the roots too.
+    let inbox_parents: Vec<String> =
+        flag_values(args, "--inbox").iter().filter_map(|inbox| Path::new(inbox).parent().map(|p| p.display().to_string())).collect();
+    retained.extend(inbox_parents.into_iter().map(|parent| ("the folder holding --inbox", parent)));
     let all_absolute = reads.iter().chain(&writes).chain(retained.iter().map(|(_, v)| v)).all(|p| Path::new(p).is_absolute());
     if !all_absolute {
         return None;

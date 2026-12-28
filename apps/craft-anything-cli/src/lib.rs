@@ -499,6 +499,15 @@ fn check_mcp_paths(roots: &craft_anything_engine::automation::AutomationRoots, p
     if let Some(p) = inbox.filter(|p| !both(p)) {
         return Err(format!("--inbox {} must be inside both --automation-read-root and --automation-write-root", p.display()));
     }
+    // The builder's workspace is the inbox's parent, and the `build_*` tools confine their paths
+    // to that workspace rather than naming them at the MCP boundary. The parent must therefore be
+    // inside both roots too, or a build could read and write outside them through its workspace.
+    if let Some(parent) = inbox.and_then(Path::parent).filter(|p| !both(p)) {
+        return Err(format!(
+            "the folder holding --inbox, {}, is the builder's workspace and must be inside both --automation-read-root and --automation-write-root",
+            parent.display()
+        ));
+    }
     Ok(())
 }
 

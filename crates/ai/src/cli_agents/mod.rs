@@ -528,7 +528,8 @@ fn automation_folders(spec: &CliSpec, project: Option<&Path>, inbox: Option<&Pat
         .rev()
         .take(128)
         .filter_map(|t| std::fs::canonicalize(&t.path).ok())
-        .filter_map(|resolved| resolved.parent().map(Path::to_path_buf))
+        // A directory target's folder is itself (a filesystem root has no parent to take).
+        .filter_map(|resolved| if resolved.is_dir() { Some(resolved) } else { resolved.parent().map(Path::to_path_buf) })
         .collect();
     let mut read_roots: Vec<PathBuf> = Vec::new();
     for folder in [Some(write_root.as_path()), builder_project, project, inbox, spec.project.as_deref()]

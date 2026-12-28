@@ -93,8 +93,8 @@ const KEY_ACCESS: &[(&str, &str, Direction)] = &[
 /// A `build_*` tool reads its paths relative to the project (`build_file_read` takes `app/src/main.rs`),
 /// and it also takes a root-style absolute spelling of the same thing (`/app/src/main.rs`). Its
 /// `in_project` remap resolves either one inside the project, and refuses anything that lands
-/// outside it (`/etc/hosts` included). The project and its inbox are startup-checked inside the
-/// roots, so a path the tool accepts is inside the roots transitively. Checking the absolute
+/// outside it (`/etc/hosts` included). The project, its inbox and the inbox's parent (the builder's workspace) are
+/// startup-checked inside the roots, so a path the tool accepts is inside the roots transitively. Checking the absolute
 /// spelling here would refuse a valid root-style path, which is why these tools are exempt.
 const PROJECT_CONFINED_PREFIXES: &[&str] = &["build_"];
 

@@ -375,6 +375,14 @@ fn mcp_refuses_to_start_without_both_automation_roots() {
     let r = invoke_in(&cx, &["--project", &project, "mcp", "--automation-read-root", &root, "--automation-write-root", &root]);
     assert_eq!((r.code, r.out.as_str()), (2, ""), "{}", r.err);
     assert!(!outside.path().join("p.cany").exists(), "nothing is created for a refused start");
+    // Roots that hold only the inbox still refuse: the builder's workspace is the inbox's parent,
+    // and the `build_*` tools work there.
+    let inbox = dir.path().join("inbox");
+    std::fs::create_dir_all(&inbox).unwrap();
+    let inbox = inbox.display().to_string();
+    let r = invoke_in(&cx, &["mcp", "--automation-read-root", &inbox, "--automation-write-root", &inbox, "--inbox", &inbox]);
+    assert_eq!((r.code, r.out.as_str()), (2, ""), "{}", r.err);
+    assert!(r.err.contains("workspace"), "{}", r.err);
 }
 
 #[test]

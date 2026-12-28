@@ -7,8 +7,10 @@
 //!
 //! Resolution: a relative path is resolved against the server process's working directory, then
 //! walked one component at a time from the canonical drive or `/` root. Each component that exists
-//! is canonicalized as it is pushed, so a symlink or junction is followed before any `..` after it
-//! pops; a `..` therefore leaves a root exactly when the OS would. A component that doesn't exist
+//! is canonicalized as it is pushed, so on Unix a symlink or junction is followed before any `..`
+//! after it pops. Windows takes `..` off the path text before following any link, so there the
+//! `..` components are folded textually first. Either way a `..` leaves a root exactly when the
+//! OS would. A component that doesn't exist
 //! yet (a write target) is pushed lexically, since nothing below it can exist. A dangling link counts
 //! as existing and, failing to canonicalize, is refused. So `new/../escape/out.md` is judged by
 //! where `escape` points, and a symlink that stays inside a root is allowed. The comparison is
@@ -102,7 +104,22 @@ fn canonical_folder(path: &Path, flag: &str) -> Result<PathBuf, ToolError> {
 /// unreadable part), so the check fails closed.
 fn resolve(path: &Path) -> Option<PathBuf> {
     let absolute = if path.is_absolute() { path.to_path_buf() } else { std::env::current_dir().ok()?.join(path) };
-    let mut parts = absolute.components().peekable();
+    // Windows removes `..` from the path text before it follows any link, so `root\link\..\..\x`
+    // is opened beside `root`, not beside the link's target. Fold `..` textually there first; on
+    // Unix the walk below follows the link before the `..` pops, as the OS does.
+    let mut components: Vec<Component<'_>> = Vec::new();
+    for part in absolute.components() {
+        match part {
+            Component::ParentDir if cfg!(windows) => {
+                if matches!(components.last(), Some(Component::Normal(_))) {
+                    components.pop();
+                }
+            }
+            Component::CurDir if cfg!(windows) => {}
+            part => components.push(part),
+        }
+    }
+    let mut parts = components.into_iter().peekable();
     // The drive prefix and root are the anchor: canonicalize it once, before any walking.
     let mut anchor = PathBuf::new();
     while let Some(&part) = parts.peek() {
@@ -254,6 +271,23 @@ mod tests {
             !roots.contains(Access::Write, &root.join("dangling").join("out.md")),
             "a write through a link the OS would follow outside the root is refused"
         );
+    }
+
+    /// Windows folds `..` in the path text before following a junction, so
+    /// `root\\link\\..\\..\\secret.txt` opens beside `root`, even though the link points two
+    /// folders below it. The check must refuse it; following the link first would admit it.
+    #[cfg(windows)]
+    #[test]
+    fn windows_dot_dot_is_folded_before_a_junction_is_followed() {
+        let (_dir, root, sibling) = layout();
+        std::fs::create_dir_all(root.join("a").join("b")).unwrap();
+        std::fs::write(sibling.join("secret.txt"), b"x").unwrap();
+        let made = std::process::Command::new("cmd").args(["/D", "/C", "mklink", "/J"]).arg(root.join("link")).arg(root.join("a").join("b")).output().unwrap();
+        assert!(made.status.success(), "mklink /J: {}", String::from_utf8_lossy(&made.stderr));
+        let roots = AutomationRoots::new(std::slice::from_ref(&root), &root).unwrap();
+        let escape = root.join("link").join("..").join("..").join("root2").join("secret.txt");
+        assert!(!roots.contains(Access::Read, &escape), "Windows opens this beside the root: {escape:?}");
+        assert!(roots.contains(Access::Read, &root.join("link").join("..").join("inside.txt")), "one `..` stays inside");
     }
 
     #[cfg(unix)]
