@@ -3463,7 +3463,7 @@ mod tests {
         spec.targets = vec![TargetContext { path: shared.join("target.bin"), sha256: "0".repeat(64), kind: TargetKind::Elf, raw: None }];
         let m = mcp_for(&spec, false);
         let values = |flag: &str| -> Vec<PathBuf> { m.args.windows(2).filter(|w| w[0] == flag).map(|w| PathBuf::from(&w[1])).collect() };
-        assert_eq!(values("--automation-write-root"), [ws.clone()], "{:?}", m.args);
+        assert_eq!(values("--automation-write-root"), vec![ws.clone()], "{:?}", m.args);
         let reads = values("--automation-read-root");
         for folder in [&ws, &investigation, &app, &shared] {
             assert!(reads.contains(folder), "{folder:?} is a read root: {reads:?}");

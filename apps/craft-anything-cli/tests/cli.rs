@@ -280,7 +280,7 @@ fn the_cli_inside_an_agent_stays_in_its_runs_clean_room() {
         .iter()
         .map(|message| format!("{message}\n"))
         .collect::<String>();
-        let roots = file.parent().unwrap().display().to_string();
+        let roots = std::path::Path::new(file).parent().unwrap().display().to_string();
         let out = run(agent, &["mcp", "--deep", "--automation-read-root", &roots, "--automation-write-root", &roots], input.as_bytes());
         let messages: Vec<Value> = out.stdout_text().lines().filter_map(|line| serde_json::from_str(line).ok()).collect();
         let answer = messages.iter().find(|m| m["id"] == 2).unwrap_or_else(|| panic!("{agent:?}: no answer: {}", out.stderr_text()));
