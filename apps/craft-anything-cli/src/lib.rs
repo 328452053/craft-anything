@@ -511,11 +511,23 @@ fn check_mcp_paths(roots: &craft_anything_engine::automation::AutomationRoots, p
     Ok(())
 }
 
+/// Whether this run is Clean room, worked out the way [`make_engine_in`] will: the mode a coding
+/// agent's run was started in, else `--deep`/`--clean-room`, else Settings. Worked out before the
+/// engine exists so a refused start creates no project.
+fn effective_clean_room(context: &Context, deep_for_run: Option<bool>) -> bool {
+    let settings = match &context.config_dir {
+        Some(dir) => Settings::load_from(&dir.join("config.toml")),
+        None => Settings::load(),
+    };
+    let agent_env = std::env::var_os(craft_anything_engine::AGENT_ENV);
+    !craft_anything_engine::cli_run_mode(agent_env.as_deref(), deep_for_run).deep_for_run.unwrap_or(settings.deep_mode)
+}
+
 /// Each shared target `mcp` restores must be inside a read root. Clean room restores a target from
 /// its metadata and reads no file (`TargetContext::open(true)`), so a target whose path no longer
 /// exists (its folder moved or was removed) needs no read root to be restored. A target that exists
-/// is checked as before, in Clean room too, and Deep mode checks every target. Runs after the engine
-/// is created, since Clean room is the engine's mode, and before the targets are restored.
+/// is checked as before, in Clean room too, and Deep mode checks every target. Runs before the
+/// engine is created, so a refused start creates no project.
 fn check_mcp_targets(
     roots: &craft_anything_engine::automation::AutomationRoots,
     targets: &[craft_anything_engine::target::TargetContext],
@@ -755,6 +767,9 @@ fn dispatch(io: &mut Io<'_>, cli: Cli) -> i32 {
             if let Err(message) = check_mcp_paths(&roots, cli.project.as_deref(), inbox.as_deref()) {
                 return usage(io, UsageError::Automation(message));
             }
+            if let Err(message) = check_mcp_targets(&roots, &targets, effective_clean_room(&cli.context, cli.deep_for_run())) {
+                return usage(io, UsageError::Automation(message));
+            }
             let engine = match make_engine_in(&cli.context, cli.project.as_deref(), cli.deep_for_run()) {
                 Ok(e) => e,
                 Err(e) => {
@@ -762,9 +777,6 @@ fn dispatch(io: &mut Io<'_>, cli: Cli) -> i32 {
                     return 1;
                 }
             };
-            if let Err(message) = check_mcp_targets(&roots, &targets, engine.session().clean_room()) {
-                return usage(io, UsageError::Automation(message));
-            }
             if let Some(dir) = inbox {
                 // Store the inbox by its resolved parent, so the builder's workspace stays the folder
                 // startup checked inside the roots even if a link on the given path is later
