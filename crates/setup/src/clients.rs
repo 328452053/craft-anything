@@ -270,7 +270,9 @@ pub fn entry_command(entry: &serde_json::Value) -> Option<Vec<String>> {
 }
 
 /// The automation root flags `mcp` takes (rule 18): a read folder (repeatable) and the write folder.
-const ROOT_FLAGS: &[&str] = &["--automation-read-root", "--automation-write-root"];
+const READ_ROOT_FLAG: &str = "--automation-read-root";
+const WRITE_ROOT_FLAG: &str = "--automation-write-root";
+const ROOT_FLAGS: &[&str] = &[READ_ROOT_FLAG, WRITE_ROOT_FLAG];
 
 /// The registration for `program`: `mcp` with both automation roots set to `home`. Setup registers
 /// for the person's own coding agent, which already runs as them, so the home folder bounds it to
@@ -303,11 +305,27 @@ fn split_roots(args: &[String]) -> (Vec<String>, Vec<String>) {
     (rest, roots)
 }
 
+/// The values of `flag` in `args`, in either `--flag value` or `--flag=value` form, in their order.
+fn flag_values(args: &[String], flag: &str) -> Vec<String> {
+    let mut values = Vec::new();
+    let mut it = args.iter();
+    while let Some(arg) = it.next() {
+        if arg == flag {
+            values.extend(it.next().cloned());
+        } else if let Some(value) = arg.strip_prefix(flag).and_then(|tail| tail.strip_prefix('=')) {
+            values.push(value.to_string());
+        }
+    }
+    values
+}
+
 /// The command an entry of ours should hold when `command` is registered again. The arguments the
 /// person added after `mcp` (`--all-tools`, `--restricted`) stay, unless `command` brings its own.
-/// Automation roots: an entry that already has the person's roots keeps them, and is never widened
-/// with `command`'s roots; an entry with none (registered before roots were required) takes
-/// `command`'s. A `command` with arguments of its own (other than roots) is used as it is.
+/// Automation roots: an entry that already has both of the person's roots keeps them, and is never
+/// widened with `command`'s roots. An entry with only one kind takes the missing one from the folder
+/// the person already chose (a read root for a missing write root, and the write root for a missing
+/// read root), never the home folder. An entry with none (registered before roots were required)
+/// takes `command`'s. A `command` with arguments of its own (other than roots) is used as it is.
 pub fn command_keeping_args(command: &[String], existing: &serde_json::Value) -> Vec<String> {
     let Some((program, args)) = command.split_first() else { return command.to_vec() };
     let (own, command_roots) = split_roots(args);
@@ -315,12 +333,56 @@ pub fn command_keeping_args(command: &[String], existing: &serde_json::Value) ->
         return command.to_vec();
     }
     let existing_args = entry_command(existing).unwrap_or_default();
-    let (existing_own, existing_roots) = split_roots(existing_args.get(1..).unwrap_or_default());
-    let roots = if existing_roots.is_empty() { command_roots } else { existing_roots };
+    let (existing_own, mut roots) = split_roots(existing_args.get(1..).unwrap_or_default());
+    let reads = flag_values(&roots, READ_ROOT_FLAG);
+    let writes = flag_values(&roots, WRITE_ROOT_FLAG);
+    match (reads.first(), writes.first()) {
+        (Some(_), Some(_)) => {}
+        (Some(read), None) => roots.extend([WRITE_ROOT_FLAG.to_string(), read.clone()]),
+        (None, Some(write)) => roots.extend([READ_ROOT_FLAG.to_string(), write.clone()]),
+        (None, None) => roots = command_roots,
+    }
     let mut kept = vec![program.clone(), "mcp".to_string()];
     kept.extend(roots);
     kept.extend(existing_own.into_iter().skip(1));
     kept
+}
+
+/// Why `command` (a program, then `mcp` and its arguments) would not start `mcp`, or `None` when it
+/// would, or when it isn't an `mcp` command. The server needs a read root and a write root, each an
+/// existing folder, and a `--inbox` or `--project` inside both. Containment is only checked when every
+/// path is absolute: a relative one is resolved in the client's working folder, which setup can't see.
+pub fn command_start_problem(command: &[String]) -> Option<String> {
+    if command.get(1).is_none_or(|arg| arg != "mcp") {
+        return None;
+    }
+    let args = &command[2..];
+    let reads = flag_values(args, READ_ROOT_FLAG);
+    let writes = flag_values(args, WRITE_ROOT_FLAG);
+    if reads.is_empty() {
+        return Some(format!("it has no {READ_ROOT_FLAG}"));
+    }
+    if writes.is_empty() {
+        return Some(format!("it has no {WRITE_ROOT_FLAG}"));
+    }
+    if writes.len() > 1 {
+        return Some(format!("it has more than one {WRITE_ROOT_FLAG}"));
+    }
+    let retained: Vec<(&str, String)> = ["--inbox", "--project"].iter().flat_map(|flag| flag_values(args, flag).into_iter().map(move |v| (*flag, v))).collect();
+    let all_absolute = reads.iter().chain(&writes).chain(retained.iter().map(|(_, v)| v)).all(|p| Path::new(p).is_absolute());
+    if !all_absolute {
+        return None;
+    }
+    let read_roots: Vec<PathBuf> = reads.iter().map(PathBuf::from).collect();
+    let roots = match craft_anything_engine::automation::AutomationRoots::new(&read_roots, Path::new(&writes[0])) {
+        Ok(roots) => roots,
+        Err(error) => return Some(error.message),
+    };
+    use craft_anything_engine::automation::Access;
+    retained.iter().find_map(|(flag, path)| {
+        let inside = roots.contains(Access::Read, Path::new(path)) && roots.contains(Access::Write, Path::new(path));
+        (!inside).then(|| format!("{flag} {path} is not inside both {READ_ROOT_FLAG} and {WRITE_ROOT_FLAG}; choose roots that contain it"))
+    })
 }
 
 /// True when an entry launches our own CLI's MCP server (so we may update or remove it).

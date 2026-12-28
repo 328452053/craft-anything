@@ -5,11 +5,14 @@
 //! (the MCP server does that, in its own boundary): a read needs a read root, a write needs the write
 //! root, and the two are independent.
 //!
-//! Resolution: a relative path is resolved against the server process's working directory. The
-//! longest existing part of a path is canonicalized, so a `..` or a symlink or junction that leaves
-//! a root is refused, while a symlink that stays inside one is allowed. A part that doesn't exist yet
-//! (a write target) is normalized lexically after that part, which cannot contain a link. The
-//! comparison is between canonical paths, component by component, so `root2` is never inside `root`.
+//! Resolution: a relative path is resolved against the server process's working directory, then
+//! walked one component at a time from the canonical drive or `/` root. Each component that exists
+//! is canonicalized as it is pushed, so a symlink or junction is followed before any `..` after it
+//! pops; a `..` therefore leaves a root exactly when the OS would. A component that doesn't exist
+//! yet (a write target) is pushed lexically, since nothing below it can exist. A dangling link counts
+//! as existing and, failing to canonicalize, is refused. So `new/../escape/out.md` is judged by
+//! where `escape` points, and a symlink that stays inside a root is allowed. The comparison is
+//! between canonical paths, component by component, so `root2` is never inside `root`.
 //! Tools don't expand `~`, so a path starting with `~/` is a relative name here, as it is there.
 //!
 //! Unresolvable paths are refused: the check fails closed.
@@ -93,31 +96,44 @@ fn canonical_folder(path: &Path, flag: &str) -> Result<PathBuf, ToolError> {
     }
 }
 
-/// `path` made absolute and resolved as the OS would resolve it, for a part that exists; the rest
-/// normalized lexically. `None` when that can't be worked out.
+/// `path` made absolute and resolved as the OS would resolve it: an iterative walk from the canonical
+/// root, canonicalizing each component that exists before a later `..` can pop it, and pushing a
+/// missing component lexically. `None` when a component can't be canonicalized (a dangling link, an
+/// unreadable part), so the check fails closed.
 fn resolve(path: &Path) -> Option<PathBuf> {
     let absolute = if path.is_absolute() { path.to_path_buf() } else { std::env::current_dir().ok()?.join(path) };
-    let parts: Vec<Component<'_>> = absolute.components().collect();
-    // The longest leading part that exists: the OS resolves it (links and `..` included).
-    for keep in (1..=parts.len()).rev() {
-        let prefix: PathBuf = parts[..keep].iter().collect();
-        let Ok(canon) = std::fs::canonicalize(&prefix) else { continue };
-        let mut resolved = canon;
-        // What follows doesn't exist, so it holds no link: `..` just steps up, as it would once
-        // the folder existed.
-        for part in &parts[keep..] {
-            match part {
-                Component::Normal(name) => resolved.push(name),
-                Component::ParentDir => {
-                    resolved.pop();
-                }
-                Component::CurDir => {}
-                Component::RootDir | Component::Prefix(_) => return None,
-            }
+    let mut parts = absolute.components().peekable();
+    // The drive prefix and root are the anchor: canonicalize it once, before any walking.
+    let mut anchor = PathBuf::new();
+    while let Some(&part) = parts.peek() {
+        if !matches!(part, Component::Prefix(_) | Component::RootDir) {
+            break;
         }
-        return Some(resolved);
+        anchor.push(part.as_os_str());
+        parts.next();
     }
-    None
+    let mut resolved = std::fs::canonicalize(&anchor).ok()?;
+    for part in parts {
+        match part {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                resolved.pop();
+            }
+            Component::Normal(name) => {
+                let next = resolved.join(name);
+                match std::fs::symlink_metadata(&next) {
+                    // It exists, a link included: follow it now, so a later `..` pops the target's
+                    // parent, not the link's.
+                    Ok(_) => resolved = std::fs::canonicalize(&next).ok()?,
+                    // Missing: nothing below it can exist, so the rest of the walk is lexical.
+                    Err(err) if err.kind() == std::io::ErrorKind::NotFound => resolved = next,
+                    Err(_) => return None,
+                }
+            }
+            Component::RootDir | Component::Prefix(_) => return None,
+        }
+    }
+    Some(resolved)
 }
 
 #[cfg(test)]
@@ -210,6 +226,34 @@ mod tests {
         assert!(!roots.contains(Access::Read, &root.join("escape.txt")), "a link to a file outside is outside");
         assert!(!roots.contains(Access::Write, &root.join("escape.txt")));
         assert!(roots.contains(Access::Read, &root.join("inner")), "a link that stays inside is inside");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_dot_dot_after_a_missing_part_cannot_step_out_through_a_link() {
+        let (_dir, root, sibling) = layout();
+        std::os::unix::fs::symlink(&sibling, root.join("escape")).unwrap();
+        let roots = AutomationRoots::new(std::slice::from_ref(&root), &root).unwrap();
+        assert!(
+            !roots.contains(Access::Write, &root.join("new").join("..").join("escape").join("out.md")),
+            "`..` after a missing folder returns to the root, then the link is followed out of it"
+        );
+        assert!(
+            roots.contains(Access::Write, &root.join("missing").join("..").join("file.txt")),
+            "a `..` that re-enters the root and names a path inside it stays allowed"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_dangling_link_that_points_outside_is_refused() {
+        let (_dir, root, sibling) = layout();
+        std::os::unix::fs::symlink(sibling.join("not-yet.md"), root.join("dangling")).unwrap();
+        let roots = AutomationRoots::new(std::slice::from_ref(&root), &root).unwrap();
+        assert!(
+            !roots.contains(Access::Write, &root.join("dangling").join("out.md")),
+            "a write through a link the OS would follow outside the root is refused"
+        );
     }
 
     #[cfg(unix)]

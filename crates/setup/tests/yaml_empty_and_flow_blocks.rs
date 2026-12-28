@@ -251,7 +251,7 @@ fn hermes_setup_works_with_spaced_braces_and_refuses_multiline_flow_entry() {
     host.env.insert("HERMES_HOME".into(), hermes_dir.display().to_string());
     let cli = dir.path().join("craft-anything-cli");
     std::fs::write(&cli, "").unwrap();
-    let cmd = vec![cli.display().to_string(), "mcp".into()];
+    let cmd = clients::mcp_command(cli.display().to_string(), dir.path());
 
     let req = PlanRequest { clients: vec!["hermes".into()], all_detected: false, command: cmd, include_skill: false };
     let p = plan(&host, &req).unwrap();

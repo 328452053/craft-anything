@@ -1089,7 +1089,47 @@ fn project_relative_build_paths_are_not_read_against_the_working_directory() {
     let roots = AutomationRoots::new(std::slice::from_ref(&read), &write).unwrap();
     let build = engine.registry().get("build_file_read").expect("the tool exists");
     assert!(automation::check_arguments(&roots, Some(build), &json!({"path": "app/src/main.rs"})).is_ok());
-    assert!(automation::check_arguments(&roots, Some(build), &json!({"path": "/etc/hosts"})).is_err(), "an absolute path is still checked");
+    // The tool's own project confinement refuses `/etc/hosts`; the boundary no longer does, since
+    // a root-style `/app/...` spelling is valid and the boundary can't tell the two apart.
+    assert!(automation::check_arguments(&roots, Some(build), &json!({"path": "/etc/hosts"})).is_ok(), "left to the tool's project check");
+}
+
+#[test]
+fn a_root_style_build_path_is_not_refused_at_the_boundary() {
+    let (_dir, read, write, _outside) = root_layout();
+    let engine = Arc::new(Engine::new(craft_anything_engine::testing::session()));
+    let roots = AutomationRoots::new(std::slice::from_ref(&read), &write).unwrap();
+    let build = engine.registry().get("build_file_read").expect("the tool exists");
+    assert!(
+        automation::check_arguments(&roots, Some(build), &json!({"path": "/app/src/main.rs"})).is_ok(),
+        "`/app/src/main.rs` means `app/src/main.rs` in the project, which the tool confines itself"
+    );
+}
+
+#[test]
+fn inline_frida_script_text_is_not_checked_as_a_path() {
+    let (_dir, read, write, outside) = root_layout();
+    let engine = Arc::new(Engine::new(craft_anything_engine::testing::session()));
+    let roots = AutomationRoots::new(std::slice::from_ref(&read), &write).unwrap();
+    let run = engine.registry().get("frida_script_run").expect("the tool exists");
+    let inline = json!({"session_id": "s", "source_kind": "inline", "source": "// log the open call\nconsole.log('hi');"});
+    assert!(automation::check_arguments(&roots, Some(run), &inline).is_ok(), "script text that starts with // is not a path");
+    let file = json!({"session_id": "s", "source_kind": "file", "source_path": outside.join("hook.js")});
+    assert!(automation::check_arguments(&roots, Some(run), &file).is_err(), "a script file outside the roots is still refused");
+}
+
+#[test]
+fn an_evidence_id_in_source_is_not_checked_as_a_path() {
+    let (_dir, read, write, _outside) = root_layout();
+    let engine = Arc::new(Engine::new(craft_anything_engine::testing::session()));
+    let roots = AutomationRoots::new(std::slice::from_ref(&read), &write).unwrap();
+    let compare = engine.registry().get("js_source_bundle_compare").expect("the tool exists");
+    let evidence = format!("ev_{}", "a".repeat(64));
+    assert!(automation::check_arguments(&roots, Some(compare), &json!({"source": evidence})).is_ok(), "an evidence id is not a file");
+    assert!(
+        automation::check_arguments(&roots, Some(compare), &json!({"source": "relative/file.js"})).is_err(),
+        "a relative source path is checked against the working directory"
+    );
 }
 
 /// The tables name real tools and real prefixes; a renamed tool must not leave an exception behind.

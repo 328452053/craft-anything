@@ -395,6 +395,34 @@ fn mcp_refuses_a_bad_shared_target_before_serving() {
     }
 }
 
+/// A shared target that has gone missing is restored in Clean room from its metadata, so it needs no
+/// read root; in Deep mode it must be inside one, as before. An existing target outside the roots is
+/// refused in both modes. The server's startup can't be driven to here in this harness (it serves
+/// stdin), so this checks the function directly.
+#[test]
+fn a_missing_shared_target_needs_no_root_only_in_clean_room() {
+    use craft_anything_engine::TargetKind;
+    use craft_anything_engine::automation::AutomationRoots;
+    use craft_anything_engine::target::TargetContext;
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().join("root");
+    let outside = dir.path().join("outside");
+    for folder in [&root, &outside] {
+        std::fs::create_dir_all(folder).unwrap();
+    }
+    let roots = AutomationRoots::new(std::slice::from_ref(&root), &root).unwrap();
+    let target = |path: std::path::PathBuf| TargetContext { path, sha256: "0".repeat(64), kind: TargetKind::Elf, raw: None };
+    let gone = outside.join("gone.bin");
+    assert!(super::check_mcp_targets(&roots, &[target(gone.clone())], true).is_ok(), "clean room: a missing target is restored from its metadata");
+    assert!(super::check_mcp_targets(&roots, &[target(gone)], false).is_err(), "deep mode: the target must be inside a root");
+    let there = outside.join("there.bin");
+    std::fs::write(&there, b"x").unwrap();
+    assert!(super::check_mcp_targets(&roots, &[target(there)], true).is_err(), "an existing target outside the roots is refused in clean room too");
+    let inside = root.join("ok.bin");
+    std::fs::write(&inside, b"x").unwrap();
+    assert!(super::check_mcp_targets(&roots, &[target(inside)], false).is_ok(), "an existing target inside is allowed");
+}
+
 #[test]
 fn triage_and_report_open_a_target_only_when_deep() {
     let (dir, cx) = sandbox();

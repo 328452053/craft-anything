@@ -11,7 +11,7 @@ fn test_host(dir: &std::path::Path) -> (Host, Vec<String>) {
     let cli = dir.join("bin").join("craft-anything-cli");
     std::fs::create_dir_all(cli.parent().expect("bin parent")).expect("create bin dir");
     std::fs::write(&cli, "#!/bin/sh\n").expect("write dummy cli");
-    (host, vec![cli.display().to_string(), "mcp".into()])
+    (host, clients::mcp_command(cli.display().to_string(), dir))
 }
 
 /// `text` with `path` replaced, so wording checks can't match words in the temp folder's path.

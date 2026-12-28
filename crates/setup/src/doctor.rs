@@ -1,7 +1,7 @@
 //! `doctor`: read-only health checks for the install, app registrations, skills, engines and the
 //! MCP server itself.
 
-use crate::clients::{Format, Host, clients, command_keeping_args, entry_command, is_owned_entry, mcp_args, mcp_command};
+use crate::clients::{Format, Host, clients, command_keeping_args, command_start_problem, entry_command, is_owned_entry, mcp_args, mcp_command};
 use crate::config;
 use crate::skill::{self, SkillState};
 use serde::{Deserialize, Serialize};
@@ -157,6 +157,12 @@ pub fn doctor(host: &Host, req: &DoctorRequest) -> DoctorReport {
                         .fix(format!("Remove {setting} from the craft-anything entry in {}{then}.", c.config.display()))
                 } else if !program_ok {
                     Check::new(name, CheckStatus::Fail, format!("{} points to a craft-anything-cli that no longer exists.", c.display)).fix(setup_cmd)
+                } else if let Some(problem) = entry_command(&e).and_then(|cmd| command_start_problem(&cmd)) {
+                    // The entry itself can't start, so it is reported whether or not it matches what setup would write.
+                    Check::new(name, CheckStatus::Warn, format!("{}'s Craft Anything entry can't start: {problem}.", c.display)).fix(format!(
+                        "Edit the craft-anything entry's roots in {}, or run {setup_cmd} after choosing roots that contain the retained paths.",
+                        c.config.display()
+                    ))
                 } else if desired.as_ref().is_some_and(|d| c.entry_is_current(&e, d)) {
                     Check::new(name, CheckStatus::Ok, format!("{} is connected.", c.display))
                 } else {

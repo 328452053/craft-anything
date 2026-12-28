@@ -507,10 +507,10 @@ fn automation_root_args(read_roots: &[PathBuf], write_root: &Path) -> Vec<String
 /// The folders a local run's MCP server may read and write. The write root is the folder the run
 /// writes into: for a builder, the folder that holds its investigation and its inbox (the builder's
 /// project, since the inbox is beside the investigation, not inside it), else the working folder.
-/// The read roots are the write root, the project, the inbox, the working folder and each shared
-/// target's folder. Only folders that exist are used, since the server refuses a root that doesn't
-/// (and this never creates one). Without an existing candidate for the write root, the current
-/// folder, else the temp folder.
+/// The read roots are the write root, the project, the inbox, the working folder and the folder each
+/// shared target really is in (a link is followed first). Only folders that exist are used, since
+/// the server refuses a root that doesn't (and this never creates one). Without an existing candidate
+/// for the write root, the current folder, else the temp folder.
 fn automation_folders(spec: &CliSpec, project: Option<&Path>, inbox: Option<&Path>) -> (Vec<PathBuf>, PathBuf) {
     let builder_project = spec.builder.as_ref().and_then(|b| b.investigation.as_deref()).and_then(Path::parent);
     let write_root = [builder_project, project, spec.project.as_deref()]
@@ -520,9 +520,22 @@ fn automation_folders(spec: &CliSpec, project: Option<&Path>, inbox: Option<&Pat
         .map(Path::to_path_buf)
         .or_else(|| std::env::current_dir().ok().filter(|p| p.is_dir()))
         .unwrap_or_else(std::env::temp_dir);
-    let target_folders = spec.targets.iter().rev().take(128).filter_map(|t| t.path.parent());
+    // A target opened through a link is read where the link points, so its folder is the resolved
+    // target's. A target that doesn't exist contributes no folder: it is read from its metadata only.
+    let target_folders: Vec<PathBuf> = spec
+        .targets
+        .iter()
+        .rev()
+        .take(128)
+        .filter_map(|t| std::fs::canonicalize(&t.path).ok())
+        .filter_map(|resolved| resolved.parent().map(Path::to_path_buf))
+        .collect();
     let mut read_roots: Vec<PathBuf> = Vec::new();
-    for folder in [Some(write_root.as_path()), builder_project, project, inbox, spec.project.as_deref()].into_iter().flatten().chain(target_folders) {
+    for folder in [Some(write_root.as_path()), builder_project, project, inbox, spec.project.as_deref()]
+        .into_iter()
+        .flatten()
+        .chain(target_folders.iter().map(PathBuf::as_path))
+    {
         if folder.is_dir() && !read_roots.iter().any(|r| r == folder) {
             read_roots.push(folder.to_path_buf());
         }
@@ -3471,6 +3484,32 @@ mod tests {
         assert!(!reads.contains(&inbox), "the inbox doesn't exist yet, so it isn't a root: {reads:?}");
         assert!(reads.iter().all(|r| r.is_dir()), "every root exists: {reads:?}");
         assert!(m.args.windows(2).any(|w| w[0] == "--project" && w[1] == investigation.display().to_string()));
+    }
+
+    /// A shared target opened through a link is read where the file really is: the server's startup
+    /// resolves the target, so the link's folder as a root would leave the target outside the roots.
+    #[cfg(unix)]
+    #[test]
+    fn a_target_through_a_symlink_gets_the_folder_it_really_is_in_as_a_root() {
+        use craft_anything_engine::{TargetKind, target::TargetContext};
+        let dir = tempfile::tempdir().unwrap();
+        let ws = dir.path().join("ws");
+        let real = dir.path().join("real");
+        let links = dir.path().join("links");
+        for folder in [&ws, &real, &links] {
+            std::fs::create_dir_all(folder).unwrap();
+        }
+        std::fs::write(real.join("target.bin"), b"x").unwrap();
+        std::os::unix::fs::symlink(real.join("target.bin"), links.join("target.bin")).unwrap();
+        let config =
+            BackendConfig { name: "Local".into(), kind: BackendKind::AgentCli, model: "claude-code".into(), base_url: None, ssh_host: None, enabled: true };
+        let mut spec = CliSpec::new(config, BackendOptions::default(), false, Some(ws.clone()));
+        spec.targets = vec![TargetContext { path: links.join("target.bin"), sha256: "0".repeat(64), kind: TargetKind::Elf, raw: None }];
+        let m = mcp_for(&spec, false);
+        let reads: Vec<PathBuf> = m.args.windows(2).filter(|w| w[0] == "--automation-read-root").map(|w| PathBuf::from(&w[1])).collect();
+        let real = std::fs::canonicalize(&real).unwrap();
+        assert!(reads.contains(&real), "the target's resolved folder is a read root: {reads:?}");
+        assert!(!reads.contains(&links), "the link's folder is not: {reads:?}");
     }
 
     #[test]

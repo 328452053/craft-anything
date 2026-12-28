@@ -79,7 +79,7 @@ If your file already uses a `[mcp_servers.craft-anything.tools]` table, add
   ```toml
   [mcp_servers.craft-anything]
   command = "…/craft-anything-cli"
-  args = ["mcp"]
+  args = ["mcp", "--automation-read-root", "/home/you", "--automation-write-root", "/home/you"]
   startup_timeout_sec = 30
   tools = { rebuild_start = { approval_mode = "approve" } }
   ```

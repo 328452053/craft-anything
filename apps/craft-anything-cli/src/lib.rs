@@ -486,15 +486,11 @@ pub fn make_engine_in(context: &Context, project: Option<&Path>, deep_for_run: O
     Ok(Engine::shared_with(session, layer_tools, plugins))
 }
 
-/// The paths `mcp` opens at startup must be inside the automation roots: the project and the inbox
-/// (read and write, since the server writes to both), and each shared target (read). A path that
-/// doesn't exist yet is checked where it would be. Returns the message for the usage error.
-fn check_mcp_paths(
-    roots: &craft_anything_engine::automation::AutomationRoots,
-    project: Option<&Path>,
-    inbox: Option<&Path>,
-    targets: &[craft_anything_engine::target::TargetContext],
-) -> Result<(), String> {
+/// The project and the inbox `mcp` opens at startup must be inside the automation roots, read and
+/// write, since the server writes to both. A path that doesn't exist yet is checked where it would
+/// be. Returns the message for the usage error. This runs before the engine is created, so a refused
+/// start creates nothing. The shared targets are checked later, by [`check_mcp_targets`].
+fn check_mcp_paths(roots: &craft_anything_engine::automation::AutomationRoots, project: Option<&Path>, inbox: Option<&Path>) -> Result<(), String> {
     use craft_anything_engine::automation::Access;
     let both = |p: &Path| roots.contains(Access::Read, p) && roots.contains(Access::Write, p);
     if let Some(p) = project.filter(|p| !both(p)) {
@@ -503,7 +499,24 @@ fn check_mcp_paths(
     if let Some(p) = inbox.filter(|p| !both(p)) {
         return Err(format!("--inbox {} must be inside both --automation-read-root and --automation-write-root", p.display()));
     }
+    Ok(())
+}
+
+/// Each shared target `mcp` restores must be inside a read root. Clean room restores a target from
+/// its metadata and reads no file (`TargetContext::open(true)`), so a target whose path no longer
+/// exists (its folder moved or was removed) needs no read root to be restored. A target that exists
+/// is checked as before, in Clean room too, and Deep mode checks every target. Runs after the engine
+/// is created, since Clean room is the engine's mode, and before the targets are restored.
+fn check_mcp_targets(
+    roots: &craft_anything_engine::automation::AutomationRoots,
+    targets: &[craft_anything_engine::target::TargetContext],
+    clean_room: bool,
+) -> Result<(), String> {
+    use craft_anything_engine::automation::Access;
     for target in targets {
+        if clean_room && std::fs::symlink_metadata(&target.path).is_err() {
+            continue;
+        }
         if !roots.contains(Access::Read, &target.path) {
             return Err(format!("the shared target {} must be inside an --automation-read-root", target.path.display()));
         }
@@ -730,7 +743,7 @@ fn dispatch(io: &mut Io<'_>, cli: Cli) -> i32 {
                     return 1;
                 }
             };
-            if let Err(message) = check_mcp_paths(&roots, cli.project.as_deref(), inbox.as_deref(), &targets) {
+            if let Err(message) = check_mcp_paths(&roots, cli.project.as_deref(), inbox.as_deref()) {
                 return usage(io, UsageError::Automation(message));
             }
             let engine = match make_engine_in(&cli.context, cli.project.as_deref(), cli.deep_for_run()) {
@@ -740,6 +753,9 @@ fn dispatch(io: &mut Io<'_>, cli: Cli) -> i32 {
                     return 1;
                 }
             };
+            if let Err(message) = check_mcp_targets(&roots, &targets, engine.session().clean_room()) {
+                return usage(io, UsageError::Automation(message));
+            }
             if let Some(dir) = inbox {
                 engine.session().ext.insert(Arc::new(craft_anything_engine::inbox::InboxDir(dir.clone())));
                 // A builder can generate game assets with the person's keys (one per asset

@@ -5,7 +5,9 @@
 //! [`PATH_SUFFIXES`]) is checked, and so is every path under it, through arrays and objects. The
 //! values checked are strings. A value that looks absolute (`/`, `X:\`, `X:/`, `\\`) is always
 //! checked. A relative value is resolved against the server's working directory, except where the
-//! tool resolves it somewhere else (see [`relative_is_elsewhere`]).
+//! tool resolves it somewhere else (see [`relative_is_elsewhere`]). The `build_*` tools confine their
+//! own paths to the project, so their values are not checked here at all (see [`PROJECT_CONFINED_PREFIXES`]).
+//! An inline `source` script, or an evidence id in `source`, is not a path and is not checked.
 //!
 //! Which way: an output key (`output`, `save_as`, ...) needs the write root. An input key needs a
 //! read root. Any other path key needs a read root, and also the write root when the tool writes
@@ -22,8 +24,8 @@
 use craft_anything_engine::Effects;
 use craft_anything_engine::ToolSpec;
 use craft_anything_engine::automation::{Access, AutomationRoots};
-use craft_anything_evidence::{ErrorCode, ToolError};
-use serde_json::{Value, json};
+use craft_anything_evidence::{ErrorCode, ToolError, is_evidence_id};
+use serde_json::{Map, Value, json};
 use std::path::Path;
 
 /// Keys that name a path the tool writes to.
@@ -87,9 +89,14 @@ const KEY_ACCESS: &[(&str, &str, Direction)] = &[
     ("native_source_folder_write", "folder", Direction::Write),
 ];
 
-/// Tools whose relative paths are relative to the project (`build_file_read` takes `app/src/main.rs`),
-/// not the working directory, so a relative value isn't checked for them. Absolute values are.
-const PROJECT_RELATIVE_PREFIXES: &[&str] = &["build_"];
+/// Tools that confine their own path values to the project, so the boundary doesn't check them at all.
+/// A `build_*` tool reads its paths relative to the project (`build_file_read` takes `app/src/main.rs`),
+/// and it also takes a root-style absolute spelling of the same thing (`/app/src/main.rs`). Its
+/// `in_project` remap resolves either one inside the project, and refuses anything that lands
+/// outside it (`/etc/hosts` included). The project and its inbox are startup-checked inside the
+/// roots, so a path the tool accepts is inside the roots transitively. Checking the absolute
+/// spelling here would refuse a valid root-style path, which is why these tools are exempt.
+const PROJECT_CONFINED_PREFIXES: &[&str] = &["build_"];
 
 /// Keys whose relative value is a name the tool resolves itself, not a file in the working
 /// directory: `members` (assembly member names), `save_as` (a path inside the app folder), and
@@ -137,6 +144,9 @@ impl Walk<'_> {
         match value {
             Value::Object(map) => {
                 for (key, child) in map {
+                    if key == "source" && source_is_not_a_path(map, child) {
+                        continue;
+                    }
                     let child_pointer = format!("{pointer}/{}", escape(key));
                     if is_path_key(key) {
                         self.path_value(key, child, &child_pointer, depth + 1)?;
@@ -181,7 +191,7 @@ impl Walk<'_> {
     }
 
     fn check(&self, key: &str, text: &str, pointer: &str) -> Result<(), ToolError> {
-        if text.is_empty() {
+        if text.is_empty() || PROJECT_CONFINED_PREFIXES.iter().any(|p| self.tool.id.starts_with(p)) {
             return Ok(());
         }
         let absolute = is_absolute_text(text);
@@ -200,9 +210,6 @@ impl Walk<'_> {
     /// Whether a relative `text` under `key` is resolved by the tool somewhere other than the working
     /// directory, so it isn't checked against the roots here.
     fn relative_is_elsewhere(&self, key: &str, text: &str) -> bool {
-        if PROJECT_RELATIVE_PREFIXES.iter().any(|p| self.tool.id.starts_with(p)) {
-            return true;
-        }
         if RELATIVE_NAME_KEYS.contains(&key) && (key != "file" || ARCHIVE_TOOL_PREFIXES.iter().any(|p| self.tool.id.starts_with(p))) {
             return true;
         }
@@ -229,6 +236,14 @@ impl Walk<'_> {
         }
         if self.tool.effects.intersects(Effects::WRITES_FILESYSTEM | Effects::MUTATES_PROJECT) { Direction::Both } else { Direction::Read }
     }
+}
+
+/// Whether a `source` value next to `object` is script text or an evidence id rather than a path. An
+/// inline `source_kind` carries the script itself (`frida_script_run`, `frida_instrument_run`), and
+/// `js_source_bundle_compare` takes either a path or an evidence id, so neither is a file to check. A
+/// `source` with any other kind is still checked as a path.
+fn source_is_not_a_path(object: &Map<String, Value>, source: &Value) -> bool {
+    object.get("source_kind").and_then(Value::as_str) == Some("inline") || source.as_str().is_some_and(is_evidence_id)
 }
 
 /// Whether `key` names a path to check.
@@ -266,6 +281,6 @@ fn outside(access: Access, pointer: &str, text: &str) -> ToolError {
 #[cfg(test)]
 pub(crate) fn named_tools() -> (Vec<&'static str>, Vec<&'static str>) {
     let ids = KEY_ACCESS.iter().map(|(tool, _, _)| *tool).collect();
-    let prefixes = PROJECT_RELATIVE_PREFIXES.iter().chain(ARCHIVE_TOOL_PREFIXES).copied().collect();
+    let prefixes = PROJECT_CONFINED_PREFIXES.iter().chain(ARCHIVE_TOOL_PREFIXES).copied().collect();
     (ids, prefixes)
 }

@@ -1,6 +1,6 @@
 //! Plan what setup would change, apply it transactionally, and uninstall what we own.
 
-use crate::clients::{Client, Format, Host, SERVER_NAME, clients, command_keeping_args, is_owned_entry};
+use crate::clients::{Client, Format, Host, SERVER_NAME, clients, command_keeping_args, command_start_problem, is_owned_entry};
 use crate::config;
 use crate::skill;
 use craft_anything_evidence::{ErrorCode, ToolError};
@@ -202,10 +202,22 @@ pub fn inspect_client(c: &Client, command: &[String]) -> Action {
             return a;
         }
     };
-    let desired = match &existing {
-        Some(e) => c.desired_entry(&command_keeping_args(command, e)),
-        None => c.desired_entry(command),
+    let final_command = match &existing {
+        Some(e) => command_keeping_args(command, e),
+        None => command.to_vec(),
     };
+    // A registration that would not start is not written: the client is blocked, and the roots are
+    // not widened to make it start.
+    if let Some(problem) = command_start_problem(&final_command) {
+        a.action = ActionKind::Invalid;
+        a.reason = Some(format!("Can't register Craft Anything for {}: {problem}.", c.display));
+        a.remediation = Some(format!(
+            "Edit the craft-anything entry in {} so its roots contain the retained paths, or choose roots that contain them, then run setup again.",
+            c.config.display()
+        ));
+        return a;
+    }
+    let desired = c.desired_entry(&final_command);
     if existing.as_ref().is_some_and(|e| c.entry_is_current(e, &desired)) && !config::is_disabled(c, &base) {
         a.old_text = text;
         return a;
