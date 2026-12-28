@@ -3469,6 +3469,7 @@ mod tests {
         for folder in [&investigation, &app, &shared] {
             std::fs::create_dir_all(folder).unwrap();
         }
+        std::fs::write(shared.join("target.bin"), b"x").unwrap();
         let config =
             BackendConfig { name: "Local".into(), kind: BackendKind::AgentCli, model: "claude-code".into(), base_url: None, ssh_host: None, enabled: true };
         let mut spec = CliSpec::new(config, BackendOptions::default(), false, Some(app.clone()));
