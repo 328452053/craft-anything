@@ -233,6 +233,8 @@ impl Project {
         serde_json::from_slice(&bytes).map_err(|e| ToolError::new(ErrorCode::BadSettings, e.to_string()))
     }
 
+    /// Writes one target's annotations. Callers that merge with what is stored hold
+    /// [`annotation_lock`] around their read and this write.
     pub fn save_annotations(&self, sha256: &str, a: &Annotations) -> Result<(), ToolError> {
         let text = serde_json::to_vec_pretty(a).map_err(|e| ToolError::internal(e.to_string()))?;
         write_atomic(&self.annotations_path(sha256), &text)
@@ -246,6 +248,75 @@ impl Project {
 /// Write `bytes` to `path` atomically: a temp file of its own, fsync, then rename (retried on
 /// Windows while another program holds the file for a moment).
 pub use craft_anything_platform::fs::write_atomic;
+
+/// Serialises the read-merge-write of annotation files between sessions in this process, so two
+/// sessions saving the same target one after the other each merge with what the other saved. It does
+/// not coordinate separate processes (a second Craft Anything window); there the merge still
+/// narrows the window, but a save that lands in between can be overwritten.
+pub fn annotation_lock() -> craft_anything_platform::sync::MutexGuard<'static, ()> {
+    static LOCK: std::sync::OnceLock<craft_anything_platform::sync::Mutex<()>> = std::sync::OnceLock::new();
+    LOCK.get_or_init(|| craft_anything_platform::sync::Mutex::new(())).lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+/// The real location of `path`: its canonical form when it exists, otherwise its parent's canonical
+/// form with the file name put back. Symlinks in the way are followed, so an alias resolves to its target.
+pub fn resolved_location(path: &Path) -> PathBuf {
+    if let Ok(real) = path.canonicalize() {
+        return real;
+    }
+    match (path.parent(), path.file_name()) {
+        (Some(parent), Some(name)) if !parent.as_os_str().is_empty() => match parent.canonicalize() {
+            Ok(real) => real.join(name),
+            Err(_) => path.to_path_buf(),
+        },
+        _ => path.to_path_buf(),
+    }
+}
+
+/// True when `a` and `b` are the same existing file: the same canonical path, or (on Unix) the same
+/// device and inode, which also catches hard links. Two paths that don't both exist are never the same file.
+pub fn same_file(a: &Path, b: &Path) -> bool {
+    if let (Ok(ca), Ok(cb)) = (a.canonicalize(), b.canonicalize())
+        && ca == cb
+    {
+        return true;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        if let (Ok(ma), Ok(mb)) = (std::fs::metadata(a), std::fs::metadata(b)) {
+            return ma.dev() == mb.dev() && ma.ino() == mb.ino();
+        }
+    }
+    false
+}
+
+#[cfg(test)]
+mod same_file_tests {
+    use super::*;
+
+    #[test]
+    fn symlinks_and_hard_links_are_the_same_file_and_copies_are_not() {
+        let dir = tempfile::tempdir().unwrap();
+        let original = dir.path().join("a.md");
+        std::fs::write(&original, "x").unwrap();
+        let other = dir.path().join("b.md");
+        std::fs::write(&other, "x").unwrap();
+        assert!(same_file(&original, &original));
+        assert!(!same_file(&original, &other), "two files with the same bytes are different files");
+        assert!(!same_file(&original, &dir.path().join("missing.md")));
+        #[cfg(unix)]
+        {
+            let link = dir.path().join("link.md");
+            std::os::unix::fs::symlink(&original, &link).unwrap();
+            assert!(same_file(&original, &link), "a symlink is the same file");
+            let hard = dir.path().join("hard.md");
+            std::fs::hard_link(&original, &hard).unwrap();
+            assert!(same_file(&original, &hard), "a hard link is the same file");
+            assert_eq!(resolved_location(&link), original.canonicalize().unwrap());
+        }
+    }
+}
 
 #[cfg(test)]
 mod tests {

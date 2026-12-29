@@ -94,7 +94,7 @@ pub fn specs() -> Vec<ToolSpec> {
         ToolSpec {
             id: "core_evidence_export",
             title: "Export evidence",
-            summary: "Write every evidence record and unknown to a JSON bundle file.",
+            summary: "Write every evidence record in the project, and every open question, to a JSON bundle file that says how many records it holds and that it is complete. Refuses instead of writing a partial bundle (an unreadable stored record, or a bundle too big to import).",
             beginner: "Save your findings to a file you can share.",
             toolset: Toolset::Core,
             effects: Effects::WRITES_FILESYSTEM.union(Effects::MAY_DISCARD_DATA),
@@ -254,9 +254,14 @@ fn core_target_close(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOutput, Too
         Some(id) => id,
         None => ctx.session.active()?.target.id.clone(),
     };
-    ctx.session.save_annotations()?;
-    let closed = ctx.session.close_target(&id).ok_or_else(|| ToolError::new(ErrorCode::NotFound, format!("No open target {id}")))?;
-    Ok(ToolOutput::Value(json!({"closed": closed.target.id, "evidence_records": ctx.session.ledger_len()})))
+    // Only this target's annotations are saved, and only if this session changed them.
+    let (closed, annotations_saved) =
+        ctx.session.close_target_saving(&id)?.ok_or_else(|| ToolError::new(ErrorCode::NotFound, format!("No open target {id}")))?;
+    Ok(ToolOutput::Value(json!({
+        "closed": closed.target.id,
+        "annotations_saved": annotations_saved,
+        "evidence_records": ctx.session.ledger_len(),
+    })))
 }
 
 fn core_session_show(ctx: &mut Ctx<'_>, _params: Value) -> Result<ToolOutput, ToolError> {
@@ -374,17 +379,35 @@ fn core_evidence_export(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOutput, 
     if path.exists() && !p.overwrite {
         return Err(ToolError::invalid(format!("{} exists", path.display())).with_remediation("Pass overwrite=true or pick another name."));
     }
-    let records: Vec<&Evidence> = ctx.session.ledger().collect();
+    // Every stored record, not only the ones loaded under the in-memory cap. If that can't be done
+    // completely, the error stops the export before anything is written.
+    let records = ctx.session.all_evidence()?;
     let unknowns: Vec<&Unknown> = ctx.session.unknowns().collect();
-    let bundle = json!({"format": BUNDLE_FORMAT, "version": 1, "records": records, "unknowns": unknowns});
+    let bundle = json!({
+        "format": BUNDLE_FORMAT,
+        "version": 1,
+        "complete": true,
+        "record_count": records.len(),
+        "records": records,
+        "unknowns": unknowns,
+    });
     let bytes = serde_json::to_vec_pretty(&bundle).map_err(|e| ToolError::internal(e.to_string()))?;
+    if bytes.len() as u64 > MAX_BUNDLE_BYTES {
+        return Err(ToolError::invalid(format!(
+            "The {} evidence records make a bundle of {} MB, more than the {} MB an import will read, so nothing was written.",
+            records.len(),
+            bytes.len() / (1024 * 1024),
+            MAX_BUNDLE_BYTES / (1024 * 1024)
+        ))
+        .with_remediation("Export evidence for a smaller set, or split the project."));
+    }
     write_atomic(&path, &bytes)?;
     Ok(ToolOutput::Value(json!({
         "path": path,
         "bytes": bytes.len(),
         "records": records.len(),
         "unknowns": unknowns.len(),
-        "not_loaded": ctx.session.unloaded_evidence(),
+        "complete": true,
     })))
 }
 
@@ -406,6 +429,9 @@ fn core_evidence_import(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOutput, 
     if v.get("format").and_then(Value::as_str) != Some(BUNDLE_FORMAT) {
         return Err(ToolError::invalid("not a Craft Anything evidence bundle"));
     }
+    // A bundle from before completeness was recorded says nothing about it: then `complete` is false.
+    let complete = v.get("complete").and_then(Value::as_bool).unwrap_or(false);
+    let declared = v.get("record_count").and_then(Value::as_u64);
     let mut imported = 0usize;
     let mut rejected = Vec::new();
     for r in v.get("records").and_then(Value::as_array).into_iter().flatten() {
@@ -431,7 +457,14 @@ fn core_evidence_import(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOutput, 
         return Err(ToolError::new(ErrorCode::EvidenceHashMismatch, format!("{} records failed their integrity check", rejected.len()))
             .with_details(json!({"rejected": rejected})));
     }
-    Ok(ToolOutput::Value(json!({"imported": imported, "rejected": rejected, "unknowns_added": unknowns_added, "total": ctx.session.ledger_len()})))
+    Ok(ToolOutput::Value(json!({
+        "imported": imported,
+        "rejected": rejected,
+        "unknowns_added": unknowns_added,
+        "total": ctx.session.ledger_len(),
+        "bundle_complete": complete,
+        "bundle_record_count": declared,
+    })))
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
@@ -616,8 +649,9 @@ fn core_unknown_verify(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOutput, T
 
 #[cfg(test)]
 mod tests {
+    use crate::project::{Project, Purpose};
     use crate::{CallOptions, Caller, Engine};
-    use serde_json::json;
+    use serde_json::{Value, json};
 
     #[test]
     fn open_session_close_round_trip() {
@@ -753,9 +787,48 @@ mod tests {
         assert_eq!(b["result"]["records"][0]["evidence_id"], good.id.as_str());
         let st = e.call("core_session_show", json!({}), CallOptions::new(Caller::Cli)).unwrap().to_json();
         assert_eq!(st["result"]["evidence_records"], 1);
+        // The export must hold every stored record, and one that can't be read means it can't be complete:
+        // it is refused, and no partial bundle is written.
         let path = dir.path().join("b.json");
-        let x = e.call("core_evidence_export", json!({"path": path}), CallOptions::new(Caller::Cli)).unwrap().to_json();
-        assert_eq!(x["result"]["records"], 1);
+        let refused = e.call("core_evidence_export", json!({"path": path}), CallOptions::new(Caller::Cli)).unwrap_err();
+        assert!(refused.message.contains(&bad.id), "{}", refused.message);
+        assert!(!path.exists(), "a partial bundle is never written");
+    }
+
+    /// The export reads the project store, not only the records loaded under the in-memory cap: every
+    /// stored record is in the bundle, and the bundle says that it is complete and how many it holds.
+    #[test]
+    fn an_export_holds_every_stored_record_and_says_it_is_complete() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("all.cany");
+        let project = Project::create(&root, "all", Purpose::Education).unwrap();
+        let mut ids = Vec::new();
+        for n in 0..3 {
+            let ev = craft_anything_evidence::EvidenceBuilder::new(
+                "x",
+                craft_anything_evidence::Subject::default(),
+                craft_anything_evidence::Environment::builtin(true),
+            )
+            .result(json!(n))
+            .build()
+            .unwrap();
+            project.store_evidence(&ev).unwrap();
+            ids.push(ev.id);
+        }
+        let mut s = crate::testing::session();
+        s.open_project(project).unwrap();
+        // As if the cap had left every record on disk: nothing is in memory.
+        s.clear_ledger();
+        let e = Engine::new(s);
+        let path = dir.path().join("bundle.json");
+        let out = e.call("core_evidence_export", json!({"path": path}), CallOptions::new(Caller::Cli)).unwrap().to_json();
+        assert_eq!(out["result"]["records"], 3);
+        let bundle: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        assert_eq!(bundle["complete"], true);
+        assert_eq!(bundle["record_count"], 3);
+        let exported: Vec<&str> = bundle["records"].as_array().unwrap().iter().filter_map(|r| r["id"].as_str()).collect();
+        assert_eq!(exported.len(), 3);
+        assert!(ids.iter().all(|id| exported.contains(&id.as_str())), "every stored record is in the bundle");
     }
 
     #[test]

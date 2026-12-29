@@ -8,14 +8,15 @@
 //! atomically; otherwise the text is returned.
 
 use super::investigation_tools::{self, Finding, HypothesisStatus, Investigation};
-use crate::project::write_atomic;
+use crate::project::{resolved_location, same_file, write_atomic};
+use crate::session::Session;
 use crate::tool::{Ctx, Effects, Requires, ToolOutput, ToolSpec, Toolset, parse_params, schema_of};
 use craft_anything_evidence::{Confidence, Evidence, ToolError, Unknown};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 /// Most distinct limitations a report lists before it says how many more were omitted.
 const MAX_REPORTED_LIMITATIONS: usize = 30;
@@ -55,9 +56,37 @@ pub struct SaveParams {
     pub path: String,
     /// The report's text.
     pub text: String,
+    /// Replace the file when it already exists (default false). Never replaces an open target or a file in the project folder.
+    #[serde(default)]
+    pub overwrite: bool,
 }
 
-fn core_report_save(_ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOutput, ToolError> {
+/// Refuse a report destination that would replace something the engine must keep: a file that is
+/// open as a target, or an existing file in the open project folder (its manifest, annotations,
+/// unknowns, evidence). Any other existing file is replaced only with `overwrite`. Refusals happen
+/// before anything is written.
+pub(crate) fn check_destination(session: &Session, path: &Path, overwrite: bool) -> Result<(), ToolError> {
+    for open in session.targets() {
+        if same_file(path, &open.target.path) {
+            return Err(ToolError::invalid(format!("{} is the open target {}, so a report can't replace it.", path.display(), open.target.name))
+                .with_remediation("Choose another file name."));
+        }
+    }
+    if let Some(root) = session.project_root()
+        && path.exists()
+        && resolved_location(path).starts_with(resolved_location(&root))
+    {
+        return Err(ToolError::invalid(format!("{} is a record in the open project folder, so a report can't replace it.", path.display()))
+            .with_remediation("Choose a file name outside the project folder."));
+    }
+    if path.exists() && !overwrite {
+        return Err(ToolError::invalid(format!("{} already exists, and was not replaced.", path.display()))
+            .with_remediation("Choose another file name, or replace it with overwrite=true (--overwrite in the command line)."));
+    }
+    Ok(())
+}
+
+fn core_report_save(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOutput, ToolError> {
     let p: SaveParams = parse_params(params)?;
     let path = PathBuf::from(&p.path);
     let ext = path.extension().and_then(|e| e.to_str()).map(str::to_ascii_lowercase).unwrap_or_default();
@@ -67,6 +96,7 @@ fn core_report_save(_ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOutput, Too
     if p.text.len() > 64 * 1024 * 1024 {
         return Err(ToolError::invalid("That report is too big to save (64 MB at most)."));
     }
+    check_destination(ctx.session, &path, p.overwrite)?;
     crate::project::write_atomic(&path, p.text.as_bytes())?;
     Ok(ToolOutput::Value(serde_json::json!({"saved": path.display().to_string(), "bytes": p.text.len()})))
 }
@@ -88,17 +118,50 @@ pub struct ReportParams {
     /// Absolute path to write the report to. When omitted the text is returned instead.
     #[serde(default)]
     pub path: Option<String>,
-    /// Include the full evidence ledger as an appendix (default true). Findings always cite ids.
+    /// Include the evidence ledger as an appendix, and say how many stored records it lists (default true). Findings always cite ids.
     #[serde(default = "default_true")]
     pub include_evidence: bool,
+    /// Replace the file at `path` when it already exists (default false). Never replaces an open target or a file in the project folder.
+    #[serde(default)]
+    pub overwrite: bool,
 }
 
 fn default_true() -> bool {
     true
 }
 
+/// The extensions a report in `format` may be written to.
+fn allowed_extensions(format: ReportFormat) -> &'static [&'static str] {
+    match format {
+        ReportFormat::Markdown => &["md", "markdown"],
+        ReportFormat::Html => &["html", "htm"],
+    }
+}
+
 fn core_report_write(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOutput, ToolError> {
     let p: ReportParams = parse_params(params)?;
+    // Check the destination before the report is built, so a refused call does no work and writes nothing.
+    let destination = match &p.path {
+        Some(raw) => {
+            let path = PathBuf::from(raw);
+            if !path.is_absolute() {
+                return Err(
+                    ToolError::invalid(format!("{} is not an absolute path", path.display())).with_remediation("Pass a full path, e.g. /Users/me/report.md.")
+                );
+            }
+            let ext = path.extension().and_then(|e| e.to_str()).map(str::to_ascii_lowercase).unwrap_or_default();
+            if !allowed_extensions(p.format).contains(&ext.as_str()) {
+                let wanted = match p.format {
+                    ReportFormat::Markdown => "a Markdown report must end in .md or .markdown",
+                    ReportFormat::Html => "an HTML report must end in .html or .htm",
+                };
+                return Err(ToolError::invalid(format!("{}: {wanted}", path.display())));
+            }
+            check_destination(ctx.session, &path, p.overwrite)?;
+            Some(path)
+        }
+        None => None,
+    };
     let inv = investigation_tools::load(ctx.session);
     // Oldest-first reads best in a narrative.
     let mut records: Vec<Evidence> = ctx.session.ledger().cloned().collect();
@@ -121,8 +184,11 @@ fn core_report_write(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOutput, Too
         targets = seen;
     }
     let clean_room = ctx.session.clean_room();
+    // The appendix lists the records in memory and the ones cited; the project may store more. The
+    // count is said plainly rather than calling the appendix complete (export evidence for everything).
+    let stored = ctx.session.stored_evidence_count().max(records.len());
 
-    let data = ReportData { inv: &inv, records: &records, unknowns: &unknowns, targets: &targets, clean_room, include_evidence: p.include_evidence };
+    let data = ReportData { inv: &inv, records: &records, unknowns: &unknowns, targets: &targets, clean_room, include_evidence: p.include_evidence, stored };
     let text = match p.format {
         ReportFormat::Markdown => render_markdown(&data),
         ReportFormat::Html => render_html(&data),
@@ -132,13 +198,7 @@ fn core_report_write(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOutput, Too
         ReportFormat::Html => "html",
     };
 
-    if let Some(path) = p.path {
-        let path = PathBuf::from(&path);
-        if !path.is_absolute() {
-            return Err(
-                ToolError::invalid(format!("{} is not an absolute path", path.display())).with_remediation("Pass a full path, e.g. /Users/me/report.md.")
-            );
-        }
+    if let Some(path) = destination {
         write_atomic(&path, text.as_bytes())?;
         Ok(ToolOutput::Value(json!({
             "path": path,
@@ -146,6 +206,8 @@ fn core_report_write(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOutput, Too
             "bytes": text.len(),
             "findings": data.records_findings_count(),
             "evidence_records": records.len(),
+            "evidence_records_listed": records.len(),
+            "evidence_records_stored": stored,
             "open_questions": unknowns.iter().filter(|u| !is_resolved(u)).count(),
         })))
     } else {
@@ -155,6 +217,8 @@ fn core_report_write(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOutput, Too
             "bytes": text.len(),
             "findings": data.records_findings_count(),
             "evidence_records": records.len(),
+            "evidence_records_listed": records.len(),
+            "evidence_records_stored": stored,
         })))
     }
 }
@@ -166,11 +230,34 @@ struct ReportData<'a> {
     targets: &'a [String],
     clean_room: bool,
     include_evidence: bool,
+    /// Evidence records the project stores, listed or not.
+    stored: usize,
 }
 
 impl ReportData<'_> {
     fn records_findings_count(&self) -> usize {
         self.inv.findings.len()
+    }
+
+    /// Stored records the appendix does not list.
+    fn omitted_records(&self) -> usize {
+        self.stored.saturating_sub(self.records.len())
+    }
+
+    /// The appendix heading: plain "ledger" when every stored record is listed, else how many are.
+    fn appendix_title(&self) -> String {
+        if self.omitted_records() == 0 {
+            "Evidence ledger".into()
+        } else {
+            format!("Evidence ledger ({} of {} stored records)", self.records.len(), self.stored)
+        }
+    }
+
+    fn omitted_note(&self) -> String {
+        format!(
+            "{} older evidence record(s) are stored in the project but are not listed here. Export the evidence to get every record.",
+            self.omitted_records()
+        )
     }
 
     fn by_id(&self) -> BTreeMap<&str, &Evidence> {
@@ -344,7 +431,10 @@ fn render_markdown(d: &ReportData<'_>) -> String {
 
     // Evidence appendix
     if d.include_evidence && !d.records.is_empty() {
-        s.push_str("## Evidence ledger\n\n");
+        s.push_str(&format!("## {}\n\n", d.appendix_title()));
+        if d.omitted_records() > 0 {
+            s.push_str(&format!("_{}_\n\n", d.omitted_note()));
+        }
         for e in d.records {
             let summary = if e.summary.is_empty() { e.operation.clone() } else { e.summary.clone() };
             s.push_str(&format!("- `{}` **{}** — {} ({})\n", e.id, e.operation, summary, confidence_label(e.confidence)));
@@ -495,7 +585,11 @@ fn render_html(d: &ReportData<'_>) -> String {
     }
 
     if d.include_evidence && !d.records.is_empty() {
-        s.push_str("<h2>Evidence ledger</h2>\n<table>\n<thead><tr><th>Id</th><th>Operation</th><th>Summary</th><th>Confidence</th></tr></thead>\n<tbody>\n");
+        s.push_str(&format!("<h2>{}</h2>\n", esc(&d.appendix_title())));
+        if d.omitted_records() > 0 {
+            s.push_str(&format!("<p class=\"muted\">{}</p>\n", esc(&d.omitted_note())));
+        }
+        s.push_str("<table>\n<thead><tr><th>Id</th><th>Operation</th><th>Summary</th><th>Confidence</th></tr></thead>\n<tbody>\n");
         for e in d.records {
             let summary = if e.summary.is_empty() { e.operation.clone() } else { e.summary.clone() };
             s.push_str(&format!(
@@ -559,6 +653,7 @@ th { color: var(--muted); font-weight: 600; }\n\
 #[cfg(test)]
 mod tests {
     use crate::project::{Project, Purpose};
+    use crate::target::Target;
     use crate::{CallOptions, Caller, Engine};
     use craft_anything_evidence::{Confidence, Environment, EvidenceBuilder, Limitation, Location, Subject};
     use serde_json::json;
@@ -714,5 +809,124 @@ mod tests {
             assert!(text.contains("limitation 29"), "{format}: last listed limitation missing");
             assert!(!text.contains("limitation 30"), "{format}: omitted limitation was rendered");
         }
+    }
+
+    /// Calls `core_report_save` with `overwrite` set, the way the desktop's save dialog does.
+    fn save(e: &Engine, path: &std::path::Path, overwrite: bool) -> Result<serde_json::Value, craft_anything_evidence::ToolError> {
+        call(e, "core_report_save", json!({"path": path, "text": "replacement report", "overwrite": overwrite}))
+    }
+
+    /// Exporting onto a file that is open as a target is refused, however it is named, and the
+    /// target's bytes stay as they were.
+    #[test]
+    fn export_never_replaces_an_open_target_even_through_a_symlink() {
+        let dir = tempfile::tempdir().unwrap();
+        let target_path = dir.path().join("sample.txt");
+        let original = b"the original file under study";
+        std::fs::write(&target_path, original).unwrap();
+        let e = Engine::new(crate::testing::session());
+        e.session().add_target(Target::from_bytes(target_path.clone(), "sample.txt".into(), original.to_vec()));
+
+        assert!(save(&e, &target_path, true).is_err(), "the open target itself");
+        assert_eq!(std::fs::read(&target_path).unwrap(), original);
+        #[cfg(unix)]
+        {
+            let alias = dir.path().join("alias.txt");
+            std::os::unix::fs::symlink(&target_path, &alias).unwrap();
+            assert!(save(&e, &alias, true).is_err(), "a symlink to the open target");
+            assert_eq!(std::fs::read(&target_path).unwrap(), original, "the target's bytes are unchanged");
+            let hard = dir.path().join("hard.txt");
+            std::fs::hard_link(&target_path, &hard).unwrap();
+            assert!(save(&e, &hard, true).is_err(), "a hard link to the open target");
+            assert_eq!(std::fs::read(&target_path).unwrap(), original);
+        }
+    }
+
+    /// The same protection covers `core_report_write`, whose destination must also match the format.
+    #[test]
+    fn report_write_never_replaces_an_open_target() {
+        let dir = tempfile::tempdir().unwrap();
+        let target_path = dir.path().join("notes.md");
+        std::fs::write(&target_path, "a Markdown file under study").unwrap();
+        let e = Engine::new(crate::testing::session());
+        e.session().add_target(Target::from_bytes(target_path.clone(), "notes.md".into(), b"a Markdown file under study".to_vec()));
+        assert!(call(&e, "core_report_write", json!({"path": target_path, "overwrite": true})).is_err());
+        assert_eq!(std::fs::read_to_string(&target_path).unwrap(), "a Markdown file under study");
+    }
+
+    /// An existing file that is not a protected record is replaced only when the caller says so.
+    #[test]
+    fn export_onto_an_unrelated_file_needs_overwrite() {
+        let dir = tempfile::tempdir().unwrap();
+        let other = dir.path().join("other.md");
+        std::fs::write(&other, "someone's notes").unwrap();
+        let e = Engine::new(crate::testing::session());
+
+        let refused = save(&e, &other, false).unwrap_err();
+        assert!(refused.message.contains("already exists"), "{}", refused.message);
+        assert!(refused.remediation.as_deref().unwrap_or_default().contains("overwrite"), "the refusal says how to replace it");
+        assert_eq!(std::fs::read_to_string(&other).unwrap(), "someone's notes");
+
+        save(&e, &other, true).unwrap();
+        assert_eq!(std::fs::read_to_string(&other).unwrap(), "replacement report");
+    }
+
+    /// Records of the open project are refused even with `overwrite`, and nothing in them changes.
+    #[test]
+    fn a_protected_project_file_is_refused_even_with_overwrite() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("p.cany");
+        let mut s = crate::testing::session();
+        s.open_project(Project::create(&root, "p", Purpose::Education).unwrap()).unwrap();
+        let e = Engine::new(s);
+        let record = root.join("notes.md");
+        std::fs::write(&record, "the project's own notes").unwrap();
+
+        assert!(save(&e, &record, true).is_err());
+        assert!(call(&e, "core_report_write", json!({"path": record, "overwrite": true})).is_err());
+        assert_eq!(std::fs::read_to_string(&record).unwrap(), "the project's own notes");
+    }
+
+    /// A Markdown report goes only to a Markdown name, and an HTML report only to an HTML name.
+    #[test]
+    fn a_report_must_match_its_format_extension() {
+        let dir = tempfile::tempdir().unwrap();
+        let e = Engine::new(crate::testing::session());
+        let html_named = dir.path().join("report.html");
+        let md_named = dir.path().join("report.md");
+        let refused = call(&e, "core_report_write", json!({"path": html_named, "format": "markdown"})).unwrap_err();
+        assert!(refused.message.contains(".md"), "{}", refused.message);
+        assert!(call(&e, "core_report_write", json!({"path": md_named, "format": "html"})).is_err());
+        assert!(!html_named.exists() && !md_named.exists(), "nothing written");
+        assert!(call(&e, "core_report_write", json!({"path": md_named, "format": "markdown"})).is_ok());
+        assert!(call(&e, "core_report_write", json!({"path": dir.path().join("page.htm"), "format": "html"})).is_ok());
+    }
+
+    /// When the project stores more evidence than the appendix lists, the appendix says how many it lists
+    /// and never calls itself full.
+    #[test]
+    fn appendix_does_not_claim_completeness_when_records_are_omitted() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("omit.cany");
+        let mut s = crate::testing::session();
+        s.open_project(Project::create(&root, "omit", Purpose::Education).unwrap()).unwrap();
+        let e = Engine::new(s);
+        let store = |tag: &str| {
+            EvidenceBuilder::new("core_overview_show", Subject::default(), Environment::builtin(true)).result(json!({"tag": tag})).summary(tag).build().unwrap()
+        };
+        for tag in ["old-1", "old-2"] {
+            e.session().record(store(tag)).unwrap();
+        }
+        // Only the newest record stays in memory; the two older ones remain in the project store.
+        e.session().clear_ledger();
+        e.session().record(store("newest")).unwrap();
+        let text = call(&e, "core_report_write", json!({})).unwrap()["result"]["report"].as_str().unwrap().to_string();
+        assert!(text.contains("Evidence ledger (1 of 3 stored records)"), "{text}");
+        assert!(text.contains("2 older evidence record(s) are stored in the project but are not listed here"), "{text}");
+        assert!(!text.contains("## Evidence ledger\n"), "the plain heading claims every record is listed");
+        let html = call(&e, "core_report_write", json!({"format": "html"})).unwrap()["result"]["report"].as_str().unwrap().to_string();
+        assert!(html.contains("Evidence ledger (1 of 3 stored records)"), "html states the count too");
+        let result = call(&e, "core_report_write", json!({})).unwrap();
+        assert_eq!((result["result"]["evidence_records_listed"].clone(), result["result"]["evidence_records_stored"].clone()), (json!(1), json!(3)));
     }
 }

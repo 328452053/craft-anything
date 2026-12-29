@@ -153,6 +153,9 @@ pub enum Command {
         /// Write to this file instead of printing to stdout.
         #[arg(long)]
         out: Option<PathBuf>,
+        /// Replace the file given to --out when it already exists. Never replaces an open target or a file in the project folder.
+        #[arg(long, requires = "out")]
+        overwrite: bool,
         /// Leave out the evidence-ledger appendix.
         #[arg(long)]
         no_evidence: bool,
@@ -726,8 +729,8 @@ fn dispatch(io: &mut Io<'_>, cli: Cli) -> i32 {
         Command::Commands => commands(io, &cli.context, f),
         Command::Capabilities => capabilities(io, &cli, f),
         Command::Triage { path } => triage(io, &cli, path, f),
-        Command::Report { path, html, out, no_evidence } => {
-            report(io, &cli, path.as_deref(), if *html { "html" } else { "markdown" }, out.as_deref(), *no_evidence, f)
+        Command::Report { path, html, out, overwrite, no_evidence } => {
+            report(io, &cli, path.as_deref(), if *html { "html" } else { "markdown" }, out.as_deref(), *overwrite, *no_evidence, f)
         }
         Command::Chat(a) => ai_cmd::chat(io, &cli, a),
         Command::Rebuild(a) => rebuild_cmd::rebuild(io, &cli, a),
@@ -828,8 +831,12 @@ fn with_target(
     params.insert("path".into(), json!(abs));
     engine.call("core_target_open", Value::Object(params), call_options(cli, cancel))?;
     let out = op();
-    let _ = engine.call("core_target_close", json!({}), call_options(cli, cancel));
-    out
+    // A close that can't save the target's annotations is an error, not something to drop silently.
+    let closed = engine.call("core_target_close", json!({}), call_options(cli, cancel));
+    match (out, closed) {
+        (Ok(_), Err(error)) => Err(error),
+        (out, _) => out,
+    }
 }
 
 fn triage(io: &mut Io<'_>, cli: &Cli, path: &str, f: Format) -> i32 {
@@ -858,7 +865,7 @@ fn triage(io: &mut Io<'_>, cli: &Cli, path: &str, f: Format) -> i32 {
     }
 }
 
-fn report(io: &mut Io<'_>, cli: &Cli, path: Option<&str>, format: &str, out_file: Option<&Path>, no_evidence: bool, f: Format) -> i32 {
+fn report(io: &mut Io<'_>, cli: &Cli, path: Option<&str>, format: &str, out_file: Option<&Path>, overwrite: bool, no_evidence: bool, f: Format) -> i32 {
     let engine = match make_engine_in(&cli.context, cli.project.as_deref(), cli.deep_for_run()) {
         Ok(e) => e,
         Err(e) => return fail(io, &e, f),
@@ -873,7 +880,7 @@ fn report(io: &mut Io<'_>, cli: &Cli, path: Option<&str>, format: &str, out_file
         },
         None => None,
     };
-    let mut params = json!({"format": format, "include_evidence": !no_evidence});
+    let mut params = json!({"format": format, "include_evidence": !no_evidence, "overwrite": overwrite});
     if let (Some(a), Some(m)) = (&out_abs, params.as_object_mut()) {
         m.insert("path".into(), json!(a));
     }
