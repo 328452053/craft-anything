@@ -3449,8 +3449,13 @@ mod picking_up_a_build {
     #[test]
     fn a_paused_new_api_conversation_is_carried_on() {
         let call = json!({"tool_calls": [{"index": 0, "id": "list-1", "type": "function", "function": {"name": "build_files_list", "arguments": "{}"}}]});
-        let (b, ws, _) = asked_of_an_api_builder(vec![api_says(call, "tool_calls")]);
+        let (b, mut ws, _) = asked_of_an_api_builder(vec![api_says(call, "tool_calls")]);
+        // The previous build finished and was awaiting its check when the fresh message arrived:
+        // this turn clears that in memory, and recording the new conversation must not restore it.
+        ws.manifest.awaiting_check = true;
+        ws.save().unwrap();
         assert_eq!(run_api_builder(&b, &ws, true), (false, true));
+        assert!(!Workspace::open(&ws.root).unwrap().manifest.awaiting_check, "a paused builder turn is not awaiting check");
         let kept = transcript_of(&ws);
         assert!(kept.contains("list-1") && !kept.contains("THE OLD TALK"), "the new conversation is kept: {kept}");
         assert!(!Workspace::open(&ws.root).unwrap().manifest.fresh_conversation, "it has started, so the next run doesn't start another");

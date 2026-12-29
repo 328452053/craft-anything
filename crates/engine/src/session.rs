@@ -78,6 +78,22 @@ fn read_saved(project: &Project, sha256: &str) -> (Annotations, AnnotationStore)
     }
 }
 
+/// The evidence an export writes, as [`Session::evidence_set`] plans it.
+#[derive(Debug)]
+pub struct EvidenceSet<'a> {
+    /// Ids of the records the project stores, sorted and unique.
+    pub stored_ids: Vec<String>,
+    /// Loaded records whose ids the project doesn't store, newest first.
+    pub session_only: Vec<&'a Evidence>,
+}
+
+impl EvidenceSet<'_> {
+    /// How many records the export will write.
+    pub fn record_count(&self) -> usize {
+        self.stored_ids.len() + self.session_only.len()
+    }
+}
+
 /// Where the user (or agent) is looking in a target.
 #[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct Cursor {
@@ -325,14 +341,16 @@ impl Session {
     /// `Ok(None)` when no target has that id.
     pub fn close_target_saving(&mut self, id: &TargetId) -> Result<Option<(OpenTarget, bool)>, ToolError> {
         let Some(open) = self.targets.get(id) else { return Ok(None) };
+        let unchanged = open.annotations == open.annotations_base;
         let saved = match open.annotation_store {
             AnnotationStore::Unreadable(_) => {
-                let unsaved = open.annotations != open.annotations_base;
-                if unsaved {
+                if !unchanged {
                     log::warn!("closing {id} without saving its annotations: the saved file can't be read, so it was left as it is");
                 }
-                !unsaved
+                unchanged
             }
+            // Without an open project there is nowhere to save to, so changed annotations are not saved.
+            AnnotationStore::Ready if self.project.is_none() => unchanged,
             AnnotationStore::Ready => {
                 self.save_target_annotations(id)?;
                 true
@@ -467,24 +485,36 @@ impl Session {
         Err(ToolError::invalid(format!("Unknown evidence id {id}")).with_details(serde_json::json!({"reason": "missing", "evidence_id": id})))
     }
 
-    /// Every evidence record of this session, newest first like [`Session::ledger`]: the loaded ones,
-    /// then each record the project stores that the ledger doesn't hold, read from the store. Unlike
-    /// the ledger this is not capped. A stored record that can't be read is an error, so a caller
-    /// never gets a set with records silently missing.
-    pub fn all_evidence(&self) -> Result<Vec<Evidence>, ToolError> {
-        let mut out: Vec<Evidence> = self.ledger().cloned().collect();
-        if let Some(project) = &self.project {
-            for id in project.evidence_ids() {
-                if self.ledger.contains_key(&id) {
-                    continue;
-                }
-                let record = project.load_evidence(&id).map_err(|e| {
-                    ToolError::new(e.code, format!("Evidence {id} in the project can't be read ({}), so the complete set can't be made.", e.message))
-                })?;
-                out.push(record);
-            }
-        }
-        Ok(out)
+    /// The evidence an export writes, planned without reading any record: the ids the project stores
+    /// (listed fallibly, so a store that can't be read is an error and never a shorter list) and the
+    /// loaded records the project doesn't hold, which are only in this session. Read each stored
+    /// record with [`Session::read_stored_evidence`] when it is written.
+    pub fn evidence_set(&self) -> Result<EvidenceSet<'_>, ToolError> {
+        let stored_ids = match &self.project {
+            Some(project) => project.evidence_ids_checked()?,
+            None => Vec::new(),
+        };
+        let stored: std::collections::HashSet<&str> = stored_ids.iter().map(String::as_str).collect();
+        let session_only = self.ledger().filter(|e| !stored.contains(e.id.as_str())).collect();
+        Ok(EvidenceSet { stored_ids, session_only })
+    }
+
+    /// One stored record for an export. The project's file is read and checked now, even when the
+    /// record is loaded: one that was readable when it was loaded but has since been changed or
+    /// removed is an error, never silently replaced by the copy in memory. When that check passes,
+    /// the loaded copy is the one exported, so its session-specific display fields and its mark of
+    /// text from the target are kept; the stored copy's mark is kept too.
+    pub fn read_stored_evidence(&self, id: &str) -> Result<Evidence, ToolError> {
+        let Some(project) = &self.project else {
+            return Err(ToolError::new(ErrorCode::NotFound, format!("Evidence {id} is not in a project.")));
+        };
+        let stored = project
+            .load_evidence(id)
+            .map_err(|e| ToolError::new(e.code, format!("Evidence {id} in the project can't be read ({}), so the complete set can't be made.", e.message)))?;
+        Ok(match self.ledger.get(id) {
+            Some(loaded) => Evidence { carries_target_content: loaded.carries_target_content || stored.carries_target_content, ..loaded.clone() },
+            None => stored,
+        })
     }
 
     /// How many evidence records the project stores (the ones this session holds in memory or not).
@@ -1098,5 +1128,22 @@ mod tests {
         assert!(saved);
         assert!(!saved_path(&project, &a).exists(), "the active target was not saved");
         assert!(session.target(&id_a).unwrap().annotations.comments.contains_key(&0x1000), "and it stays open with its edit");
+    }
+
+    /// Without an open project there is nowhere to save annotations to: closing an edited target
+    /// says they were not saved, and closing an unchanged one says nothing needed saving.
+    #[test]
+    fn closing_without_a_project_reports_unsaved_edits() {
+        let dir = crate::testing::temp_dir();
+        let target = Target::from_bytes(dir.join("alone.bin"), "alone.bin".into(), b"\x7fELF\x02\x01 alone".to_vec());
+        let mut session = crate::testing::session();
+        let id = session.add_target(target.clone());
+        let (_closed, saved) = session.close_target_saving(&id).unwrap().unwrap();
+        assert!(saved, "nothing was changed, so nothing needed saving");
+
+        let id = session.add_target(target);
+        session.target_mut(&id).unwrap().annotations.comments.insert(0x1000, "edit".into());
+        let (_closed, saved) = session.close_target_saving(&id).unwrap().unwrap();
+        assert!(!saved, "changed annotations with no project are not saved");
     }
 }

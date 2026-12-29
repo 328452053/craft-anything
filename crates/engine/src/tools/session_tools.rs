@@ -1,12 +1,13 @@
 //! Session lifecycle, evidence bundles and unknowns.
 
-use crate::project::write_atomic;
+use crate::project::AtomicFile;
 use crate::target::{RawSpec, Target, TargetKind};
 use crate::tool::{Ctx, Effects, Requires, ToolOutput, ToolSpec, Toolset, empty_schema, parse_params, schema_of};
 use craft_anything_evidence::{ErrorCode, Evidence, Severity, ToolError, Unknown, UnknownStatus};
 use schemars::JsonSchema;
 use serde::Deserialize;
 use serde_json::{Value, json};
+use std::io::{BufWriter, Write as _};
 use std::path::PathBuf;
 
 /// The session tool's id: every MCP server lists it, so `doctor` looks for it.
@@ -376,39 +377,133 @@ fn core_evidence_export(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOutput, 
     if !path.is_absolute() {
         return Err(ToolError::invalid("path must be absolute"));
     }
-    if path.exists() && !p.overwrite {
-        return Err(ToolError::invalid(format!("{} exists", path.display())).with_remediation("Pass overwrite=true or pick another name."));
+    // A dangling symbolic link is an entry too: it counts as existing.
+    if !p.overwrite && std::fs::symlink_metadata(&path).is_ok() {
+        return Err(ToolError::invalid(format!("{} already exists, and was not replaced.", path.display()))
+            .with_remediation("Pass overwrite=true or pick another name."));
     }
-    // Every stored record, not only the ones loaded under the in-memory cap. If that can't be done
-    // completely, the error stops the export before anything is written.
-    let records = ctx.session.all_evidence()?;
+    // Which records there are is settled first, from the store's listing: a store that can't be listed
+    // stops the export here, before anything is written. Each record is then read and written on its own,
+    // so the most that is held in memory is one record.
+    let set = ctx.session.evidence_set()?;
     let unknowns: Vec<&Unknown> = ctx.session.unknowns().collect();
-    let bundle = json!({
-        "format": BUNDLE_FORMAT,
-        "version": 1,
-        "complete": true,
-        "record_count": records.len(),
-        "records": records,
-        "unknowns": unknowns,
-    });
-    let bytes = serde_json::to_vec_pretty(&bundle).map_err(|e| ToolError::internal(e.to_string()))?;
-    if bytes.len() as u64 > MAX_BUNDLE_BYTES {
-        return Err(ToolError::invalid(format!(
-            "The {} evidence records make a bundle of {} MB, more than the {} MB an import will read, so nothing was written.",
-            records.len(),
-            bytes.len() / (1024 * 1024),
-            MAX_BUNDLE_BYTES / (1024 * 1024)
-        ))
-        .with_remediation("Export evidence for a smaller set, or split the project."));
+    let record_count = set.record_count();
+    let mut out = BufWriter::new(LimitedWriter::new(AtomicFile::create(&path)?, MAX_BUNDLE_BYTES));
+    let written = write_bundle(&mut out, ctx.session, &set, &unknowns, record_count, &path);
+    if let Err(error) = written {
+        // Over the ceiling, the writer said so: that is the reason to report, not the write error it caused.
+        let over = out.get_ref().exceeded();
+        return Err(if over { bundle_too_big(record_count) } else { error });
     }
-    write_atomic(&path, &bytes)?;
+    let limited = match out.into_inner() {
+        Ok(limited) => limited,
+        // The last buffered bytes can be the ones that cross the ceiling: say so, not a write error.
+        Err(e) if e.get_ref().exceeded() => return Err(bundle_too_big(record_count)),
+        Err(e) => return Err(ToolError::io(path.display(), e.into_error())),
+    };
+    let bytes = limited.written();
+    limited.into_inner().commit(p.overwrite)?;
     Ok(ToolOutput::Value(json!({
         "path": path,
-        "bytes": bytes.len(),
-        "records": records.len(),
+        "bytes": bytes,
+        "records": record_count,
         "unknowns": unknowns.len(),
         "complete": true,
     })))
+}
+
+/// The error for a bundle that is over the import ceiling. Nothing is written when it is raised.
+fn bundle_too_big(records: usize) -> ToolError {
+    ToolError::invalid(format!(
+        "The {records} evidence records make a bundle of more than {} MB, the most an import will read, so nothing was written.",
+        MAX_BUNDLE_BYTES / (1024 * 1024)
+    ))
+    .with_remediation("Export evidence for a smaller set, or split the project.")
+}
+
+/// Writes the bundle as JSON to `out`, one record at a time: every stored record is read from the
+/// project as it is reached (so one that can't be read stops the write), then the session-only records,
+/// then the open questions. The fields are the same as the bundle has always had.
+fn write_bundle<W: std::io::Write>(
+    out: &mut W,
+    session: &crate::session::Session,
+    set: &crate::session::EvidenceSet<'_>,
+    unknowns: &[&Unknown],
+    record_count: usize,
+    path: &std::path::Path,
+) -> Result<(), ToolError> {
+    let io = |e: std::io::Error| ToolError::io(path.display(), e);
+    let json_err = |e: serde_json::Error| ToolError::internal(format!("writing the bundle: {e}"));
+    let format = serde_json::to_string(BUNDLE_FORMAT).map_err(json_err)?;
+    write!(out, "{{\n  \"format\": {format},\n  \"version\": 1,\n  \"complete\": true,\n  \"record_count\": {record_count},\n  \"records\": [").map_err(io)?;
+    let mut first = true;
+    let mut separator = |out: &mut W| -> Result<(), ToolError> {
+        if !std::mem::replace(&mut first, false) {
+            out.write_all(b",").map_err(io)?;
+        }
+        Ok(())
+    };
+    for id in &set.stored_ids {
+        let record = session.read_stored_evidence(id)?;
+        separator(out)?;
+        serde_json::to_writer_pretty(&mut *out, &record).map_err(json_err)?;
+    }
+    for record in &set.session_only {
+        separator(out)?;
+        serde_json::to_writer_pretty(&mut *out, record).map_err(json_err)?;
+    }
+    write!(out, "],\n  \"unknowns\": ").map_err(io)?;
+    serde_json::to_writer_pretty(&mut *out, unknowns).map_err(json_err)?;
+    write!(out, "\n}}").map_err(io)?;
+    Ok(())
+}
+
+/// A writer that stops once `limit` bytes have been written: the bytes past the limit are refused, and
+/// [`LimitedWriter::exceeded`] says that it was the limit that stopped the write.
+struct LimitedWriter<W> {
+    inner: W,
+    written: u64,
+    limit: u64,
+    exceeded: bool,
+}
+
+impl<W> LimitedWriter<W> {
+    fn new(inner: W, limit: u64) -> Self {
+        Self { inner, written: 0, limit, exceeded: false }
+    }
+
+    fn written(&self) -> u64 {
+        self.written
+    }
+
+    fn exceeded(&self) -> bool {
+        self.exceeded
+    }
+
+    fn into_inner(self) -> W {
+        self.inner
+    }
+}
+
+impl<W: std::io::Write> std::io::Write for LimitedWriter<W> {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        let room = usize::try_from(self.limit.saturating_sub(self.written)).unwrap_or(usize::MAX);
+        let take = buf.len().min(room);
+        let Some(head) = buf.get(..take) else {
+            return Err(std::io::Error::other("the write range is out of bounds"));
+        };
+        if head.is_empty() && !buf.is_empty() {
+            self.exceeded = true;
+            return Err(std::io::Error::other("the bundle is over its size limit"));
+        }
+        let n = self.inner.write(head)?;
+        self.written += n as u64;
+        Ok(n)
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        self.inner.flush()
+    }
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
@@ -429,8 +524,9 @@ fn core_evidence_import(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOutput, 
     if v.get("format").and_then(Value::as_str) != Some(BUNDLE_FORMAT) {
         return Err(ToolError::invalid("not a Craft Anything evidence bundle"));
     }
-    // A bundle from before completeness was recorded says nothing about it: then `complete` is false.
-    let complete = v.get("complete").and_then(Value::as_bool).unwrap_or(false);
+    // A bundle from before completeness was recorded says nothing about it: keep that as not
+    // recorded (`null`), not as recorded incomplete.
+    let complete = v.get("complete").and_then(Value::as_bool);
     let declared = v.get("record_count").and_then(Value::as_u64);
     let mut imported = 0usize;
     let mut rejected = Vec::new();
@@ -842,5 +938,20 @@ mod tests {
         let e2 = Engine::new(crate::testing::session());
         let r = e2.call("core_evidence_import", json!({"path": path}), CallOptions::new(Caller::Cli)).unwrap().to_json();
         assert_eq!(r["result"]["unknowns_added"], 1);
+        assert_eq!(r["result"]["bundle_complete"], true);
+        assert_eq!(r["result"]["bundle_record_count"], 0);
+    }
+
+    /// A bundle written before completeness and the record count were recorded reports both as not
+    /// recorded (`null`), not as incomplete or zero.
+    #[test]
+    fn an_older_bundle_reports_completeness_as_not_recorded() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("old.json");
+        std::fs::write(&path, json!({"format": BUNDLE_FORMAT, "version": 1, "records": [], "unknowns": []}).to_string()).unwrap();
+        let e = Engine::new(crate::testing::session());
+        let r = e.call("core_evidence_import", json!({"path": path}), CallOptions::new(Caller::Cli)).unwrap().to_json();
+        assert!(r["result"]["bundle_complete"].is_null(), "{}", r["result"]);
+        assert!(r["result"]["bundle_record_count"].is_null(), "{}", r["result"]);
     }
 }

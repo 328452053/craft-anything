@@ -8,7 +8,7 @@
 //! atomically; otherwise the text is returned.
 
 use super::investigation_tools::{self, Finding, HypothesisStatus, Investigation};
-use crate::project::{resolved_location, same_file, write_atomic};
+use crate::project::{resolved_location, same_file, write_atomic, write_new_atomic};
 use crate::session::Session;
 use crate::tool::{Ctx, Effects, Requires, ToolOutput, ToolSpec, Toolset, parse_params, schema_of};
 use craft_anything_evidence::{Confidence, Evidence, ToolError, Unknown};
@@ -72,18 +72,39 @@ pub(crate) fn check_destination(session: &Session, path: &Path, overwrite: bool)
                 .with_remediation("Choose another file name."));
         }
     }
+    // A symbolic link counts as an entry at its own name, dangling or not: the writer replaces the link,
+    // not what it points to. So existence is judged without following links.
+    let exists = std::fs::symlink_metadata(path).is_ok();
     if let Some(root) = session.project_root()
-        && path.exists()
-        && resolved_location(path).starts_with(resolved_location(&root))
+        && exists
+        && entry_location(path).starts_with(resolved_location(&root))
     {
         return Err(ToolError::invalid(format!("{} is a record in the open project folder, so a report can't replace it.", path.display()))
             .with_remediation("Choose a file name outside the project folder."));
     }
-    if path.exists() && !overwrite {
+    if exists && !overwrite {
         return Err(ToolError::invalid(format!("{} already exists, and was not replaced.", path.display()))
             .with_remediation("Choose another file name, or replace it with overwrite=true (--overwrite in the command line)."));
     }
     Ok(())
+}
+
+/// Where the entry at `path` really sits: its folder made canonical, its final name kept as it is. So a
+/// symbolic link at `path` is located by its own name in its real folder, not by where it points.
+fn entry_location(path: &Path) -> PathBuf {
+    match (path.parent(), path.file_name()) {
+        (Some(parent), Some(name)) if !parent.as_os_str().is_empty() => match parent.canonicalize() {
+            Ok(real) => real.join(name),
+            Err(_) => path.to_path_buf(),
+        },
+        _ => path.to_path_buf(),
+    }
+}
+
+/// Write a report to `path`. With `overwrite` it replaces what is there; without, it never replaces
+/// anything, even a file that appeared after [`check_destination`] looked.
+fn write_report(path: &Path, bytes: &[u8], overwrite: bool) -> Result<(), ToolError> {
+    if overwrite { write_atomic(path, bytes) } else { write_new_atomic(path, bytes) }
 }
 
 fn core_report_save(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOutput, ToolError> {
@@ -97,7 +118,7 @@ fn core_report_save(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOutput, Tool
         return Err(ToolError::invalid("That report is too big to save (64 MB at most)."));
     }
     check_destination(ctx.session, &path, p.overwrite)?;
-    crate::project::write_atomic(&path, p.text.as_bytes())?;
+    write_report(&path, p.text.as_bytes(), p.overwrite)?;
     Ok(ToolOutput::Value(serde_json::json!({"saved": path.display().to_string(), "bytes": p.text.len()})))
 }
 
@@ -198,15 +219,17 @@ fn core_report_write(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOutput, Too
         ReportFormat::Html => "html",
     };
 
+    // The records the appendix lists: none when the appendix is left out.
+    let listed = if p.include_evidence { records.len() } else { 0 };
     if let Some(path) = destination {
-        write_atomic(&path, text.as_bytes())?;
+        write_report(&path, text.as_bytes(), p.overwrite)?;
         Ok(ToolOutput::Value(json!({
             "path": path,
             "format": format_id,
             "bytes": text.len(),
             "findings": data.records_findings_count(),
             "evidence_records": records.len(),
-            "evidence_records_listed": records.len(),
+            "evidence_records_listed": listed,
             "evidence_records_stored": stored,
             "open_questions": unknowns.iter().filter(|u| !is_resolved(u)).count(),
         })))
@@ -217,7 +240,7 @@ fn core_report_write(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOutput, Too
             "bytes": text.len(),
             "findings": data.records_findings_count(),
             "evidence_records": records.len(),
-            "evidence_records_listed": records.len(),
+            "evidence_records_listed": listed,
             "evidence_records_stored": stored,
         })))
     }
@@ -258,6 +281,12 @@ impl ReportData<'_> {
             "{} older evidence record(s) are stored in the project but are not listed here. Export the evidence to get every record.",
             self.omitted_records()
         )
+    }
+
+    /// Whether the evidence appendix is written: when asked for and there is anything to list, or stored
+    /// records it must say it doesn't list (a project whose records can't be loaded still says so).
+    fn shows_appendix(&self) -> bool {
+        self.include_evidence && (!self.records.is_empty() || self.stored > 0)
     }
 
     fn by_id(&self) -> BTreeMap<&str, &Evidence> {
@@ -430,7 +459,7 @@ fn render_markdown(d: &ReportData<'_>) -> String {
     }
 
     // Evidence appendix
-    if d.include_evidence && !d.records.is_empty() {
+    if d.shows_appendix() {
         s.push_str(&format!("## {}\n\n", d.appendix_title()));
         if d.omitted_records() > 0 {
             s.push_str(&format!("_{}_\n\n", d.omitted_note()));
@@ -584,7 +613,7 @@ fn render_html(d: &ReportData<'_>) -> String {
         s.push_str(&format!("<p>{}</p>\n", esc(h).replace('\n', "<br>\n")));
     }
 
-    if d.include_evidence && !d.records.is_empty() {
+    if d.shows_appendix() {
         s.push_str(&format!("<h2>{}</h2>\n", esc(&d.appendix_title())));
         if d.omitted_records() > 0 {
             s.push_str(&format!("<p class=\"muted\">{}</p>\n", esc(&d.omitted_note())));
@@ -785,6 +814,8 @@ mod tests {
         let without = call(&e, "core_report_write", json!({"include_evidence": false})).unwrap();
         assert!(with["result"]["report"].as_str().unwrap().contains("## Evidence ledger"));
         assert!(!without["result"]["report"].as_str().unwrap().contains("## Evidence ledger"));
+        assert_eq!(without["result"]["evidence_records_listed"], 0, "no appendix lists no records");
+        assert_eq!(with["result"]["evidence_records_listed"], with["result"]["evidence_records"]);
     }
 
     /// A report lists at most 30 limitations and says how many it omitted, in both formats.
@@ -885,6 +916,23 @@ mod tests {
         assert!(save(&e, &record, true).is_err());
         assert!(call(&e, "core_report_write", json!({"path": record, "overwrite": true})).is_err());
         assert_eq!(std::fs::read_to_string(&record).unwrap(), "the project's own notes");
+
+        // A symbolic link inside the project is a project entry at its own name, wherever it points:
+        // the writer would replace the link itself, so it is refused like any other project file.
+        #[cfg(unix)]
+        {
+            let outside = dir.path().join("outside.md");
+            std::fs::write(&outside, "outside the project").unwrap();
+            let link = root.join("link.md");
+            std::os::unix::fs::symlink(&outside, &link).unwrap();
+            assert!(save(&e, &link, true).is_err(), "a link in the project pointing out of it");
+            assert!(std::fs::symlink_metadata(&link).unwrap().file_type().is_symlink(), "the link is kept");
+            assert_eq!(std::fs::read_to_string(&outside).unwrap(), "outside the project");
+            let dangling = root.join("dangling.md");
+            std::os::unix::fs::symlink(dir.path().join("missing.md"), &dangling).unwrap();
+            assert!(save(&e, &dangling, true).is_err(), "a dangling link in the project");
+            assert!(std::fs::symlink_metadata(&dangling).unwrap().file_type().is_symlink(), "the dangling link is kept");
+        }
     }
 
     /// A Markdown report goes only to a Markdown name, and an HTML report only to an HTML name.
@@ -928,5 +976,14 @@ mod tests {
         assert!(html.contains("Evidence ledger (1 of 3 stored records)"), "html states the count too");
         let result = call(&e, "core_report_write", json!({})).unwrap();
         assert_eq!((result["result"]["evidence_records_listed"].clone(), result["result"]["evidence_records_stored"].clone()), (json!(1), json!(3)));
+
+        // With nothing loaded at all, the appendix still says what it does not list, in both formats.
+        e.session().clear_ledger();
+        let text = call(&e, "core_report_write", json!({})).unwrap()["result"]["report"].as_str().unwrap().to_string();
+        assert!(text.contains("Evidence ledger (0 of 3 stored records)"), "{text}");
+        assert!(text.contains("3 older evidence record(s) are stored in the project but are not listed here"), "{text}");
+        let html = call(&e, "core_report_write", json!({"format": "html"})).unwrap()["result"]["report"].as_str().unwrap().to_string();
+        assert!(html.contains("Evidence ledger (0 of 3 stored records)"), "{html}");
+        assert!(html.contains("3 older evidence record(s) are stored in the project but are not listed here"), "{html}");
     }
 }

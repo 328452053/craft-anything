@@ -1769,12 +1769,17 @@ impl Worker {
             ws.manifest.agent_session = None;
             ws.manifest.agent_session_deep = None;
         }
+        // This turn cleared `awaiting_check` before the builder started, in memory only. Recording
+        // the fresh conversation reloads the saved manifest, so the cleared flag goes in the
+        // closure too: a cancelled turn must not restore it and make the next run check-only.
+        ws.manifest.awaiting_check = false;
         let set = ws.set_person(|m| {
             if forget_session {
                 m.agent_session = None;
                 m.agent_session_deep = None;
             }
             m.fresh_conversation = false;
+            m.awaiting_check = false;
         });
         if let Err(e) = set {
             let text = format!("Couldn't record that the new builder conversation has started ({}), so the next build starts another one.", e.message);

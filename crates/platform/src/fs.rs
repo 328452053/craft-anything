@@ -263,6 +263,104 @@ fn write_impl(path: &Path, bytes: &[u8], private: bool) -> Result<(), ToolError>
     result
 }
 
+/// Write `bytes` to a new file at `path` without ever replacing one that exists. Equivalent to
+/// `AtomicFile::create`, a write, then `commit(false)`: the caller's earlier check of `path` can be
+/// stale, so the no-replace rule is enforced at the moment the file appears.
+pub fn write_new_atomic(path: &Path, bytes: &[u8]) -> Result<(), ToolError> {
+    let mut file = AtomicFile::create(path)?;
+    std::io::Write::write_all(&mut file, bytes).map_err(|e| ToolError::io(path.display(), e))?;
+    file.commit(false)
+}
+
+/// A file written in full under a temporary name in its destination's folder, then moved into
+/// place by [`AtomicFile::commit`]. Dropping it without committing removes the temporary file, so a
+/// failed or abandoned write leaves nothing behind and the destination is untouched.
+#[derive(Debug)]
+pub struct AtomicFile {
+    dest: PathBuf,
+    tmp: PathBuf,
+    file: Option<std::fs::File>,
+    /// True until the temporary name has gone (renamed or removed); only then may Drop remove it.
+    tmp_present: bool,
+}
+
+impl AtomicFile {
+    /// Reserve a new temporary file beside `dest`, creating the folder if needed.
+    pub fn create(dest: &Path) -> Result<AtomicFile, ToolError> {
+        let dir = match dest.parent() {
+            Some(d) if !d.as_os_str().is_empty() => d.to_path_buf(),
+            Some(_) => PathBuf::from("."),
+            None => return Err(ToolError::invalid(format!("{} has no parent folder", dest.display()))),
+        };
+        std::fs::create_dir_all(&dir).map_err(|e| ToolError::io(dir.display(), e))?;
+        let (tmp, file) = create_temp(&dir, dest, false, &COUNTER)?;
+        Ok(AtomicFile { dest: dest.to_path_buf(), tmp, file: Some(file), tmp_present: true })
+    }
+
+    /// Flush the bytes to disk and put the file at its destination. With `replace` an existing file
+    /// there is renamed over (keeping its permissions). Without it the file is hard-linked into place,
+    /// which fails with "already exists" when the destination exists, a dangling symbolic link
+    /// included; nothing is replaced in that case. The temporary name is removed either way.
+    pub fn commit(mut self, replace: bool) -> Result<(), ToolError> {
+        let Some(file) = self.file.take() else {
+            return Err(ToolError::internal("an atomic file was committed twice"));
+        };
+        let result = (|| {
+            if replace && let Ok(existing) = std::fs::metadata(&self.dest) {
+                std::fs::set_permissions(&self.tmp, existing.permissions()).map_err(|e| ToolError::io(self.tmp.display(), e))?;
+            }
+            file.sync_all().map_err(|e| ToolError::io(self.tmp.display(), e))?;
+            drop(file);
+            if replace {
+                rename_retrying(&self.tmp, &self.dest).map_err(|e| ToolError::io(self.dest.display(), e))?;
+                // The temporary name is gone after a rename, so it is not removed again below.
+                self.tmp_present = false;
+                return Ok(());
+            }
+            match std::fs::hard_link(&self.tmp, &self.dest) {
+                Ok(()) => Ok(()),
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+                    Err(ToolError::invalid(format!("{} already exists, and was not replaced.", self.dest.display()))
+                        .with_remediation("Choose another file name, or replace it with overwrite=true."))
+                }
+                Err(e) => Err(ToolError::io(self.dest.display(), e)),
+            }
+        })();
+        self.remove_temp();
+        result
+    }
+
+    fn remove_temp(&mut self) {
+        if self.tmp_present {
+            self.tmp_present = false;
+            let _ = std::fs::remove_file(&self.tmp);
+        }
+    }
+}
+
+impl std::io::Write for AtomicFile {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        match self.file.as_mut() {
+            Some(file) => file.write(buf),
+            None => Err(std::io::Error::other("the atomic file is already committed")),
+        }
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        match self.file.as_mut() {
+            Some(file) => file.flush(),
+            None => Ok(()),
+        }
+    }
+}
+
+impl Drop for AtomicFile {
+    fn drop(&mut self) {
+        self.file = None;
+        self.remove_temp();
+    }
+}
+
 /// Reserve a short, new temporary file before entering the cleanup scope. A collision belongs to
 /// another write, so it must never be truncated or removed by this call.
 fn create_temp(dir: &Path, destination: &Path, private: bool, counter: &AtomicU64) -> Result<(std::path::PathBuf, std::fs::File), ToolError> {
@@ -519,6 +617,63 @@ pub fn create_new_within(root: &Path, parts: &[&str]) -> Result<(std::fs::File, 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn names_in(dir: &Path) -> Vec<String> {
+        let mut names: Vec<String> = std::fs::read_dir(dir).unwrap().flatten().map(|e| e.file_name().to_string_lossy().into_owned()).collect();
+        names.sort();
+        names
+    }
+
+    /// A file that appears after the caller looked (the race the no-replace write exists for) is kept,
+    /// the write is refused, and no temporary file is left behind.
+    #[test]
+    fn a_no_replace_write_keeps_a_file_created_after_the_check() {
+        let dir = tempfile::tempdir().unwrap();
+        let dest = dir.path().join("report.md");
+        // The caller's existence check passed here; another writer creates the file before the commit.
+        let mut file = AtomicFile::create(&dest).unwrap();
+        std::io::Write::write_all(&mut file, b"ours").unwrap();
+        std::fs::write(&dest, b"theirs").unwrap();
+        let err = file.commit(false).unwrap_err();
+        assert!(err.message.contains("already exists"), "{}", err.message);
+        assert_eq!(std::fs::read(&dest).unwrap(), b"theirs");
+        assert_eq!(names_in(dir.path()), vec!["report.md".to_string()], "the temporary file is removed");
+    }
+
+    #[test]
+    fn a_no_replace_write_refuses_a_dangling_symlink_and_leaves_it_alone() {
+        let dir = tempfile::tempdir().unwrap();
+        let dest = dir.path().join("link.md");
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(dir.path().join("missing-target.md"), &dest).unwrap();
+            assert!(write_new_atomic(&dest, b"x").is_err());
+            assert!(std::fs::symlink_metadata(&dest).unwrap().file_type().is_symlink(), "the link itself is kept");
+            assert_eq!(names_in(dir.path()), vec!["link.md".to_string()]);
+        }
+    }
+
+    #[test]
+    fn a_no_replace_write_creates_a_new_file_and_leaves_no_temporary_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let dest = dir.path().join("fresh").join("out.html");
+        write_new_atomic(&dest, b"<p>hi</p>").unwrap();
+        assert_eq!(std::fs::read(&dest).unwrap(), b"<p>hi</p>");
+        assert_eq!(names_in(&dir.path().join("fresh")), vec!["out.html".to_string()]);
+    }
+
+    #[test]
+    fn an_abandoned_atomic_file_leaves_the_destination_and_the_folder_untouched() {
+        let dir = tempfile::tempdir().unwrap();
+        let dest = dir.path().join("kept.txt");
+        std::fs::write(&dest, b"before").unwrap();
+        {
+            let mut file = AtomicFile::create(&dest).unwrap();
+            std::io::Write::write_all(&mut file, b"half a file").unwrap();
+        }
+        assert_eq!(std::fs::read(&dest).unwrap(), b"before");
+        assert_eq!(names_in(dir.path()), vec!["kept.txt".to_string()]);
+    }
 
     #[test]
     fn creates_nested_files_within_a_folder() {
