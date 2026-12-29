@@ -730,7 +730,13 @@ fn dispatch(io: &mut Io<'_>, cli: Cli) -> i32 {
         Command::Capabilities => capabilities(io, &cli, f),
         Command::Triage { path } => triage(io, &cli, path, f),
         Command::Report { path, html, out, overwrite, no_evidence } => {
-            report(io, &cli, path.as_deref(), if *html { "html" } else { "markdown" }, out.as_deref(), *overwrite, *no_evidence, f)
+            let opts = ReportOptions {
+                format: if *html { "html" } else { "markdown" },
+                out_file: out.as_deref(),
+                overwrite: *overwrite,
+                no_evidence: *no_evidence,
+            };
+            report(io, &cli, path.as_deref(), &opts, f)
         }
         Command::Chat(a) => ai_cmd::chat(io, &cli, a),
         Command::Rebuild(a) => rebuild_cmd::rebuild(io, &cli, a),
@@ -865,7 +871,15 @@ fn triage(io: &mut Io<'_>, cli: &Cli, path: &str, f: Format) -> i32 {
     }
 }
 
-fn report(io: &mut Io<'_>, cli: &Cli, path: Option<&str>, format: &str, out_file: Option<&Path>, overwrite: bool, no_evidence: bool, f: Format) -> i32 {
+/// The options of `craft-anything-cli report`, grouped so the handler keeps a short argument list.
+struct ReportOptions<'a> {
+    format: &'a str,
+    out_file: Option<&'a Path>,
+    overwrite: bool,
+    no_evidence: bool,
+}
+
+fn report(io: &mut Io<'_>, cli: &Cli, path: Option<&str>, opts: &ReportOptions<'_>, f: Format) -> i32 {
     let engine = match make_engine_in(&cli.context, cli.project.as_deref(), cli.deep_for_run()) {
         Ok(e) => e,
         Err(e) => return fail(io, &e, f),
@@ -873,14 +887,14 @@ fn report(io: &mut Io<'_>, cli: &Cli, path: Option<&str>, format: &str, out_file
     let cancel = interrupt_token(io, &cli.context);
     // The report tool writes the file itself when given an absolute path; otherwise it returns the
     // text and we print it (raw, so the Markdown/HTML is usable directly).
-    let out_abs = match out_file {
+    let out_abs = match opts.out_file {
         Some(p) => match std::path::absolute(p) {
             Ok(a) => Some(a),
             Err(e) => return fail(io, &ToolError::io(p.display(), e), f),
         },
         None => None,
     };
-    let mut params = json!({"format": format, "include_evidence": !no_evidence, "overwrite": overwrite});
+    let mut params = json!({"format": opts.format, "include_evidence": !opts.no_evidence, "overwrite": opts.overwrite});
     if let (Some(a), Some(m)) = (&out_abs, params.as_object_mut()) {
         m.insert("path".into(), json!(a));
     }
