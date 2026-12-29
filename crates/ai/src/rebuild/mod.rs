@@ -1761,11 +1761,22 @@ impl Worker {
     /// project keeps one session with the mode it ran in, so clearing both forgets it in either
     /// mode, and a mode left over without a session can't outlive the request.
     fn fresh_conversation_started(&self, ws: &mut Workspace, agent: &dyn Conversation) {
-        if agent.session_id().is_none() {
+        let forget_session = agent.session_id().is_none();
+        // `set_person` starts from the project file as saved now, so the clearing goes in its
+        // closure to be written. The copy in memory is cleared too, as before, for when the
+        // save fails and this run goes on with its own copy.
+        if forget_session {
             ws.manifest.agent_session = None;
             ws.manifest.agent_session_deep = None;
         }
-        if let Err(e) = ws.set_person(|m| m.fresh_conversation = false) {
+        let set = ws.set_person(|m| {
+            if forget_session {
+                m.agent_session = None;
+                m.agent_session_deep = None;
+            }
+            m.fresh_conversation = false;
+        });
+        if let Err(e) = set {
             let text = format!("Couldn't record that the new builder conversation has started ({}), so the next build starts another one.", e.message);
             self.emit(RunEvent::Agent(AgentEvent::Status { text }));
         }
