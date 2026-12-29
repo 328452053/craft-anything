@@ -395,12 +395,11 @@ fn core_evidence_export(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOutput, 
         let over = out.get_ref().exceeded();
         return Err(if over { bundle_too_big(record_count) } else { error });
     }
-    let limited = match out.into_inner() {
-        Ok(limited) => limited,
-        // The last buffered bytes can be the ones that cross the ceiling: say so, not a write error.
-        Err(e) if e.get_ref().exceeded() => return Err(bundle_too_big(record_count)),
-        Err(e) => return Err(ToolError::io(path.display(), e.into_error())),
-    };
+    // The last buffered bytes can be the ones that cross the ceiling: say so, not a write error.
+    if let Err(error) = out.flush() {
+        return Err(if out.get_ref().exceeded() { bundle_too_big(record_count) } else { ToolError::io(path.display(), error) });
+    }
+    let limited = out.into_inner().map_err(|e| ToolError::io(path.display(), e.into_error()))?;
     let bytes = limited.written();
     limited.into_inner().commit(p.overwrite)?;
     Ok(ToolOutput::Value(json!({
@@ -948,7 +947,7 @@ mod tests {
     fn an_older_bundle_reports_completeness_as_not_recorded() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("old.json");
-        std::fs::write(&path, json!({"format": BUNDLE_FORMAT, "version": 1, "records": [], "unknowns": []}).to_string()).unwrap();
+        std::fs::write(&path, json!({"format": super::BUNDLE_FORMAT, "version": 1, "records": [], "unknowns": []}).to_string()).unwrap();
         let e = Engine::new(crate::testing::session());
         let r = e.call("core_evidence_import", json!({"path": path}), CallOptions::new(Caller::Cli)).unwrap().to_json();
         assert!(r["result"]["bundle_complete"].is_null(), "{}", r["result"]);
