@@ -13,7 +13,7 @@ use schemars::JsonSchema;
 use serde::Deserialize;
 use serde_json::{Value, json};
 use std::collections::HashMap;
-use std::io::Write as _;
+use std::io::{Read as _, Write as _};
 use std::path::{Component, Path, PathBuf};
 
 pub fn specs() -> Vec<ToolSpec> {
@@ -631,6 +631,93 @@ pub(crate) fn safe_components(name: &str) -> Result<Vec<String>, &'static str> {
     Ok(out)
 }
 
+/// How the folder an extraction writes into compares names.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) struct DestinationRules {
+    /// Names that differ only in case are one file. Windows and macOS folders are like this by default; other folders compare names as written.
+    pub case_insensitive: bool,
+}
+
+impl DestinationRules {
+    /// The rules for the folder on this platform: Windows and macOS are case-insensitive by default, Linux is case-sensitive.
+    pub(crate) fn of_this_platform() -> Self {
+        Self { case_insensitive: cfg!(any(windows, target_os = "macos")) }
+    }
+}
+
+/// The files and folders a ZIP extraction has planned to write, by normalized path components.
+/// A name clashes when it is planned already, or when it would need a planned file as a folder
+/// (or a planned folder as a file). Under case-insensitive rules a component is compared folded to
+/// lower case, so `A.txt` and `a.txt` clash; under case-sensitive rules they don't.
+///
+/// The plan is a trie of components, so each planned component is retained once. Keeping every
+/// prefix as its own list would cost O(n²) for a member with n components, and a ZIP name can
+/// hold tens of thousands of them. The trie is an arena with indices, so it never recurses.
+#[derive(Default)]
+struct PlannedPaths {
+    /// Node 0 is the root folder; empty until the first plan.
+    nodes: Vec<PlannedNode>,
+    rules: DestinationRules,
+}
+
+#[derive(Default)]
+struct PlannedNode {
+    file: bool,
+    folder: bool,
+    children: std::collections::HashMap<String, usize>,
+}
+
+impl PlannedPaths {
+    fn for_destination(rules: DestinationRules) -> Self {
+        Self { nodes: Vec::new(), rules }
+    }
+
+    /// The key a component is compared by under the destination's rules.
+    fn key<'a>(&self, name: &'a str) -> std::borrow::Cow<'a, str> {
+        if self.rules.case_insensitive { std::borrow::Cow::Owned(name.to_lowercase()) } else { std::borrow::Cow::Borrowed(name) }
+    }
+
+    fn conflicts(&self, comps: &[String]) -> bool {
+        let mut at = 0;
+        for (i, c) in comps.iter().enumerate() {
+            let Some(&next) = self.nodes.get(at).and_then(|n| n.children.get(self.key(c).as_ref())) else {
+                return false;
+            };
+            // A planned file at a strict prefix of `comps` would have to be a folder.
+            if i + 1 < comps.len() && self.nodes[next].file {
+                return true;
+            }
+            at = next;
+        }
+        self.nodes.get(at).is_some_and(|n| n.file || n.folder)
+    }
+
+    fn plan(&mut self, comps: &[String]) {
+        if self.nodes.is_empty() {
+            self.nodes.push(PlannedNode::default());
+        }
+        let mut at = 0;
+        for (i, c) in comps.iter().enumerate() {
+            at = self.child(at, c);
+            if i + 1 < comps.len() {
+                self.nodes[at].folder = true;
+            }
+        }
+        self.nodes[at].file = true;
+    }
+
+    fn child(&mut self, at: usize, name: &str) -> usize {
+        if let Some(&next) = self.nodes[at].children.get(self.key(name).as_ref()) {
+            return next;
+        }
+        let next = self.nodes.len();
+        self.nodes.push(PlannedNode::default());
+        let key = self.key(name).into_owned();
+        self.nodes[at].children.insert(key, next);
+        next
+    }
+}
+
 /// Write a file under `root`, never overwriting and never leaving `root`.
 pub(crate) fn write_new_file(root: &Path, rel: &[String], bytes: &[u8]) -> Result<PathBuf, String> {
     let mut path = root.to_path_buf();
@@ -992,6 +1079,224 @@ fn default_extract_files() -> usize {
     100_000
 }
 
+/// Why a member is skipped when the byte budget has no room for it.
+const LIMIT_REASON: &str = "file count or size limit reached";
+
+/// The most bytes one name part may hold: 255 on ext4, APFS and NTFS. NTFS counts UTF-16 units and a
+/// character takes at least as many UTF-8 bytes as UTF-16 units, so this never admits a name NTFS refuses.
+const MAX_NAME_PART_BYTES: usize = 255;
+
+/// The most path components one member's name may have. Real archive members nest far shallower than
+/// this, and a name with thousands of components is not a plausible file. Whether such a member can be
+/// written must not depend on the destination OS's path-length rules (a Windows host with long paths
+/// accepts what a Linux host's PATH_MAX refuses), so the same limit applies everywhere.
+const MAX_MEMBER_COMPONENTS: usize = 128;
+
+/// What the write loop does with one collected member.
+enum Member<'a> {
+    /// Bytes already in memory, inside the archive.
+    Data(&'a [u8]),
+    /// Bytes read out of the archive or a sidecar folder.
+    Owned(Vec<u8>),
+    /// Not written; listed as skipped with this reason.
+    Skip(String),
+}
+
+/// What an archive's members come to once refusals, clashes and the byte budget are settled.
+struct Collected<'a> {
+    /// Each member's name and either its data or why it is skipped, in archive order.
+    members: Vec<(String, Member<'a>)>,
+    /// Members whose integrity check failed, for the evidence.
+    contradictions: Vec<Value>,
+    /// The archive's listing was cut short.
+    listing_truncated: bool,
+}
+
+/// The components a member is written to, or why it can never be: [`safe_components`], and a part a
+/// destination folder can't hold.
+fn member_components(name: &str) -> Result<Vec<String>, String> {
+    let comps = safe_components(name).map_err(str::to_string)?;
+    if comps.len() > MAX_MEMBER_COMPONENTS {
+        return Err(format!("a name has more than {MAX_MEMBER_COMPONENTS} path components, the most a member may have"));
+    }
+    if comps.iter().any(|c| c.len() > MAX_NAME_PART_BYTES) {
+        return Err(format!("a name part is longer than {MAX_NAME_PART_BYTES} bytes, the most a folder accepts"));
+    }
+    Ok(comps)
+}
+
+/// [`member_components`], also refusing a name that clashes with a planned file or folder. Refusals
+/// are settled here, before anything is charged against the byte budget.
+fn writable_components(planned: &PlannedPaths, name: &str) -> Result<Vec<String>, String> {
+    let comps = member_components(name)?;
+    if planned.conflicts(&comps) {
+        return Err("conflicts with a file or folder of the same name".into());
+    }
+    Ok(comps)
+}
+
+/// The member a refused ZIP member becomes. It is not written and is charged nothing against the
+/// written budget. Its CRC is still checked when it fits the allowance `verified` has left, so a
+/// broken one is reported as a contradiction exactly as a written one would be. Decoding can run up
+/// to the whole allowance before it fails, so a read that fails spends the rest of it.
+fn refused_zip_member(bytes: &[u8], e: &zip::ZipEntry, max: u64, verified: &mut u64, contradictions: &mut Vec<Value>, refusal: String) -> Member<'static> {
+    let room = max.saturating_sub(*verified);
+    if e.uncompressed_size <= room {
+        match zip::read_entry_unverified(bytes, e, room) {
+            Ok(d) => {
+                *verified = verified.saturating_add(d.len() as u64);
+                let found = zip::crc32(&d);
+                if found != e.crc32 {
+                    let err = zip::ZipError::CrcMismatch { expected: e.crc32, found };
+                    contradictions.push(json!({"path": e.name, "reason": err.to_string()}));
+                }
+            }
+            Err(_) => *verified = max,
+        }
+    }
+    Member::Skip(refusal)
+}
+
+/// Collect an archive's members without touching the disk. Only members that will be written are
+/// charged against `p.max_bytes`. A refused member (a name that can't be written, or one that clashes
+/// with a planned file or folder) is charged nothing: a ZIP one still has its CRC checked, within a
+/// separate allowance of the same size, so a broken one stays a refusal. `rules` says how the
+/// destination compares names.
+fn collect_members<'a>(
+    kind: &str,
+    name: &str,
+    archive: &Path,
+    bytes: &'a [u8],
+    p: &ExtractArtifactParams,
+    rules: DestinationRules,
+) -> Result<Collected<'a>, ToolError> {
+    let mut members: Vec<(String, Member<'a>)> = Vec::new();
+    let mut contradictions = Vec::new();
+    let listing_truncated;
+    // Bytes of the members that will be written: the budget is spent on these only.
+    let mut collected = 0u64;
+    let mut planned = PlannedPaths::for_destination(rules);
+    match kind {
+        "asar" => {
+            let a = asar::parse(bytes, p.max_files.saturating_mul(2)).map_err(|e| ToolError::new(ErrorCode::GarbledOutput, e.to_string()))?;
+            listing_truncated = a.truncated;
+            for r in &a.rejected_names {
+                members.push((r.clone(), Member::Skip("name could escape the folder".into())));
+            }
+            for e in a.entries.iter().filter(|e| e.kind == asar::AsarKind::File) {
+                if e.unpacked {
+                    let member = match writable_components(&planned, &e.path) {
+                        Err(refusal) => Member::Skip(refusal),
+                        Ok(comps) => {
+                            let side = PathBuf::from(format!("{}.unpacked", archive.display()));
+                            let src = comps.iter().fold(side, |acc, x| acc.join(x));
+                            let room = p.max_bytes.saturating_sub(collected);
+                            match std::fs::symlink_metadata(&src) {
+                                Ok(m) if m.is_file() && m.len() > room => Member::Skip(LIMIT_REASON.into()),
+                                Ok(m) if m.is_file() => {
+                                    // Read at most the remaining budget plus one byte, so a file that grows
+                                    // after its metadata was checked cannot be read whole past the limit.
+                                    let read = std::fs::File::open(&src).and_then(|f| {
+                                        let mut b = Vec::new();
+                                        f.take(room.saturating_add(1)).read_to_end(&mut b)?;
+                                        Ok(b)
+                                    });
+                                    match read {
+                                        Ok(b) if b.len() as u64 > room => Member::Skip(LIMIT_REASON.into()),
+                                        Ok(b) => {
+                                            collected = collected.saturating_add(b.len() as u64);
+                                            planned.plan(&comps);
+                                            Member::Owned(b)
+                                        }
+                                        Err(err) => Member::Skip(err.to_string()),
+                                    }
+                                }
+                                _ => Member::Skip("unpacked file not found beside the archive".into()),
+                            }
+                        }
+                    };
+                    members.push((e.path.clone(), member));
+                    continue;
+                }
+                match asar::file_bytes(bytes, &a, e) {
+                    Some(d) => {
+                        if let Some(i) = &e.integrity
+                            && i.algorithm.eq_ignore_ascii_case("sha256")
+                            && sha256_hex(d) != i.hash
+                        {
+                            contradictions.push(json!({"path": e.path, "reason": "ASAR integrity hash does not match"}));
+                        }
+                        // Packed bytes are already in memory, but they are charged here too, so the unpacked sidecars planned after them see the budget they will really have.
+                        let member = match writable_components(&planned, &e.path) {
+                            Err(refusal) => Member::Skip(refusal),
+                            Ok(_) if collected.saturating_add(d.len() as u64) > p.max_bytes => Member::Skip(LIMIT_REASON.into()),
+                            Ok(comps) => {
+                                collected = collected.saturating_add(d.len() as u64);
+                                planned.plan(&comps);
+                                Member::Data(d)
+                            }
+                        };
+                        members.push((e.path.clone(), member));
+                    }
+                    None => members.push((e.path.clone(), Member::Skip("data lies outside the archive".into()))),
+                }
+            }
+        }
+        "zip" | "apk" | "ipa" | "jar" | "hap" | "msix" => {
+            let z = zip::parse(bytes, p.max_files.saturating_mul(2)).map_err(|e| ToolError::new(ErrorCode::GarbledOutput, e.to_string()))?;
+            listing_truncated = z.truncated;
+            // Bytes decoded only to check the CRC of refused members, kept apart from the written budget.
+            let mut verified = 0u64;
+            for e in z.entries.iter().filter(|e| !e.is_dir) {
+                if let Some(kind) = e.special_kind() {
+                    members.push((e.name.clone(), Member::Skip(format!("{kind} member is not a regular file"))));
+                    continue;
+                }
+                let member = match writable_components(&planned, &e.name) {
+                    Err(refusal) => refused_zip_member(bytes, e, p.max_bytes, &mut verified, &mut contradictions, refusal),
+                    Ok(comps) => {
+                        let room = p.max_bytes.saturating_sub(collected);
+                        // Skipped without being unpacked or CRC-checked: it is past the budget.
+                        if e.uncompressed_size > room {
+                            Member::Skip(LIMIT_REASON.into())
+                        } else {
+                            match zip::read_entry(bytes, e, room) {
+                                Ok(d) => {
+                                    collected = collected.saturating_add(d.len() as u64);
+                                    planned.plan(&comps);
+                                    Member::Owned(d)
+                                }
+                                Err(err @ zip::ZipError::CrcMismatch { .. }) => {
+                                    contradictions.push(json!({"path": e.name, "reason": err.to_string()}));
+                                    if p.if_tampered == IntegrityPolicy::Continue {
+                                        match zip::read_entry_unverified(bytes, e, room) {
+                                            Ok(d) => {
+                                                collected = collected.saturating_add(d.len() as u64);
+                                                planned.plan(&comps);
+                                                Member::Owned(d)
+                                            }
+                                            Err(read_err) => Member::Skip(read_err.to_string()),
+                                        }
+                                    } else {
+                                        Member::Skip(err.to_string())
+                                    }
+                                }
+                                Err(err) => Member::Skip(err.to_string()),
+                            }
+                        }
+                    }
+                };
+                members.push((e.name.clone(), member));
+            }
+        }
+        other => {
+            return Err(ToolError::unsupported(format!("{name} is a {other} file, not an archive this tool extracts"))
+                .with_remediation("core_archive_extract handles ZIP-based packages (zip, apk, ipa, jar, hap, msix) and Electron ASAR archives."));
+        }
+    }
+    Ok(Collected { members, contradictions, listing_truncated })
+}
+
 fn core_archive_extract(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOutput, ToolError> {
     let p: ExtractArtifactParams = parse_params(params)?;
     let path = target_path(ctx, p.path.as_deref())?;
@@ -1003,85 +1308,7 @@ fn core_archive_extract(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOutput, 
     let bytes = read_capped(&path, crate::target::MAX_TARGET_BYTES)?;
     let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
     let kind = craft_anything_analysis::js_inventory::sniff_kind(&bytes, &name);
-    // Collect (name, bytes-or-error) without touching the disk first.
-    enum Member<'a> {
-        Data(&'a [u8]),
-        Owned(Vec<u8>),
-        Skip(String),
-    }
-    let mut members: Vec<(String, Member<'_>)> = Vec::new();
-    let mut contradictions = Vec::new();
-    let listing_truncated;
-    match kind {
-        "asar" => {
-            let a = asar::parse(&bytes, p.max_files.saturating_mul(2)).map_err(|e| ToolError::new(ErrorCode::GarbledOutput, e.to_string()))?;
-            listing_truncated = a.truncated;
-            for r in &a.rejected_names {
-                members.push((r.clone(), Member::Skip("name could escape the folder".into())));
-            }
-            for e in a.entries.iter().filter(|e| e.kind == asar::AsarKind::File) {
-                if e.unpacked {
-                    let side = PathBuf::from(format!("{}.unpacked", path.display()));
-                    match safe_components(&e.path) {
-                        Ok(c) => {
-                            let src = c.iter().fold(side, |acc, x| acc.join(x));
-                            match std::fs::symlink_metadata(&src) {
-                                Ok(m) if m.is_file() && m.len() <= p.max_bytes => match std::fs::read(&src) {
-                                    Ok(b) => members.push((e.path.clone(), Member::Owned(b))),
-                                    Err(err) => members.push((e.path.clone(), Member::Skip(err.to_string()))),
-                                },
-                                _ => members.push((e.path.clone(), Member::Skip("unpacked file not found beside the archive".into()))),
-                            }
-                        }
-                        Err(r) => members.push((e.path.clone(), Member::Skip(r.into()))),
-                    }
-                    continue;
-                }
-                match asar::file_bytes(&bytes, &a, e) {
-                    Some(d) => {
-                        if let Some(i) = &e.integrity
-                            && i.algorithm.eq_ignore_ascii_case("sha256")
-                            && sha256_hex(d) != i.hash
-                        {
-                            contradictions.push(json!({"path": e.path, "reason": "ASAR integrity hash does not match"}));
-                        }
-                        members.push((e.path.clone(), Member::Data(d)));
-                    }
-                    None => members.push((e.path.clone(), Member::Skip("data lies outside the archive".into()))),
-                }
-            }
-        }
-        "zip" | "apk" | "ipa" | "jar" | "hap" | "msix" => {
-            let z = zip::parse(&bytes, p.max_files.saturating_mul(2)).map_err(|e| ToolError::new(ErrorCode::GarbledOutput, e.to_string()))?;
-            listing_truncated = z.truncated;
-            for e in z.entries.iter().filter(|e| !e.is_dir) {
-                if let Some(kind) = e.special_kind() {
-                    members.push((e.name.clone(), Member::Skip(format!("{kind} member is not a regular file"))));
-                    continue;
-                }
-                match zip::read_entry(&bytes, e, p.max_bytes) {
-                    Ok(d) => members.push((e.name.clone(), Member::Owned(d))),
-                    Err(err @ zip::ZipError::CrcMismatch { .. }) => {
-                        contradictions.push(json!({"path": e.name, "reason": err.to_string()}));
-                        let m = if p.if_tampered == IntegrityPolicy::Continue {
-                            match zip::read_entry_unverified(&bytes, e, p.max_bytes) {
-                                Ok(d) => Member::Owned(d),
-                                Err(read_err) => Member::Skip(read_err.to_string()),
-                            }
-                        } else {
-                            Member::Skip(err.to_string())
-                        };
-                        members.push((e.name.clone(), m));
-                    }
-                    Err(err) => members.push((e.name.clone(), Member::Skip(err.to_string()))),
-                }
-            }
-        }
-        other => {
-            return Err(ToolError::unsupported(format!("{name} is a {other} file, not an archive this tool extracts"))
-                .with_remediation("core_archive_extract handles ZIP-based packages (zip, apk, ipa, jar, hap, msix) and Electron ASAR archives."));
-        }
-    }
+    let Collected { members, contradictions, listing_truncated } = collect_members(kind, &name, &path, &bytes, &p, DestinationRules::of_this_platform())?;
     if !contradictions.is_empty() && p.if_tampered == IntegrityPolicy::Fail {
         return Err(ToolError::new(ErrorCode::FileHashMismatch, format!("{} member(s) fail their integrity check", contradictions.len()))
             .with_remediation("Pass if_tampered=continue to extract anyway.")
@@ -1107,7 +1334,7 @@ fn core_archive_extract(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOutput, 
             skipped.push(json!({"path": mname, "reason": "file count or size limit reached"}));
             continue;
         }
-        let comps = match safe_components(mname) {
+        let comps = match member_components(mname) {
             Ok(c) => c,
             Err(r) => {
                 skipped.push(json!({"path": mname, "reason": r}));
@@ -1667,6 +1894,171 @@ mod tests {
         assert_eq!(r["contradictions"].as_array().unwrap().len(), 1);
         let out = std::path::PathBuf::from(r["output_directory"].as_str().unwrap());
         assert_eq!(std::fs::read(out.join("a.txt")).unwrap(), b"jello");
+    }
+
+    #[test]
+    fn extract_skips_members_past_max_bytes_without_unpacking_them() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut z = fx::zip_stored(&[("a.txt", b"hello"), ("b.txt", b"world")]);
+        // Corrupt b.txt so its CRC would fail if it were unpacked.
+        let pos = z.windows(5).position(|w| w == b"world").unwrap();
+        z[pos] = b'j';
+        let p = dir.path().join("limit.zip");
+        std::fs::write(&p, &z).unwrap();
+        let e = Engine::new(crate::testing::session());
+        let ok = call(&e, "core_archive_extract", json!({"path": p, "max_bytes": 5})).unwrap();
+        let r = &ok["result"];
+        assert_eq!(r["files_written"], 1, "{r}");
+        assert!(r["contradictions"].as_array().unwrap().is_empty(), "{r}");
+        let sk = r["skipped"].as_array().unwrap();
+        assert_eq!(sk.len(), 1, "{r}");
+        assert_eq!(sk[0]["path"], "b.txt");
+        assert!(sk[0]["reason"].as_str().unwrap().contains("limit"));
+        std::fs::remove_dir_all(r["output_directory"].as_str().unwrap()).unwrap();
+    }
+
+    #[test]
+    fn extract_refused_names_do_not_use_up_max_bytes() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = dir.path().join("names.zip");
+        std::fs::write(&p, fx::zip_stored(&[("../evil.txt", b"xxxxx"), ("ok.txt", b"hello")])).unwrap();
+        let e = Engine::new(crate::testing::session());
+        let ok = call(&e, "core_archive_extract", json!({"path": p, "max_bytes": 5})).unwrap();
+        let r = &ok["result"];
+        let out = PathBuf::from(r["output_directory"].as_str().unwrap());
+        let written = std::fs::read(out.join("ok.txt"));
+        std::fs::remove_dir_all(&out).unwrap();
+        assert_eq!(written.unwrap(), b"hello", "{r}");
+    }
+
+    #[test]
+    fn planned_paths_clash_only_where_a_file_and_a_folder_would_meet() {
+        let comps = |s: &str| safe_components(s).unwrap();
+        let mut planned = PlannedPaths::default();
+        assert!(!planned.conflicts(&comps("a/b")));
+        planned.plan(&comps("a/b/c.txt"));
+        assert!(planned.conflicts(&comps("a/b/c.txt")), "the same file twice");
+        assert!(planned.conflicts(&comps("a/b")), "a planned folder cannot be a file");
+        assert!(!planned.conflicts(&comps("a/b/d.txt")), "a sibling is fine");
+        planned.plan(&comps("x"));
+        assert!(planned.conflicts(&comps("x/y")), "a planned file cannot be a folder");
+        assert!(!planned.conflicts(&comps("xy")), "a name that only shares characters is fine");
+    }
+
+    fn case_rules(case_insensitive: bool) -> DestinationRules {
+        DestinationRules { case_insensitive }
+    }
+
+    fn collect_zip_or_asar<'a>(kind: &str, bytes: &'a [u8], max_bytes: u64, rules: DestinationRules) -> Collected<'a> {
+        let p: ExtractArtifactParams = serde_json::from_value(json!({"max_bytes": max_bytes})).unwrap();
+        collect_members(kind, "archive", Path::new("archive"), bytes, &p, rules).unwrap()
+    }
+
+    fn written_names(c: &Collected<'_>) -> Vec<String> {
+        c.members.iter().filter(|(_, m)| matches!(m, Member::Data(_) | Member::Owned(_))).map(|(n, _)| n.clone()).collect()
+    }
+
+    fn skip_reason<'a>(c: &'a Collected<'_>, name: &str) -> Option<&'a str> {
+        c.members.iter().find(|(n, _)| n == name).and_then(|(_, m)| if let Member::Skip(r) = m { Some(r.as_str()) } else { None })
+    }
+
+    #[test]
+    fn a_broken_crc_member_refused_by_name_is_still_reported() {
+        // "a/b.txt" clashes with the file "a", and its stored CRC no longer matches its data.
+        let mut bytes = fx::zip_stored(&[("a", b"aaaaa"), ("a/b.txt", b"bbbbb")]);
+        let pos = bytes.windows(5).position(|w| w == b"bbbbb").unwrap();
+        bytes[pos] = b'j';
+        let c = collect_zip_or_asar("zip", &bytes, 100, case_rules(false));
+        assert_eq!(c.contradictions.len(), 1, "{:?}", c.contradictions);
+        assert_eq!(c.contradictions[0]["path"], "a/b.txt");
+        assert_eq!(skip_reason(&c, "a/b.txt"), Some("conflicts with a file or folder of the same name"));
+        assert_eq!(written_names(&c), ["a"]);
+    }
+
+    #[test]
+    fn case_colliding_names_do_not_charge_the_budget_ahead_of_a_later_member() {
+        // A.txt and a.txt are one file on a case-insensitive destination, so a.txt must not use the 10 bytes z.txt needs.
+        let zip = fx::zip_stored(&[("A.txt", b"aaaaa"), ("a.txt", b"bbbbb"), ("z.txt", b"ccccc")]);
+        let c = collect_zip_or_asar("zip", &zip, 10, case_rules(true));
+        assert_eq!(written_names(&c), ["A.txt", "z.txt"]);
+        assert_eq!(skip_reason(&c, "a.txt"), Some("conflicts with a file or folder of the same name"));
+        let asar = fx::asar(&[("A.txt", b"aaaaa"), ("a.txt", b"bbbbb"), ("z.txt", b"ccccc")]);
+        let c = collect_zip_or_asar("asar", &asar, 10, case_rules(true));
+        assert_eq!(written_names(&c), ["A.txt", "z.txt"]);
+        assert_eq!(skip_reason(&c, "a.txt"), Some("conflicts with a file or folder of the same name"));
+    }
+
+    #[test]
+    fn case_only_clashes_where_the_destination_folds_case() {
+        let zip = fx::zip_stored(&[("A.txt", b"aaaaa"), ("a.txt", b"bbbbb")]);
+        assert_eq!(written_names(&collect_zip_or_asar("zip", &zip, 10, case_rules(false))), ["A.txt", "a.txt"]);
+        let asar = fx::asar(&[("A.txt", b"aaaaa"), ("a.txt", b"bbbbb")]);
+        assert_eq!(written_names(&collect_zip_or_asar("asar", &asar, 10, case_rules(false))), ["A.txt", "a.txt"]);
+    }
+
+    #[test]
+    fn a_file_and_a_folder_differing_only_in_case_clash_where_the_destination_folds_case() {
+        let zip = fx::zip_stored(&[("A", b"aaaaa"), ("a/b.txt", b"bbbbb")]);
+        let folded = collect_zip_or_asar("zip", &zip, 100, case_rules(true));
+        assert_eq!(written_names(&folded), ["A"]);
+        assert_eq!(skip_reason(&folded, "a/b.txt"), Some("conflicts with a file or folder of the same name"));
+        assert_eq!(written_names(&collect_zip_or_asar("zip", &zip, 100, case_rules(false))), ["A", "a/b.txt"]);
+    }
+
+    #[test]
+    fn an_overlong_name_does_not_charge_the_budget_ahead_of_a_later_member() {
+        let long = format!("{}.txt", "x".repeat(255));
+        let zip = fx::zip_stored(&[(long.as_str(), b"aaaaa"), ("z.txt", b"ccccc")]);
+        let c = collect_zip_or_asar("zip", &zip, 5, DestinationRules::default());
+        assert_eq!(written_names(&c), ["z.txt"]);
+        assert!(skip_reason(&c, &long).is_some_and(|r| r.contains("255 bytes")));
+        let asar = fx::asar(&[(long.as_str(), b"aaaaa"), ("z.txt", b"ccccc")]);
+        let c = collect_zip_or_asar("asar", &asar, 5, DestinationRules::default());
+        assert_eq!(written_names(&c), ["z.txt"]);
+        assert!(skip_reason(&c, &long).is_some_and(|r| r.contains("255 bytes")));
+    }
+
+    #[test]
+    fn a_name_part_of_255_bytes_is_the_most_a_folder_accepts() {
+        assert!(member_components(&format!("{}/f", "x".repeat(255))).is_ok());
+        assert!(member_components(&format!("{}/f", "x".repeat(256))).is_err());
+        // 127 two-byte characters are 254 bytes; one more makes 256.
+        assert!(member_components(&"é".repeat(127)).is_ok());
+        assert!(member_components(&"é".repeat(128)).is_err());
+    }
+
+    #[test]
+    fn a_name_with_128_components_is_the_most_a_member_accepts() {
+        let deep = |n: usize| vec!["d"; n].join("/");
+        assert!(member_components(&deep(MAX_MEMBER_COMPONENTS)).is_ok());
+        let refused = member_components(&deep(MAX_MEMBER_COMPONENTS + 1)).unwrap_err();
+        assert!(refused.contains("path components"), "{refused}");
+    }
+
+    #[test]
+    fn a_deep_name_does_not_charge_the_budget_ahead_of_a_later_member() {
+        let deep = vec!["d"; MAX_MEMBER_COMPONENTS + 1].join("/");
+        let zip = fx::zip_stored(&[(deep.as_str(), b"aaaaa"), ("z.txt", b"ccccc")]);
+        let c = collect_zip_or_asar("zip", &zip, 5, DestinationRules::default());
+        assert_eq!(written_names(&c), ["z.txt"]);
+        assert!(skip_reason(&c, &deep).is_some_and(|r| r.contains("path components")));
+        let asar = fx::asar(&[(deep.as_str(), b"aaaaa"), ("z.txt", b"ccccc")]);
+        let c = collect_zip_or_asar("asar", &asar, 5, DestinationRules::default());
+        assert_eq!(written_names(&c), ["z.txt"]);
+        assert!(skip_reason(&c, &deep).is_some_and(|r| r.contains("path components")));
+    }
+
+    #[test]
+    fn planned_paths_fold_case_only_where_the_destination_does() {
+        let comps = |s: &str| safe_components(s).unwrap();
+        let mut sensitive = PlannedPaths::default();
+        sensitive.plan(&comps("A.txt"));
+        assert!(!sensitive.conflicts(&comps("a.txt")));
+        let mut folded = PlannedPaths::for_destination(case_rules(true));
+        folded.plan(&comps("A/B.txt"));
+        assert!(folded.conflicts(&comps("a/b.txt")), "the same file in another case");
+        assert!(folded.conflicts(&comps("a")), "a planned folder in another case cannot be a file");
+        assert!(!folded.conflicts(&comps("a/c.txt")), "a sibling is fine");
     }
 
     #[test]
