@@ -1773,6 +1773,9 @@ impl Worker {
         // the fresh conversation reloads the saved manifest, so the cleared flag goes in the
         // closure too: a cancelled turn must not restore it and make the next run check-only.
         ws.manifest.awaiting_check = false;
+        // Likewise a decompile this turn did is only in memory until a save: keep it through the
+        // reload, or the finished turn is sent back for a decompile it already did.
+        let decompiled = ws.manifest.decompiled;
         let set = ws.set_person(|m| {
             if forget_session {
                 m.agent_session = None;
@@ -1780,6 +1783,7 @@ impl Worker {
             }
             m.fresh_conversation = false;
             m.awaiting_check = false;
+            m.decompiled |= decompiled;
         });
         if let Err(e) = set {
             let text = format!("Couldn't record that the new builder conversation has started ({}), so the next build starts another one.", e.message);

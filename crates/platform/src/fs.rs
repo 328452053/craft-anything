@@ -280,6 +280,9 @@ pub struct AtomicFile {
     dest: PathBuf,
     tmp: PathBuf,
     file: Option<std::fs::File>,
+    /// The permissions a new file here gets by default, noted before the temporary file is made
+    /// private while it is written; restored at commit when there is no existing file to keep.
+    default_permissions: std::fs::Permissions,
     /// True until the temporary name has gone (renamed or removed); only then may Drop remove it.
     tmp_present: bool,
 }
@@ -294,7 +297,24 @@ impl AtomicFile {
         };
         std::fs::create_dir_all(&dir).map_err(|e| ToolError::io(dir.display(), e))?;
         let (tmp, file) = create_temp(&dir, dest, false, &COUNTER)?;
-        Ok(AtomicFile { dest: dest.to_path_buf(), tmp, file: Some(file), tmp_present: true })
+        // The contents are private while they are written, whatever the destination's permissions
+        // will be: replacing a mode-0600 file must not expose the new contents in between. The
+        // temporary file is still empty here, so nothing is exposed by noting its default
+        // permissions first.
+        let default_permissions = match std::fs::metadata(&tmp).map(|m| m.permissions()) {
+            Ok(permissions) => permissions,
+            Err(e) => {
+                drop(file);
+                let _ = std::fs::remove_file(&tmp);
+                return Err(ToolError::io(tmp.display(), e));
+            }
+        };
+        if let Err(e) = set_private(&tmp) {
+            drop(file);
+            let _ = std::fs::remove_file(&tmp);
+            return Err(e);
+        }
+        Ok(AtomicFile { dest: dest.to_path_buf(), tmp, file: Some(file), default_permissions, tmp_present: true })
     }
 
     /// Flush the bytes to disk and put the file at its destination. With `replace` an existing file
@@ -306,9 +326,13 @@ impl AtomicFile {
             return Err(ToolError::internal("an atomic file was committed twice"));
         };
         let result = (|| {
-            if replace && let Ok(existing) = std::fs::metadata(&self.dest) {
-                std::fs::set_permissions(&self.tmp, existing.permissions()).map_err(|e| ToolError::io(self.tmp.display(), e))?;
-            }
+            // Only now, with the contents complete, does the file take the permissions it will
+            // have at its destination: the existing file's when replacing, else a new file's.
+            let permissions = match std::fs::metadata(&self.dest) {
+                Ok(existing) if replace => existing.permissions(),
+                _ => self.default_permissions.clone(),
+            };
+            std::fs::set_permissions(&self.tmp, permissions).map_err(|e| ToolError::io(self.tmp.display(), e))?;
             file.sync_all().map_err(|e| ToolError::io(self.tmp.display(), e))?;
             drop(file);
             if replace {
@@ -660,6 +684,34 @@ mod tests {
         write_new_atomic(&dest, b"<p>hi</p>").unwrap();
         assert_eq!(std::fs::read(&dest).unwrap(), b"<p>hi</p>");
         assert_eq!(names_in(&dir.path().join("fresh")), vec!["out.html".to_string()]);
+    }
+
+    /// While an atomic file is being written its contents are private, even when it will replace
+    /// a private file; at commit it takes the replaced file's permissions, and a new file takes
+    /// the default permissions of its folder.
+    #[test]
+    fn an_atomic_file_is_private_while_written_and_takes_its_final_permissions_at_commit() {
+        let dir = tempfile::tempdir().unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            let mode = |path: &Path| std::fs::metadata(path).unwrap().permissions().mode() & 0o777;
+            let dest = dir.path().join("bundle.json");
+            std::fs::write(&dest, b"old").unwrap();
+            std::fs::set_permissions(&dest, std::fs::Permissions::from_mode(0o600)).unwrap();
+            let mut file = AtomicFile::create(&dest).unwrap();
+            std::io::Write::write_all(&mut file, b"secret").unwrap();
+            assert_eq!(mode(&file.tmp), 0o600, "the contents are private while they are written");
+            file.commit(true).unwrap();
+            assert_eq!(mode(&dest), 0o600, "the replaced file's permissions are kept");
+            assert_eq!(std::fs::read(&dest).unwrap(), b"secret");
+
+            let plain = dir.path().join("plain.txt");
+            std::fs::write(&plain, b"x").unwrap();
+            let fresh = dir.path().join("fresh.txt");
+            write_new_atomic(&fresh, b"hi").unwrap();
+            assert_eq!(mode(&fresh), mode(&plain), "a new file gets the default permissions");
+        }
     }
 
     #[test]

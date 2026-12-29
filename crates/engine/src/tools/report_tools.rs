@@ -64,8 +64,9 @@ pub struct SaveParams {
 /// Refuse a report destination that would replace something the engine must keep: a file that is
 /// open as a target, or an existing file in the open project folder (its manifest, annotations,
 /// unknowns, evidence). Any other existing file is replaced only with `overwrite`. Refusals happen
-/// before anything is written.
-pub(crate) fn check_destination(session: &Session, path: &Path, overwrite: bool) -> Result<(), ToolError> {
+/// before anything is written. Says whether the destination lies in the open project folder, so
+/// the writer can refuse to replace an entry that appears there after this check.
+pub(crate) fn check_destination(session: &Session, path: &Path, overwrite: bool) -> Result<bool, ToolError> {
     for open in session.targets() {
         if same_file(path, &open.target.path) {
             return Err(ToolError::invalid(format!("{} is the open target {}, so a report can't replace it.", path.display(), open.target.name))
@@ -75,10 +76,8 @@ pub(crate) fn check_destination(session: &Session, path: &Path, overwrite: bool)
     // A symbolic link counts as an entry at its own name, dangling or not: the writer replaces the link,
     // not what it points to. So existence is judged without following links.
     let exists = std::fs::symlink_metadata(path).is_ok();
-    if let Some(root) = session.project_root()
-        && exists
-        && entry_location(path).starts_with(resolved_location(&root))
-    {
+    let inside_project = session.project_root().is_some_and(|root| entry_location(path).starts_with(resolved_location(&root)));
+    if exists && inside_project {
         return Err(ToolError::invalid(format!("{} is a record in the open project folder, so a report can't replace it.", path.display()))
             .with_remediation("Choose a file name outside the project folder."));
     }
@@ -86,7 +85,7 @@ pub(crate) fn check_destination(session: &Session, path: &Path, overwrite: bool)
         return Err(ToolError::invalid(format!("{} already exists, and was not replaced.", path.display()))
             .with_remediation("Choose another file name, or replace it with overwrite=true (--overwrite in the command line)."));
     }
-    Ok(())
+    Ok(inside_project)
 }
 
 /// Where the entry at `path` really sits: its folder made canonical, its final name kept as it is. So a
@@ -101,10 +100,11 @@ fn entry_location(path: &Path) -> PathBuf {
     }
 }
 
-/// Write a report to `path`. With `overwrite` it replaces what is there; without, it never replaces
-/// anything, even a file that appeared after [`check_destination`] looked.
-fn write_report(path: &Path, bytes: &[u8], overwrite: bool) -> Result<(), ToolError> {
-    if overwrite { write_atomic(path, bytes) } else { write_new_atomic(path, bytes) }
+/// Write a report to `path`. With `overwrite` outside the project it replaces what is there;
+/// otherwise it never replaces anything, even a file that appeared after [`check_destination`]
+/// looked, so a late entry in the project folder is kept whatever `overwrite` says.
+fn write_report(path: &Path, bytes: &[u8], overwrite: bool, inside_project: bool) -> Result<(), ToolError> {
+    if overwrite && !inside_project { write_atomic(path, bytes) } else { write_new_atomic(path, bytes) }
 }
 
 fn core_report_save(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOutput, ToolError> {
@@ -117,8 +117,8 @@ fn core_report_save(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOutput, Tool
     if p.text.len() > 64 * 1024 * 1024 {
         return Err(ToolError::invalid("That report is too big to save (64 MB at most)."));
     }
-    check_destination(ctx.session, &path, p.overwrite)?;
-    write_report(&path, p.text.as_bytes(), p.overwrite)?;
+    let inside_project = check_destination(ctx.session, &path, p.overwrite)?;
+    write_report(&path, p.text.as_bytes(), p.overwrite, inside_project)?;
     Ok(ToolOutput::Value(serde_json::json!({"saved": path.display().to_string(), "bytes": p.text.len()})))
 }
 
@@ -178,8 +178,8 @@ fn core_report_write(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOutput, Too
                 };
                 return Err(ToolError::invalid(format!("{}: {wanted}", path.display())));
             }
-            check_destination(ctx.session, &path, p.overwrite)?;
-            Some(path)
+            let inside_project = check_destination(ctx.session, &path, p.overwrite)?;
+            Some((path, inside_project))
         }
         None => None,
     };
@@ -207,9 +207,22 @@ fn core_report_write(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOutput, Too
     let clean_room = ctx.session.clean_room();
     // The appendix lists the records in memory and the ones cited; the project may store more. The
     // count is said plainly rather than calling the appendix complete (export evidence for everything).
-    let stored = ctx.session.stored_evidence_count().max(records.len());
+    // Only stored records count as stored: a session-only record listed in the appendix does not
+    // make a stored one any less omitted.
+    let stored_ids: std::collections::BTreeSet<String> = ctx.session.stored_evidence_ids().into_iter().collect();
+    let stored = stored_ids.len();
+    let listed_stored = records.iter().filter(|e| stored_ids.contains(&e.id)).count();
 
-    let data = ReportData { inv: &inv, records: &records, unknowns: &unknowns, targets: &targets, clean_room, include_evidence: p.include_evidence, stored };
+    let data = ReportData {
+        inv: &inv,
+        records: &records,
+        unknowns: &unknowns,
+        targets: &targets,
+        clean_room,
+        include_evidence: p.include_evidence,
+        stored,
+        listed_stored,
+    };
     let text = match p.format {
         ReportFormat::Markdown => render_markdown(&data),
         ReportFormat::Html => render_html(&data),
@@ -221,8 +234,8 @@ fn core_report_write(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOutput, Too
 
     // The records the appendix lists: none when the appendix is left out.
     let listed = if p.include_evidence { records.len() } else { 0 };
-    if let Some(path) = destination {
-        write_report(&path, text.as_bytes(), p.overwrite)?;
+    if let Some((path, inside_project)) = destination {
+        write_report(&path, text.as_bytes(), p.overwrite, inside_project)?;
         Ok(ToolOutput::Value(json!({
             "path": path,
             "format": format_id,
@@ -255,6 +268,8 @@ struct ReportData<'a> {
     include_evidence: bool,
     /// Evidence records the project stores, listed or not.
     stored: usize,
+    /// Of those, how many the appendix lists.
+    listed_stored: usize,
 }
 
 impl ReportData<'_> {
@@ -264,7 +279,7 @@ impl ReportData<'_> {
 
     /// Stored records the appendix does not list.
     fn omitted_records(&self) -> usize {
-        self.stored.saturating_sub(self.records.len())
+        self.stored.saturating_sub(self.listed_stored)
     }
 
     /// The appendix heading: plain "ledger" when every stored record is listed, else how many are.
@@ -272,7 +287,7 @@ impl ReportData<'_> {
         if self.omitted_records() == 0 {
             "Evidence ledger".into()
         } else {
-            format!("Evidence ledger ({} of {} stored records)", self.records.len(), self.stored)
+            format!("Evidence ledger ({} of {} stored records)", self.listed_stored, self.stored)
         }
     }
 
@@ -816,6 +831,7 @@ mod tests {
         assert!(!without["result"]["report"].as_str().unwrap().contains("## Evidence ledger"));
         assert_eq!(without["result"]["evidence_records_listed"], 0, "no appendix lists no records");
         assert_eq!(with["result"]["evidence_records_listed"], with["result"]["evidence_records"]);
+        assert_eq!(with["result"]["evidence_records_stored"], 0, "no project stores none of them");
     }
 
     /// A report lists at most 30 limitations and says how many it omitted, in both formats.
@@ -933,6 +949,17 @@ mod tests {
             assert!(save(&e, &dangling, true).is_err(), "a dangling link in the project");
             assert!(std::fs::symlink_metadata(&dangling).unwrap().file_type().is_symlink(), "the dangling link is kept");
         }
+
+        // A file that appears in the project folder after the destination check is not replaced,
+        // even with overwrite; a new file there is still written.
+        let late = root.join("late.md");
+        assert!(super::check_destination(&e.session(), &late, true).unwrap(), "inside the project");
+        std::fs::write(&late, "created meanwhile").unwrap();
+        assert!(super::write_report(&late, b"report", true, true).is_err());
+        assert_eq!(std::fs::read_to_string(&late).unwrap(), "created meanwhile");
+        let fresh = root.join("fresh.md");
+        save(&e, &fresh, true).unwrap();
+        assert_eq!(std::fs::read_to_string(&fresh).unwrap(), "replacement report");
     }
 
     /// A Markdown report goes only to a Markdown name, and an HTML report only to an HTML name.
@@ -976,6 +1003,13 @@ mod tests {
         assert!(html.contains("Evidence ledger (1 of 3 stored records)"), "html states the count too");
         let result = call(&e, "core_report_write", json!({})).unwrap();
         assert_eq!((result["result"]["evidence_records_listed"].clone(), result["result"]["evidence_records_stored"].clone()), (json!(1), json!(3)));
+
+        // A session-only record listed beside a stored one does not reduce the omitted count.
+        let inv = super::investigation_tools::Investigation::default();
+        let data =
+            super::ReportData { inv: &inv, records: &[], unknowns: &[], targets: &[], clean_room: false, include_evidence: true, stored: 3, listed_stored: 1 };
+        assert_eq!(data.omitted_records(), 2);
+        assert_eq!(data.appendix_title(), "Evidence ledger (1 of 3 stored records)");
 
         // With nothing loaded at all, the appendix still says what it does not list, in both formats.
         e.session().clear_ledger();

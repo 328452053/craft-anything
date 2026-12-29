@@ -517,12 +517,13 @@ impl Session {
         })
     }
 
-    /// How many evidence records the project stores (the ones this session holds in memory or not).
-    /// Without a project, the records in memory are all there are.
-    pub fn stored_evidence_count(&self) -> usize {
+    /// The ids of the evidence records the project stores (the ones this session holds in memory
+    /// or not). Without a project, none are stored: records in memory are session-only. A store
+    /// folder that can't be read is left out, as in [`Project::evidence_ids`].
+    pub fn stored_evidence_ids(&self) -> Vec<String> {
         match &self.project {
-            Some(project) => project.evidence_files().len().max(self.ledger.len()),
-            None => self.ledger.len(),
+            Some(project) => project.evidence_ids(),
+            None => Vec::new(),
         }
     }
 
