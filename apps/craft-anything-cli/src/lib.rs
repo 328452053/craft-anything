@@ -730,12 +730,8 @@ fn dispatch(io: &mut Io<'_>, cli: Cli) -> i32 {
         Command::Capabilities => capabilities(io, &cli, f),
         Command::Triage { path } => triage(io, &cli, path, f),
         Command::Report { path, html, out, overwrite, no_evidence } => {
-            let opts = ReportOptions {
-                format: if *html { "html" } else { "markdown" },
-                out_file: out.as_deref(),
-                overwrite: *overwrite,
-                no_evidence: *no_evidence,
-            };
+            let opts =
+                ReportOptions { format: if *html { "html" } else { "markdown" }, out_file: out.as_deref(), overwrite: *overwrite, no_evidence: *no_evidence };
             report(io, &cli, path.as_deref(), &opts, f)
         }
         Command::Chat(a) => ai_cmd::chat(io, &cli, a),
