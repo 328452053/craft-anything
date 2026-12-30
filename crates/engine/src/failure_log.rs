@@ -168,12 +168,13 @@ fn hide_cut_start(start: &[u8], known: &[String]) -> Vec<u8> {
     let mut mask = vec![false; start.len()];
     for k in known_values(known) {
         // A prefix of the value that ends the head is the start of an occurrence cut off by it.
-        for n in 1..k.len() {
+        for n in 1..=k.len() {
             if start.ends_with(&k[..n]) {
                 mask[start.len() - n..].fill(true);
             }
         }
     }
+    expand_mask_to_words(start, &mut mask);
     replace_masked_bytes(start, &mask)
 }
 
@@ -183,13 +184,38 @@ fn hide_cut_end(end: &[u8], known: &[String]) -> Vec<u8> {
     let mut mask = vec![false; end.len()];
     for k in known_values(known) {
         // A suffix of the value at the start of the tail is the end of an occurrence the cut split.
-        for n in 1..k.len() {
+        for n in 1..=k.len() {
             if end.starts_with(&k[k.len() - n..]) {
                 mask[..n].fill(true);
             }
         }
     }
+    expand_mask_to_words(end, &mut mask);
     replace_masked_bytes(end, &mask)
+}
+
+/// Widen each masked run to the whole word holding it. A fragment at the cut can overlap a
+/// whole value just inside it (`ababa` for `abab`), whose unmasked start would show; and a
+/// labelled value replaced in part (`password=[hidden].extra`) would leave its suffix for the
+/// form check to miss. The word goes whole instead.
+fn expand_mask_to_words(bytes: &[u8], mask: &mut [bool]) {
+    let mut i = 0;
+    while i < bytes.len() {
+        if !mask[i] {
+            i += 1;
+            continue;
+        }
+        let mut start = i;
+        while start > 0 && !bytes[start - 1].is_ascii_whitespace() {
+            start -= 1;
+        }
+        let mut end = i;
+        while end < bytes.len() && !bytes[end].is_ascii_whitespace() {
+            end += 1;
+        }
+        mask[start..end].fill(true);
+        i = end;
+    }
 }
 
 /// `bytes` with each run of masked bytes replaced by one [`HIDDEN`].
