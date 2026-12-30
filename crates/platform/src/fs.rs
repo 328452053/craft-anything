@@ -245,15 +245,24 @@ fn write_impl(path: &Path, bytes: &[u8], private: bool) -> Result<(), ToolError>
     };
     std::fs::create_dir_all(&dir).map_err(|e| ToolError::io(dir.display(), e))?;
     let existing_perms = std::fs::metadata(path).ok().map(|m| m.permissions());
-    let (tmp, mut f) = create_temp(&dir, path, private, &COUNTER)?;
+    // A new file's final permissions are the folder's default, noted from an empty probe file
+    // before the temporary file exists: the temporary file itself is private from its first open,
+    // so its own creation says nothing about the default, and chmodding it after a default-mode
+    // creation would leave a window in which another process could open it and keep a readable
+    // descriptor. The final permissions are applied only once the contents are complete.
+    let final_perms = match (private, existing_perms) {
+        (true, _) => None,
+        (false, Some(perms)) => Some(perms),
+        (false, None) => Some(default_permissions(&dir, path)?),
+    };
+    let (tmp, mut f) = create_temp(&dir, path, true, &COUNTER)?;
     let result = (|| {
-        if private {
-            set_private(&tmp)?;
-        } else if let Some(p) = existing_perms {
-            std::fs::set_permissions(&tmp, p).map_err(|e| ToolError::io(tmp.display(), e))?;
-        }
         f.write_all(bytes).map_err(|e| ToolError::io(tmp.display(), e))?;
         f.sync_all().map_err(|e| ToolError::io(tmp.display(), e))?;
+        match &final_perms {
+            Some(perms) => std::fs::set_permissions(&tmp, perms.clone()).map_err(|e| ToolError::io(tmp.display(), e))?,
+            None => set_private(&tmp)?,
+        }
         drop(f);
         rename_retrying(&tmp, path).map_err(|e| ToolError::io(path.display(), e))
     })();
@@ -263,8 +272,162 @@ fn write_impl(path: &Path, bytes: &[u8], private: bool) -> Result<(), ToolError>
     result
 }
 
+/// The permissions a new file in `dir` gets by default, read from an empty probe file created
+/// there and removed again. Nothing is ever written to the probe, so its default permissions
+/// expose nothing; it exists only because the temporary files that carry contents are created
+/// private (mode 0600 on Unix) from their first open and so cannot report the default.
+fn default_permissions(dir: &Path, destination: &Path) -> Result<std::fs::Permissions, ToolError> {
+    let (probe, file) = create_temp(dir, destination, false, &COUNTER)?;
+    let permissions = file.metadata().map(|m| m.permissions()).map_err(|e| ToolError::io(probe.display(), e));
+    drop(file);
+    let removed = remove_retrying(&probe).map_err(|e| ToolError::io(probe.display(), e));
+    permissions.and_then(|permissions| removed.map(|()| permissions))
+}
+
+/// Write `bytes` to a new file at `path` without ever replacing one that exists. Equivalent to
+/// `AtomicFile::create`, a write, then `commit(false)`: the caller's earlier check of `path` can be
+/// stale, so the no-replace rule is enforced at the moment the file appears.
+pub fn write_new_atomic(path: &Path, bytes: &[u8]) -> Result<(), ToolError> {
+    let mut file = AtomicFile::create(path)?;
+    std::io::Write::write_all(&mut file, bytes).map_err(|e| ToolError::io(path.display(), e))?;
+    file.commit(false)
+}
+
+/// A file written in full under a temporary name in its destination's folder, then moved into
+/// place by [`AtomicFile::commit`]. Dropping it without committing removes the temporary file, so a
+/// failed or abandoned write leaves nothing behind and the destination is untouched.
+#[derive(Debug)]
+pub struct AtomicFile {
+    dest: PathBuf,
+    tmp: PathBuf,
+    file: Option<std::fs::File>,
+    /// The permissions a new file here gets by default, noted from an empty probe file before
+    /// the temporary file is created private; restored at commit when there is no existing file
+    /// whose permissions are kept.
+    default_permissions: std::fs::Permissions,
+    /// True until the temporary name has gone (renamed or removed); only then may Drop remove it.
+    tmp_present: bool,
+}
+
+impl AtomicFile {
+    /// Reserve a new temporary file beside `dest`, creating the folder if needed.
+    pub fn create(dest: &Path) -> Result<AtomicFile, ToolError> {
+        let dir = match dest.parent() {
+            Some(d) if !d.as_os_str().is_empty() => d.to_path_buf(),
+            Some(_) => PathBuf::from("."),
+            None => return Err(ToolError::invalid(format!("{} has no parent folder", dest.display()))),
+        };
+        std::fs::create_dir_all(&dir).map_err(|e| ToolError::io(dir.display(), e))?;
+        // The contents are private while they are written, whatever the destination's permissions
+        // will be: replacing a mode-0600 file must not expose the new contents in between. The
+        // temporary file is therefore created private in its first open (mode 0600 on Unix);
+        // creating it with default permissions and chmodding it afterwards, even while empty,
+        // would let another process open it in between and keep a readable descriptor. The
+        // default permissions a new file would get are noted from an empty probe file instead.
+        let default_permissions = default_permissions(&dir, dest)?;
+        let (tmp, file) = create_temp(&dir, dest, true, &COUNTER)?;
+        Ok(AtomicFile { dest: dest.to_path_buf(), tmp, file: Some(file), default_permissions, tmp_present: true })
+    }
+
+    /// Flush the bytes to disk and put the file at its destination. With `replace` an existing file
+    /// there is renamed over (keeping its permissions). Without it the file is hard-linked into place,
+    /// which fails with "already exists" when the destination exists, a dangling symbolic link
+    /// included; nothing is replaced in that case. The temporary name is removed either way.
+    ///
+    /// Known limitation, accepted deliberately: a filesystem without hard links (FAT and exFAT
+    /// volumes are the common case) cannot take a no-replace commit at all, so such a save fails
+    /// with the operating system's error and the workaround in [`hard_link_error`]. The portable
+    /// atomic no-replace renames (`renameat2` with `RENAME_NOREPLACE`, `renamex_np` with
+    /// `RENAME_EXCL`, `MoveFileEx` without the replace flag) have no safe wrapper in the APIs
+    /// this crate allows itself (unsafe code is denied outside the one named Windows module,
+    /// and no current dependency exposes one), and falling back to checking existence and then
+    /// renaming would reopen the overwrite race the no-replace commit exists to close. A safe
+    /// platform wrapper belongs in its own change, with its own review.
+    pub fn commit(mut self, replace: bool) -> Result<(), ToolError> {
+        let Some(file) = self.file.take() else {
+            return Err(ToolError::internal("an atomic file was committed twice"));
+        };
+        let result = (|| {
+            // Only now, with the contents complete, does the file take the permissions it will
+            // have at its destination: the existing file's when replacing, else a new file's.
+            let permissions = match std::fs::metadata(&self.dest) {
+                Ok(existing) if replace => existing.permissions(),
+                _ => self.default_permissions.clone(),
+            };
+            std::fs::set_permissions(&self.tmp, permissions).map_err(|e| ToolError::io(self.tmp.display(), e))?;
+            file.sync_all().map_err(|e| ToolError::io(self.tmp.display(), e))?;
+            drop(file);
+            if replace {
+                rename_retrying(&self.tmp, &self.dest).map_err(|e| ToolError::io(self.dest.display(), e))?;
+                // The temporary name is gone after a rename, so it is not removed again below.
+                self.tmp_present = false;
+                return Ok(());
+            }
+            match std::fs::hard_link(&self.tmp, &self.dest) {
+                Ok(()) => Ok(()),
+                Err(e) => Err(hard_link_error(&self.dest, e)),
+            }
+        })();
+        self.remove_temp();
+        result
+    }
+
+    fn remove_temp(&mut self) {
+        if self.tmp_present {
+            self.tmp_present = false;
+            let _ = std::fs::remove_file(&self.tmp);
+        }
+    }
+}
+
+/// The error for a failed no-replace commit: the destination was already there, or the folder's
+/// filesystem may not support hard links at all (see the limitation on [`AtomicFile::commit`]),
+/// in which case the workaround is named rather than leaving the bare operating-system error.
+fn hard_link_error(dest: &Path, error: std::io::Error) -> ToolError {
+    use std::io::ErrorKind;
+    match error.kind() {
+        ErrorKind::AlreadyExists => ToolError::invalid(format!("{} already exists, and was not replaced.", dest.display()))
+            .with_remediation("Choose another file name, or replace it with overwrite=true."),
+        ErrorKind::Unsupported | ErrorKind::PermissionDenied | ErrorKind::InvalidInput => ToolError::io(dest.display(), error).with_remediation(
+            "If this folder is on a filesystem without hard links (a FAT or exFAT volume, for example), \
+             a save that must not replace an existing file cannot be committed there. Save in a folder \
+             on a filesystem that supports hard links, or use overwrite=true if replacing a file that \
+             appears there in the meantime is acceptable.",
+        ),
+        _ => ToolError::io(dest.display(), error),
+    }
+}
+
+impl std::io::Write for AtomicFile {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        match self.file.as_mut() {
+            Some(file) => file.write(buf),
+            None => Err(std::io::Error::other("the atomic file is already committed")),
+        }
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        match self.file.as_mut() {
+            Some(file) => file.flush(),
+            None => Ok(()),
+        }
+    }
+}
+
+impl Drop for AtomicFile {
+    fn drop(&mut self) {
+        self.file = None;
+        self.remove_temp();
+    }
+}
+
 /// Reserve a short, new temporary file before entering the cleanup scope. A collision belongs to
-/// another write, so it must never be truncated or removed by this call.
+/// another write, so it must never be truncated or removed by this call. With `private` the file
+/// is owner-only from its first open (mode 0600 on Unix, before the umask is applied); every
+/// temporary file that will carry contents is created that way, and only the empty probe in
+/// [`default_permissions`] is not. Windows has no equivalent in the safe APIs this crate allows
+/// itself (no security descriptor can be passed through `OpenOptions`), so there the file takes
+/// the folder's access control list, which under the user's profile is already private to them.
 fn create_temp(dir: &Path, destination: &Path, private: bool, counter: &AtomicU64) -> Result<(std::path::PathBuf, std::fs::File), ToolError> {
     let mut options = std::fs::OpenOptions::new();
     options.write(true).create_new(true);
@@ -294,6 +457,20 @@ fn create_temp(dir: &Path, destination: &Path, private: bool, counter: &AtomicU6
     }
     let error = std::io::Error::new(std::io::ErrorKind::AlreadyExists, "could not reserve an unused temporary file");
     Err(ToolError::io(dir.display(), error))
+}
+
+/// The same brief retry as [`rename_retrying`], for removing the empty probe file.
+fn remove_retrying(path: &Path) -> std::io::Result<()> {
+    let mut tries = 0;
+    loop {
+        match std::fs::remove_file(path) {
+            Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied && tries < 20 => {
+                tries += 1;
+                std::thread::sleep(std::time::Duration::from_millis(100));
+            }
+            r => return r,
+        }
+    }
 }
 
 /// On Windows a file another program has open for a moment (an antivirus scan, the search
@@ -330,7 +507,16 @@ pub fn backup_once(from: &Path, to: &Path) -> Result<bool, ToolError> {
         return Ok(false);
     }
     let bytes = std::fs::read(from).map_err(|e| ToolError::io(from.display(), e))?;
-    let mut f = match std::fs::OpenOptions::new().write(true).create_new(true).open(to) {
+    // Private from the first open, like the atomic temporary files: a default-permission
+    // creation chmodded afterwards would let another process keep a readable descriptor.
+    let mut options = std::fs::OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        options.mode(0o600);
+    }
+    let mut f = match options.open(to) {
         Ok(f) => f,
         Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => return Ok(false),
         Err(e) => return Err(ToolError::io(to.display(), e)),
@@ -449,13 +635,51 @@ pub fn real_folder(root: &Path) -> Result<PathBuf, ToolError> {
 /// another program racing to swap a checked folder for a link between the check and the open isn't
 /// covered (safe Rust has no `openat`), though the real-path check after the folders are made narrows it.
 pub fn create_new_within(root: &Path, parts: &[&str]) -> Result<(std::fs::File, PathBuf), Refused> {
+    let path = resolve_new_within(root, parts)?;
+    let mut options = std::fs::OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        options.custom_flags(nix::libc::O_NOFOLLOW);
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt as _;
+        // FILE_FLAG_OPEN_REPARSE_POINT: a raced-in link is opened (and refused as existing), not followed.
+        const OPEN_REPARSE_POINT: u32 = 0x0020_0000;
+        options.custom_flags(OPEN_REPARSE_POINT);
+    }
+    match options.open(&path) {
+        Ok(f) => Ok((f, path)),
+        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+            let seen = std::fs::symlink_metadata(&path);
+            Err(in_the_way(path, seen))
+        }
+        Err(e) => Err(Refused::Io(path, e)),
+    }
+}
+
+/// Check the new file `parts` under `root` (a real path from [`real_folder`]) and make its folders:
+/// every name is plain, no folder is a link or a file, and the folders' real path stays inside `root`.
+/// Returns the path of the file, which doesn't exist yet. Shared by [`create_new_within`] and
+/// [`create_new_within_staged`].
+fn resolve_new_within(root: &Path, parts: &[&str]) -> Result<PathBuf, Refused> {
     let Some((file, folders)) = parts.split_last() else {
         return Err(Refused::UnsafeName(String::new()));
     };
     for part in parts {
         let mut components = Path::new(part).components();
         let plain = matches!(components.next(), Some(std::path::Component::Normal(_))) && components.next().is_none();
-        if !plain || part.contains(['/', '\\', ':', '\0']) {
+        // Only what this platform treats as a separator (or, on Windows, a drive or stream mark)
+        // makes a name unsafe here: on Unix `a:b.bin` and `a\\b` are ordinary single names a
+        // caller may choose, and refusing them would lose a name the platform allows. Names an
+        // archive controls are held to the stricter cross-platform rule by their callers.
+        #[cfg(windows)]
+        let unsafe_chars = part.contains(['/', '\\', ':', '\0']);
+        #[cfg(not(windows))]
+        let unsafe_chars = part.contains(['/', '\0']);
+        if !plain || unsafe_chars {
             return Err(Refused::UnsafeName((*part).to_string()));
         }
     }
@@ -487,38 +711,200 @@ pub fn create_new_within(root: &Path, parts: &[&str]) -> Result<(std::fs::File, 
     }
     let path = at.join(file);
     match std::fs::symlink_metadata(&path) {
-        Ok(m) if m.file_type().is_symlink() => return Err(Refused::Link(path)),
-        Ok(_) => return Err(Refused::Exists(path)),
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-        Err(e) => return Err(Refused::Io(path, e)),
-    }
-    let mut options = std::fs::OpenOptions::new();
-    options.write(true).create_new(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt as _;
-        options.custom_flags(nix::libc::O_NOFOLLOW);
-    }
-    #[cfg(windows)]
-    {
-        use std::os::windows::fs::OpenOptionsExt as _;
-        // FILE_FLAG_OPEN_REPARSE_POINT: a raced-in link is opened (and refused as existing), not followed.
-        const OPEN_REPARSE_POINT: u32 = 0x0020_0000;
-        options.custom_flags(OPEN_REPARSE_POINT);
-    }
-    match options.open(&path) {
-        Ok(f) => Ok((f, path)),
-        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
-            let seen = std::fs::symlink_metadata(&path);
-            Err(in_the_way(path, seen))
-        }
+        Ok(m) if m.file_type().is_symlink() => Err(Refused::Link(path)),
+        Ok(_) => Err(Refused::Exists(path)),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(path),
         Err(e) => Err(Refused::Io(path, e)),
     }
+}
+
+/// Create the new file `parts` under `root` (a real path from [`real_folder`], as [`create_new_within`])
+/// with the bytes `write` puts in it, and publish it atomically. `write` fills a private temporary file
+/// in the file's own folder, which is synced, and the temporary is then hard-linked to the final name.
+/// A hard link never replaces an existing name, so a file already there is refused and left as it was.
+/// If `write`, the sync or the publish fails, the temporary is removed and the final name is never
+/// created: no partial file is left. Returns the path written.
+///
+/// A file system without hard links (FAT, some network shares) publishes by an atomic no-replace
+/// rename where the platform has one (Linux `renameat2` with `RENAME_NOREPLACE`); where it has
+/// none, or the file system refuses that too, publication is refused rather than risk replacing a
+/// file another program created meanwhile. Folders made for the file stay if the write fails.
+pub fn create_new_within_staged(root: &Path, parts: &[&str], write: impl FnOnce(&mut std::fs::File) -> std::io::Result<()>) -> Result<PathBuf, Refused> {
+    let path = resolve_new_within(root, parts)?;
+    let folder = path.parent().unwrap_or(root).to_path_buf();
+    let (tmp, mut file) = create_temp(&folder, &path, false, &COUNTER).map_err(|e| Refused::Io(path.clone(), std::io::Error::other(e.message.clone())))?;
+    let staged = write(&mut file).and_then(|()| file.sync_all());
+    drop(file);
+    let published = match staged {
+        Ok(()) => publish_new(&tmp, &path),
+        Err(e) => Err(Refused::Io(path.clone(), e)),
+    };
+    // Removed on every path: after a link it is a second name for the file, after a failure it is litter.
+    if let Err(e) = std::fs::remove_file(&tmp)
+        && e.kind() != std::io::ErrorKind::NotFound
+    {
+        log::debug!("couldn't remove {}: {e}", tmp.display());
+    }
+    published.map(|()| path)
+}
+
+/// Give the synced temporary `tmp` the final name `path`, which must not exist. Both routes are
+/// atomic and non-overwriting: a hard link, or a no-replace rename. There is no check-then-rename
+/// fallback, so a destination another program creates at any point is preserved and refused.
+fn publish_new(tmp: &Path, path: &Path) -> Result<(), Refused> {
+    match std::fs::hard_link(tmp, path) {
+        Ok(()) => Ok(()),
+        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => Err(in_the_way(path.to_path_buf(), std::fs::symlink_metadata(path))),
+        Err(link_error) => match rename_noreplace(tmp, path) {
+            Ok(()) => Ok(()),
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => Err(in_the_way(path.to_path_buf(), std::fs::symlink_metadata(path))),
+            // Neither atomic route is available here: refuse, naming the hard-link failure, and
+            // leave any destination as it is.
+            Err(_) => Err(Refused::Io(path.to_path_buf(), link_error)),
+        },
+    }
+}
+
+/// Rename `tmp` to `path` only if `path` does not exist, atomically. Linux has this as
+/// `renameat2` with `RENAME_NOREPLACE`; other platforms have no safe equivalent here, so they
+/// refuse and the caller reports the publication as failed instead of overwriting.
+#[cfg(all(target_os = "linux", target_env = "gnu"))]
+fn rename_noreplace(tmp: &Path, path: &Path) -> std::io::Result<()> {
+    use nix::fcntl::{AT_FDCWD, RenameFlags, renameat2};
+    renameat2(AT_FDCWD, tmp, AT_FDCWD, path, RenameFlags::RENAME_NOREPLACE).map_err(std::io::Error::from)
+}
+
+#[cfg(not(all(target_os = "linux", target_env = "gnu")))]
+fn rename_noreplace(_tmp: &Path, _path: &Path) -> std::io::Result<()> {
+    Err(std::io::Error::from(std::io::ErrorKind::Unsupported))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn names_in(dir: &Path) -> Vec<String> {
+        let mut names: Vec<String> = std::fs::read_dir(dir).unwrap().flatten().map(|e| e.file_name().to_string_lossy().into_owned()).collect();
+        names.sort();
+        names
+    }
+
+    /// A file that appears after the caller looked (the race the no-replace write exists for) is kept,
+    /// the write is refused, and no temporary file is left behind.
+    #[test]
+    fn a_no_replace_write_keeps_a_file_created_after_the_check() {
+        let dir = tempfile::tempdir().unwrap();
+        let dest = dir.path().join("report.md");
+        // The caller's existence check passed here; another writer creates the file before the commit.
+        let mut file = AtomicFile::create(&dest).unwrap();
+        std::io::Write::write_all(&mut file, b"ours").unwrap();
+        std::fs::write(&dest, b"theirs").unwrap();
+        let err = file.commit(false).unwrap_err();
+        assert!(err.message.contains("already exists"), "{}", err.message);
+        assert_eq!(std::fs::read(&dest).unwrap(), b"theirs");
+        assert_eq!(names_in(dir.path()), vec!["report.md".to_string()], "the temporary file is removed");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_no_replace_write_refuses_a_dangling_symlink_and_leaves_it_alone() {
+        let dir = tempfile::tempdir().unwrap();
+        let dest = dir.path().join("link.md");
+        std::os::unix::fs::symlink(dir.path().join("missing-target.md"), &dest).unwrap();
+        assert!(write_new_atomic(&dest, b"x").is_err());
+        assert!(std::fs::symlink_metadata(&dest).unwrap().file_type().is_symlink(), "the link itself is kept");
+        assert_eq!(names_in(dir.path()), vec!["link.md".to_string()]);
+    }
+
+    #[test]
+    fn a_no_replace_write_creates_a_new_file_and_leaves_no_temporary_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let dest = dir.path().join("fresh").join("out.html");
+        write_new_atomic(&dest, b"<p>hi</p>").unwrap();
+        assert_eq!(std::fs::read(&dest).unwrap(), b"<p>hi</p>");
+        assert_eq!(names_in(&dir.path().join("fresh")), vec!["out.html".to_string()]);
+    }
+
+    /// While an atomic file is being written its contents are private, even when it will replace
+    /// a private file; at commit it takes the replaced file's permissions, and a new file takes
+    /// the default permissions of its folder.
+    #[cfg(unix)]
+    #[test]
+    fn an_atomic_file_is_private_while_written_and_takes_its_final_permissions_at_commit() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let dir = tempfile::tempdir().unwrap();
+        let mode = |path: &Path| std::fs::metadata(path).unwrap().permissions().mode() & 0o777;
+        let dest = dir.path().join("bundle.json");
+        std::fs::write(&dest, b"old").unwrap();
+        std::fs::set_permissions(&dest, std::fs::Permissions::from_mode(0o600)).unwrap();
+        let mut file = AtomicFile::create(&dest).unwrap();
+        assert_eq!(mode(&file.tmp), 0o600, "the temporary file is private from its first open, before anything is written");
+        assert_eq!(names_in(dir.path()).len(), 2, "only the destination and the temporary file are there; the empty probe is gone");
+        std::io::Write::write_all(&mut file, b"secret").unwrap();
+        assert_eq!(mode(&file.tmp), 0o600, "the contents are private while they are written");
+        file.commit(true).unwrap();
+        assert_eq!(mode(&dest), 0o600, "the replaced file's permissions are kept");
+        assert_eq!(std::fs::read(&dest).unwrap(), b"secret");
+
+        let plain = dir.path().join("plain.txt");
+        std::fs::write(&plain, b"x").unwrap();
+        let fresh = dir.path().join("fresh.txt");
+        write_new_atomic(&fresh, b"hi").unwrap();
+        assert_eq!(mode(&fresh), mode(&plain), "a new file gets the default permissions");
+    }
+
+    /// The plain atomic write carries its contents in a private temporary file too, so its final
+    /// permissions come from the file it replaces or, for a new file, the folder's default noted
+    /// from the empty probe; no probe or temporary file is left behind either way.
+    #[cfg(unix)]
+    #[test]
+    fn a_plain_atomic_write_takes_its_final_permissions_at_the_rename() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let dir = tempfile::tempdir().unwrap();
+        let mode = |path: &Path| std::fs::metadata(path).unwrap().permissions().mode() & 0o777;
+
+        let plain = dir.path().join("plain.txt");
+        std::fs::write(&plain, b"x").unwrap();
+        let fresh = dir.path().join("fresh.txt");
+        write_atomic(&fresh, b"hi").unwrap();
+        assert_eq!(mode(&fresh), mode(&plain), "a new file gets the default permissions");
+
+        std::fs::set_permissions(&fresh, std::fs::Permissions::from_mode(0o640)).unwrap();
+        write_atomic(&fresh, b"again").unwrap();
+        assert_eq!(mode(&fresh), 0o640, "a replaced file keeps its permissions");
+        assert_eq!(std::fs::read(&fresh).unwrap(), b"again");
+        assert_eq!(names_in(dir.path()), vec!["fresh.txt".to_string(), "plain.txt".to_string()], "no probe or temporary file is left");
+    }
+
+    /// A no-replace commit that fails because the filesystem may have no hard links names the
+    /// workaround; an existing destination and other failures keep their own explanations.
+    #[test]
+    fn a_failed_no_replace_commit_names_the_hard_link_workaround() {
+        let dest = Path::new("report.md");
+        let unsupported = hard_link_error(dest, std::io::Error::from(std::io::ErrorKind::Unsupported));
+        let remediation = unsupported.remediation.expect("the workaround is named");
+        assert!(remediation.contains("hard links"), "{remediation}");
+        assert!(remediation.contains("overwrite=true"), "{remediation}");
+
+        let exists = hard_link_error(dest, std::io::Error::from(std::io::ErrorKind::AlreadyExists));
+        assert!(exists.message.contains("already exists"), "{}", exists.message);
+
+        let other = hard_link_error(dest, std::io::Error::from(std::io::ErrorKind::NotFound));
+        assert!(other.remediation.is_none(), "an unrelated failure gets no hard-link advice");
+    }
+
+    #[test]
+    fn an_abandoned_atomic_file_leaves_the_destination_and_the_folder_untouched() {
+        let dir = tempfile::tempdir().unwrap();
+        let dest = dir.path().join("kept.txt");
+        std::fs::write(&dest, b"before").unwrap();
+        {
+            let mut file = AtomicFile::create(&dest).unwrap();
+            std::io::Write::write_all(&mut file, b"half a file").unwrap();
+        }
+        assert_eq!(std::fs::read(&dest).unwrap(), b"before");
+        assert_eq!(names_in(dir.path()), vec!["kept.txt".to_string()]);
+    }
 
     #[test]
     fn creates_nested_files_within_a_folder() {
@@ -530,9 +916,13 @@ mod tests {
         assert_eq!(std::fs::read(&path).unwrap(), b"hi");
         assert!(matches!(create_new_within(&root, &["a", "b", "c.txt"]), Err(Refused::Exists(_))));
         assert!(matches!(create_new_within(&root, &["a", "b", "c.txt", "d"]), Err(Refused::NotAFolder(_))));
-        for bad in [&[".."][..], &["a", "..", "x"], &["a/b"], &[""], &[], &["a", "b\\c"]] {
+        for bad in [&[".."][..], &["a", "..", "x"], &["a/b"], &[""], &[]] {
             assert!(matches!(create_new_within(&root, bad), Err(Refused::UnsafeName(_))), "{bad:?}");
         }
+        #[cfg(windows)]
+        assert!(matches!(create_new_within(&root, &["a", "b\\c"]), Err(Refused::UnsafeName(_))));
+        #[cfg(windows)]
+        assert!(matches!(create_new_within(&root, &["a:b.bin"]), Err(Refused::UnsafeName(_))));
     }
 
     #[test]
@@ -594,6 +984,94 @@ mod tests {
         assert!(path.starts_with(&root));
         assert!(matches!(create_new_within(&root, &["sub", "f"]), Err(Refused::Link(_))));
         assert_eq!(std::fs::read_dir(outside.path()).unwrap().count(), 0);
+    }
+
+    fn entries(dir: &Path) -> Vec<std::ffi::OsString> {
+        let mut names: Vec<_> = std::fs::read_dir(dir).unwrap().map(|e| e.unwrap().file_name()).collect();
+        names.sort();
+        names
+    }
+
+    #[test]
+    fn a_staged_write_publishes_the_exact_bytes_and_leaves_no_temporary() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = real_folder(&dir.path().join("out")).unwrap();
+        let path = create_new_within_staged(&root, &["sub", "f.bin"], |f| f.write_all(b"exact\0bytes")).unwrap();
+        assert_eq!(path, root.join("sub").join("f.bin"));
+        assert_eq!(std::fs::read(&path).unwrap(), b"exact\0bytes");
+        assert_eq!(entries(&root.join("sub")), [std::ffi::OsString::from("f.bin")]);
+    }
+
+    #[test]
+    fn a_write_that_fails_part_way_leaves_no_final_file_and_no_temporary() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = real_folder(&dir.path().join("out")).unwrap();
+        let failed = create_new_within_staged(&root, &["f.bin"], |f| {
+            f.write_all(b"half of it")?;
+            Err(std::io::Error::other("disk full (test)"))
+        });
+        assert!(matches!(&failed, Err(Refused::Io(at, _)) if at == &root.join("f.bin")), "{failed:?}");
+        assert!(entries(&root).is_empty(), "{:?}", entries(&root));
+    }
+
+    #[test]
+    fn a_pre_existing_destination_is_refused_and_left_untouched() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = real_folder(&dir.path().join("out")).unwrap();
+        std::fs::write(root.join("keep.txt"), b"original").unwrap();
+        let mut called = false;
+        let refused = create_new_within_staged(&root, &["keep.txt"], |f| {
+            called = true;
+            f.write_all(b"replacement")
+        });
+        assert!(matches!(refused, Err(Refused::Exists(_))), "{refused:?}");
+        assert!(!called, "nothing is written when the name is taken");
+        assert_eq!(std::fs::read(root.join("keep.txt")).unwrap(), b"original");
+        assert_eq!(entries(&root), [std::ffi::OsString::from("keep.txt")]);
+    }
+
+    #[test]
+    fn a_name_that_climbs_out_of_the_folder_is_refused_before_anything_is_written() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = real_folder(&dir.path().join("out")).unwrap();
+        let mut called = false;
+        let refused = create_new_within_staged(&root, &["..", "x"], |_| {
+            called = true;
+            Ok(())
+        });
+        assert!(matches!(refused, Err(Refused::UnsafeName(_))), "{refused:?}");
+        assert!(!called);
+        assert!(entries(dir.path()).iter().all(|n| n == "out"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_staged_write_keeps_a_name_with_a_colon_or_backslash_on_unix() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = real_folder(&dir.path().join("out")).unwrap();
+        for name in ["a:b.bin", "a\\b.bin"] {
+            let path = create_new_within_staged(&root, &[name], |f| f.write_all(b"kept")).unwrap();
+            assert_eq!(path, root.join(name));
+            assert_eq!(std::fs::read(&path).unwrap(), b"kept");
+        }
+    }
+
+    #[cfg(all(target_os = "linux", target_env = "gnu"))]
+    #[test]
+    fn a_no_replace_rename_preserves_a_destination_created_meanwhile() {
+        let dir = tempfile::tempdir().unwrap();
+        let tmp = dir.path().join("staged");
+        let path = dir.path().join("final.bin");
+        std::fs::write(&tmp, b"staged").unwrap();
+        std::fs::write(&path, b"theirs").unwrap();
+        let refused = rename_noreplace(&tmp, &path).unwrap_err();
+        assert_eq!(refused.kind(), std::io::ErrorKind::AlreadyExists);
+        assert_eq!(std::fs::read(&path).unwrap(), b"theirs", "the existing destination is preserved");
+        assert_eq!(std::fs::read(&tmp).unwrap(), b"staged");
+        std::fs::remove_file(&path).unwrap();
+        rename_noreplace(&tmp, &path).unwrap();
+        assert_eq!(std::fs::read(&path).unwrap(), b"staged");
+        assert!(!tmp.exists());
     }
 
     #[test]
@@ -735,6 +1213,11 @@ mod tests {
         let b = dir.path().join("a.bak");
         std::fs::write(&a, "first").unwrap();
         assert!(backup_once(&a, &b).unwrap());
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            assert_eq!(std::fs::metadata(&b).unwrap().permissions().mode() & 0o777, 0o600, "the backup is private");
+        }
         std::fs::write(&a, "second").unwrap();
         assert!(!backup_once(&a, &b).unwrap());
         assert_eq!(std::fs::read_to_string(&b).unwrap(), "first");

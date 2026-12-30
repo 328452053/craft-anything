@@ -194,7 +194,12 @@ fn run(io: &mut Io<'_>, cli: &Cli, a: &RebuildArgs) -> Result<bool, ToolError> {
         if cli.context.interrupt.is_set() {
             run.stop();
         }
-        for e in run.poll() {
+        // Read before draining: the run sends its last event before it stops, so once this reads
+        // "not running", the batch drained below holds everything it sent.
+        let was_running = run.is_running();
+        let batch = run.poll();
+        let ending = ending(&batch, was_running);
+        for e in batch {
             match e {
                 RunEvent::Step { step, text } => {
                     end_line(io, &mut line_open);
@@ -234,16 +239,45 @@ fn run(io: &mut Io<'_>, cli: &Cli, a: &RebuildArgs) -> Result<bool, ToolError> {
                             format!("Stopped: {message}")
                         }
                     );
-                    ok = o;
                 }
             }
         }
-        if !run.is_running() && run.poll().is_empty() {
-            break;
+        match ending {
+            Some(Ending::Finished { ok: o }) => {
+                ok = o;
+                break;
+            }
+            Some(Ending::Lost) => {
+                end_line(io, &mut line_open);
+                errln!(io, "rebuild: the build ended without a result.");
+                break;
+            }
+            None => {}
         }
         std::thread::sleep(Duration::from_millis(100));
     }
     Ok(ok)
+}
+
+/// How the run ended, decided from one batch of its events: `Finished` with its outcome, or `Lost`
+/// when the run had already stopped before the batch was drained and no `Finished` came with it.
+#[derive(Debug, PartialEq, Eq)]
+enum Ending {
+    Finished { ok: bool },
+    Lost,
+}
+
+/// The run's end as seen in `events`, drained after `was_running` was read. `None` while it goes on.
+fn ending(events: &[RunEvent], was_running: bool) -> Option<Ending> {
+    let finished = events.iter().find_map(|e| match e {
+        RunEvent::Finished { ok, .. } => Some(*ok),
+        _ => None,
+    });
+    match finished {
+        Some(ok) => Some(Ending::Finished { ok }),
+        None if !was_running => Some(Ending::Lost),
+        None => None,
+    }
 }
 
 /// Print one of the builder's events: what it says as it comes, each tool it starts, its errors,
@@ -359,6 +393,28 @@ mod tests {
             }
         }
         (String::from_utf8(out).unwrap(), String::from_utf8(err).unwrap())
+    }
+
+    fn finished(ok: bool) -> RunEvent {
+        RunEvent::Finished { ok, message: "The app is ready.".into(), paused: false }
+    }
+
+    #[test]
+    fn a_batch_with_a_successful_finish_ends_the_run_with_success() {
+        let batch = [RunEvent::Step { step: craft_anything_engine::workspace::Step::Build, text: "Building".into() }, finished(true)];
+        assert_eq!(ending(&batch, true), Some(Ending::Finished { ok: true }));
+        // The finish is the run's last word, so it still counts after the run has stopped.
+        assert_eq!(ending(&batch, false), Some(Ending::Finished { ok: true }));
+    }
+
+    #[test]
+    fn a_run_that_stopped_without_a_finish_is_a_lost_result() {
+        assert_eq!(ending(&[], false), Some(Ending::Lost));
+    }
+
+    #[test]
+    fn a_run_still_going_has_no_ending_yet() {
+        assert_eq!(ending(&[], true), None);
     }
 
     #[test]

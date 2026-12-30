@@ -9,7 +9,7 @@ use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
 
 /// Per-target annotations made by people or agents (names, comments, bookmarks).
-#[derive(Debug, Clone, Default, serde::Serialize, serde::Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct Annotations {
     pub names: BTreeMap<u64, String>,
     pub comments: BTreeMap<u64, String>,
@@ -26,6 +26,71 @@ impl Annotations {
         self.comments.extend(comments);
         self.inline_comments.extend(inline_comments);
         self.bookmarks.extend(bookmarks);
+    }
+}
+
+/// Three-way merge of one target's annotations when sessions save to the same project.
+///
+/// `base` is what this session last read or wrote, `ours` what it holds now and `disk` what the
+/// project holds at save time. Each entry (name, comment, inline comment, bookmark) is decided on
+/// its own: a change made only here takes our value; a change made only on disk keeps the disk
+/// value; a change made on both sides takes ours, so the edit this session made is not lost. Removing
+/// an entry counts as a change. Entries nobody changed keep the disk value.
+pub fn merge_annotations(base: &Annotations, ours: &Annotations, disk: &Annotations) -> Annotations {
+    Annotations {
+        names: merge_entries(&base.names, &ours.names, &disk.names),
+        comments: merge_entries(&base.comments, &ours.comments, &disk.comments),
+        inline_comments: merge_entries(&base.inline_comments, &ours.inline_comments, &disk.inline_comments),
+        bookmarks: merge_entries(&base.bookmarks, &ours.bookmarks, &disk.bookmarks),
+    }
+}
+
+fn merge_entries(base: &BTreeMap<u64, String>, ours: &BTreeMap<u64, String>, disk: &BTreeMap<u64, String>) -> BTreeMap<u64, String> {
+    let addresses: std::collections::BTreeSet<u64> = base.keys().chain(ours.keys()).chain(disk.keys()).copied().collect();
+    let mut merged = BTreeMap::new();
+    for address in addresses {
+        // Ours wins when we changed the entry; otherwise the disk value stands, whether or not it changed.
+        let chosen = if ours.get(&address) != base.get(&address) { ours.get(&address) } else { disk.get(&address) };
+        if let Some(value) = chosen {
+            merged.insert(address, value.clone());
+        }
+    }
+    merged
+}
+
+/// Whether an open target's saved annotations could be read when this session opened them.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub enum AnnotationStore {
+    /// Read, or no saved file yet: edits are saved to the project.
+    #[default]
+    Ready,
+    /// The saved file exists but can't be read. This session never writes it, so its bytes stay as they were.
+    Unreadable(String),
+}
+
+/// Read one target's saved annotations: none when there is no file yet, and an unreadable file is
+/// reported as such rather than read as empty.
+fn read_saved(project: &Project, sha256: &str) -> (Annotations, AnnotationStore) {
+    match project.load_annotations(sha256) {
+        Ok(saved) => (saved, AnnotationStore::Ready),
+        Err(error) if error.code == ErrorCode::NotFound => (Annotations::default(), AnnotationStore::Ready),
+        Err(error) => (Annotations::default(), AnnotationStore::Unreadable(error.message)),
+    }
+}
+
+/// The evidence an export writes, as [`Session::evidence_set`] plans it.
+#[derive(Debug)]
+pub struct EvidenceSet<'a> {
+    /// Ids of the records the project stores, sorted and unique.
+    pub stored_ids: Vec<String>,
+    /// Loaded records whose ids the project doesn't store, newest first.
+    pub session_only: Vec<&'a Evidence>,
+}
+
+impl EvidenceSet<'_> {
+    /// How many records the export will write.
+    pub fn record_count(&self) -> usize {
+        self.stored_ids.len() + self.session_only.len()
     }
 }
 
@@ -68,6 +133,10 @@ impl std::fmt::Debug for Extensions {
 pub struct OpenTarget {
     pub target: Target,
     pub annotations: Annotations,
+    /// The project's saved annotations as this session last read or wrote them. Edits are the
+    /// difference from this, and a save merges against it ([`merge_annotations`]).
+    pub annotations_base: Annotations,
+    pub annotation_store: AnnotationStore,
     pub cursor: Cursor,
     pub ext: Extensions,
 }
@@ -242,19 +311,18 @@ impl Session {
 
     pub fn add_target(&mut self, target: Target) -> TargetId {
         let id = target.id.clone();
-        let annotations = self
-            .project
-            .as_ref()
-            .and_then(|p| match p.load_annotations(&target.sha256) {
-                Ok(annotations) => Some(annotations),
-                Err(error) if error.code == ErrorCode::NotFound => None,
-                Err(error) => {
-                    log::warn!("couldn't load the saved annotations for {}: {}", target.path.display(), error.message);
-                    None
+        let (annotations, annotation_store) = match self.project.as_ref().map(|p| read_saved(p, &target.sha256)) {
+            Some((saved, store)) => {
+                if let AnnotationStore::Unreadable(message) = &store {
+                    log::warn!("couldn't load the saved annotations for {}: {message}", target.path.display());
                 }
-            })
-            .unwrap_or_default();
-        self.targets.insert(id.clone(), OpenTarget { target, annotations, cursor: Cursor::default(), ext: Extensions::default() });
+                (saved, store)
+            }
+            None => (Annotations::default(), AnnotationStore::Ready),
+        };
+        let annotations_base = annotations.clone();
+        self.targets
+            .insert(id.clone(), OpenTarget { target, annotations, annotations_base, annotation_store, cursor: Cursor::default(), ext: Extensions::default() });
         self.active = Some(id.clone());
         id
     }
@@ -265,6 +333,30 @@ impl Session {
             self.active = self.targets.keys().next_back().cloned();
         }
         removed
+    }
+
+    /// Close one target, saving its annotations first when this session changed them. Only that
+    /// target is written. A target whose saved annotations can't be read is closed without writing
+    /// them; the bool says whether its annotations are saved (true when nothing needed saving).
+    /// `Ok(None)` when no target has that id.
+    pub fn close_target_saving(&mut self, id: &TargetId) -> Result<Option<(OpenTarget, bool)>, ToolError> {
+        let Some(open) = self.targets.get(id) else { return Ok(None) };
+        let unchanged = open.annotations == open.annotations_base;
+        let saved = match open.annotation_store {
+            AnnotationStore::Unreadable(_) => {
+                if !unchanged {
+                    log::warn!("closing {id} without saving its annotations: the saved file can't be read, so it was left as it is");
+                }
+                unchanged
+            }
+            // Without an open project there is nowhere to save to, so changed annotations are not saved.
+            AnnotationStore::Ready if self.project.is_none() => unchanged,
+            AnnotationStore::Ready => {
+                self.save_target_annotations(id)?;
+                true
+            }
+        };
+        Ok(self.close_target(id).map(|closed| (closed, saved)))
     }
 
     pub fn targets(&self) -> impl Iterator<Item = &OpenTarget> {
@@ -304,11 +396,48 @@ impl Session {
         }
     }
 
-    /// Persist the active target's annotations to the project, if one is open.
-    pub fn save_annotations(&self) -> Result<(), ToolError> {
-        if let (Some(project), Ok(t)) = (&self.project, self.active()) {
-            project.save_annotations(&t.target.sha256, &t.annotations)?;
+    /// Persist the active target's annotations to the project, if one is open and they changed.
+    pub fn save_annotations(&mut self) -> Result<(), ToolError> {
+        match self.active.clone() {
+            Some(id) => self.save_target_annotations(&id),
+            None => Ok(()),
         }
+    }
+
+    /// Persist one open target's annotations, and only if this session changed them since it last
+    /// read or wrote them. The saved file is read again under the project's annotation lock and
+    /// merged entry by entry ([`merge_annotations`]), so edits another session saved meanwhile
+    /// survive. Refused, and the file left alone, when the saved file can't be read now or couldn't be
+    /// read when the target opened. Without an open project nothing is saved.
+    pub fn save_target_annotations(&mut self, id: &TargetId) -> Result<(), ToolError> {
+        let Some(project) = self.project.as_ref() else { return Ok(()) };
+        let open = self.targets.get_mut(id).ok_or_else(|| ToolError::new(ErrorCode::NotFound, format!("No open target {id}")))?;
+        if open.annotations == open.annotations_base {
+            return Ok(());
+        }
+        if let AnnotationStore::Unreadable(message) = &open.annotation_store {
+            return Err(ToolError::new(
+                ErrorCode::BadSettings,
+                format!("The saved annotations for {} can't be read ({message}), so this edit wasn't saved and the file was left as it was.", open.target.name),
+            )
+            .with_remediation("Fix or remove the annotations file in the project's annotations folder, then open the target again."));
+        }
+        let _guard = crate::project::annotation_lock();
+        let on_disk = match project.load_annotations(&open.target.sha256) {
+            Ok(disk) => disk,
+            Err(error) if error.code == ErrorCode::NotFound => Annotations::default(),
+            Err(error) => {
+                open.annotation_store = AnnotationStore::Unreadable(error.message.clone());
+                return Err(ToolError::new(
+                    ErrorCode::BadSettings,
+                    format!("The saved annotations for {} became unreadable ({}), so they were not overwritten.", open.target.name, error.message),
+                ));
+            }
+        };
+        let merged = merge_annotations(&open.annotations_base, &open.annotations, &on_disk);
+        project.save_annotations(&open.target.sha256, &merged)?;
+        open.annotations = merged.clone();
+        open.annotations_base = merged;
         Ok(())
     }
 
@@ -354,6 +483,49 @@ impl Session {
             return Ok(e);
         }
         Err(ToolError::invalid(format!("Unknown evidence id {id}")).with_details(serde_json::json!({"reason": "missing", "evidence_id": id})))
+    }
+
+    /// The evidence an export writes, planned without reading any record: the ids the project stores
+    /// (listed fallibly, so a store that can't be read is an error and never a shorter list) and the
+    /// loaded records the project doesn't hold, which are only in this session. Read each stored
+    /// record with [`Session::read_stored_evidence`] when it is written.
+    pub fn evidence_set(&self) -> Result<EvidenceSet<'_>, ToolError> {
+        let stored_ids = match &self.project {
+            Some(project) => project.evidence_ids_checked()?,
+            None => Vec::new(),
+        };
+        let stored: std::collections::HashSet<&str> = stored_ids.iter().map(String::as_str).collect();
+        let session_only = self.ledger().filter(|e| !stored.contains(e.id.as_str())).collect();
+        Ok(EvidenceSet { stored_ids, session_only })
+    }
+
+    /// One stored record for an export. The project's file is read and checked now, even when the
+    /// record is loaded: one that was readable when it was loaded but has since been changed or
+    /// removed is an error, never silently replaced by the copy in memory. When that check passes,
+    /// the loaded copy is the one exported, so its session-specific display fields and its mark of
+    /// text from the target are kept; the stored copy's mark is kept too.
+    pub fn read_stored_evidence(&self, id: &str) -> Result<Evidence, ToolError> {
+        let Some(project) = &self.project else {
+            return Err(ToolError::new(ErrorCode::NotFound, format!("Evidence {id} is not in a project.")));
+        };
+        let stored = project
+            .load_evidence(id)
+            .map_err(|e| ToolError::new(e.code, format!("Evidence {id} in the project can't be read ({}), so the complete set can't be made.", e.message)))?;
+        Ok(match self.ledger.get(id) {
+            Some(loaded) => Evidence { carries_target_content: loaded.carries_target_content || stored.carries_target_content, ..loaded.clone() },
+            None => stored,
+        })
+    }
+
+    /// The ids of the evidence records the project stores (the ones this session holds in memory
+    /// or not). Without a project, none are stored: records in memory are session-only. A store
+    /// folder that can't be read is an error, never a shorter list: a caller stating how much
+    /// evidence is stored must not present an unreadable store as a smaller or empty one.
+    pub fn stored_evidence_ids(&self) -> Result<Vec<String>, ToolError> {
+        match &self.project {
+            Some(project) => project.evidence_ids_checked(),
+            None => Ok(Vec::new()),
+        }
     }
 
     /// Evidence, newest first.
@@ -452,15 +624,18 @@ impl Session {
             self.active = None;
         } else if first_open {
             for open_target in self.targets.values_mut() {
-                match project.load_annotations(&open_target.target.sha256) {
-                    Ok(mut stored) => {
-                        let unsaved = std::mem::take(&mut open_target.annotations);
-                        stored.merge_unsaved(unsaved);
-                        open_target.annotations = stored;
-                    }
-                    Err(e) if e.code == ErrorCode::NotFound => {}
-                    Err(e) => log::warn!("skipping stored annotations for {}: {}", open_target.target.id, e.message),
+                // The saved annotations become the base for merging on save; unsaved edits made before the
+                // project opened stay in front of them. An unreadable file is never written from here.
+                let (stored, store) = read_saved(&project, &open_target.target.sha256);
+                if let AnnotationStore::Unreadable(message) = &store {
+                    log::warn!("skipping stored annotations for {}: {message}", open_target.target.id);
                 }
+                let unsaved = std::mem::take(&mut open_target.annotations);
+                let mut merged = stored.clone();
+                merged.merge_unsaved(unsaved);
+                open_target.annotations = merged;
+                open_target.annotations_base = stored;
+                open_target.annotation_store = store;
             }
         }
         let root = crate::workspace::normalized(&project.root);
@@ -842,5 +1017,135 @@ mod tests {
         session.open_project(project).unwrap();
         assert_eq!(session.target(&id_a).unwrap().annotations.names.get(&0x1004).map(String::as_str), Some("edited_in_memory"));
         assert!(!session.target(&id_a).unwrap().annotations.names.contains_key(&0x1000));
+    }
+
+    fn saved_path(project: &Project, target: &Target) -> std::path::PathBuf {
+        project.root.join("annotations").join(format!("{}.json", target.sha256))
+    }
+
+    /// Open or close never rewrites an annotations file that can't be read: its bytes stay as they were,
+    /// and an edit to such a target is refused with the file left alone.
+    #[test]
+    fn an_unreadable_annotation_file_is_never_written_by_open_or_close() {
+        let dir = crate::testing::temp_dir();
+        let project = Project::create(&dir.join("bad.cany"), "bad", Purpose::Education).unwrap();
+        let target = Target::from_bytes(dir.join("bad.bin"), "bad.bin".into(), b"\x7fELF\x02\x01 bad".to_vec());
+        let garbage = b"{ this is not annotations".to_vec();
+        std::fs::write(saved_path(&project, &target), &garbage).unwrap();
+
+        let mut session = crate::testing::session();
+        session.open_project(project.clone()).unwrap();
+        let id = session.add_target(target.clone());
+        let (_closed, saved) = session.close_target_saving(&id).unwrap().unwrap();
+        assert!(saved, "nothing was changed, so nothing needed saving");
+        assert_eq!(std::fs::read(saved_path(&project, &target)).unwrap(), garbage);
+
+        // An edit is refused, and the file is still the same bytes.
+        let id = session.add_target(target.clone());
+        session.active_mut().unwrap().annotations.comments.insert(0x1000, "edit".into());
+        let refused = session.save_annotations().unwrap_err();
+        assert!(refused.message.contains("can't be read"), "{}", refused.message);
+        assert_eq!(std::fs::read(saved_path(&project, &target)).unwrap(), garbage);
+
+        // Closing discards the unsaved edit and still leaves the file alone.
+        let (_closed, saved) = session.close_target_saving(&id).unwrap().unwrap();
+        assert!(!saved, "the edit could not be saved");
+        assert_eq!(std::fs::read(saved_path(&project, &target)).unwrap(), garbage);
+    }
+
+    /// Opening a target and closing it without edits does not rewrite its saved annotations, even when
+    /// the saved file is laid out differently from what this build writes.
+    #[test]
+    fn open_and_close_without_edits_leave_the_saved_file_alone() {
+        let dir = crate::testing::temp_dir();
+        let project = Project::create(&dir.join("quiet.cany"), "quiet", Purpose::Education).unwrap();
+        let target = Target::from_bytes(dir.join("quiet.bin"), "quiet.bin".into(), b"\x7fELF\x02\x01 quiet".to_vec());
+        let compact = br#"{"names":{"4096":"start"},"comments":{},"inline_comments":{},"bookmarks":{}}"#.to_vec();
+        std::fs::write(saved_path(&project, &target), &compact).unwrap();
+
+        let mut session = crate::testing::session();
+        session.open_project(project.clone()).unwrap();
+        let id = session.add_target(target.clone());
+        assert_eq!(session.active().unwrap().annotations.names.get(&0x1000).map(String::as_str), Some("start"));
+        session.save_annotations().unwrap();
+        let (_closed, saved) = session.close_target_saving(&id).unwrap().unwrap();
+        assert!(saved);
+        assert_eq!(std::fs::read(saved_path(&project, &target)).unwrap(), compact, "no rewrite without an edit");
+    }
+
+    /// Two sessions on one project: independent edits to different entries both survive, and when both
+    /// changed the same entry the one saved last wins.
+    #[test]
+    fn two_sessions_editing_different_entries_both_persist() {
+        let dir = crate::testing::temp_dir();
+        let project = Project::create(&dir.join("two.cany"), "two", Purpose::Education).unwrap();
+        let target = Target::from_bytes(dir.join("two.bin"), "two.bin".into(), b"\x7fELF\x02\x01 two".to_vec());
+
+        let mut first = crate::testing::session();
+        first.open_project(project.clone()).unwrap();
+        let first_id = first.add_target(target.clone());
+        let mut second = crate::testing::session();
+        second.open_project(project.clone()).unwrap();
+        let second_id = second.add_target(target.clone());
+
+        first.target_mut(&first_id).unwrap().annotations.names.insert(0x1000, "from first".into());
+        first.save_annotations().unwrap();
+        second.target_mut(&second_id).unwrap().annotations.comments.insert(0x2000, "from second".into());
+        second.save_annotations().unwrap();
+
+        let disk = project.load_annotations(&target.sha256).unwrap();
+        assert_eq!(disk.names.get(&0x1000).map(String::as_str), Some("from first"), "the first session's edit survives");
+        assert_eq!(disk.comments.get(&0x2000).map(String::as_str), Some("from second"), "the second session's edit survives");
+
+        // The first session's next save picks up the second one's comment, without losing its own names.
+        first.target_mut(&first_id).unwrap().annotations.names.insert(0x1001, "another from first".into());
+        first.save_annotations().unwrap();
+        assert_eq!(first.target(&first_id).unwrap().annotations.comments.get(&0x2000).map(String::as_str), Some("from second"));
+        assert_eq!(first.target(&first_id).unwrap().annotations.names.get(&0x1000).map(String::as_str), Some("from first"));
+
+        // Both change the same name: the session that saves last keeps its value.
+        first.target_mut(&first_id).unwrap().annotations.names.insert(0x1000, "first again".into());
+        first.save_annotations().unwrap();
+        second.target_mut(&second_id).unwrap().annotations.names.insert(0x1000, "second wins".into());
+        second.save_annotations().unwrap();
+        assert_eq!(project.load_annotations(&target.sha256).unwrap().names.get(&0x1000).map(String::as_str), Some("second wins"));
+    }
+
+    /// Closing one target saves nothing else: the active target's unsaved edits stay unsaved.
+    #[test]
+    fn closing_a_non_active_target_does_not_save_the_active_one() {
+        let dir = crate::testing::temp_dir();
+        let project = Project::create(&dir.join("close.cany"), "close", Purpose::Education).unwrap();
+        let a = Target::from_bytes(dir.join("a.bin"), "a.bin".into(), b"\x7fELF\x02\x01 a".to_vec());
+        let b = Target::from_bytes(dir.join("b.bin"), "b.bin".into(), b"\x7fELF\x02\x01 b".to_vec());
+        let mut session = crate::testing::session();
+        session.open_project(project.clone()).unwrap();
+        let id_a = session.add_target(a.clone());
+        let id_b = session.add_target(b.clone());
+        assert_eq!(session.active_id(), Some(&id_b));
+        session.target_mut(&id_a).unwrap().annotations.comments.insert(0x1000, "unsaved on a".into());
+
+        let (closed, saved) = session.close_target_saving(&id_b).unwrap().unwrap();
+        assert_eq!(closed.target.id, id_b);
+        assert!(saved);
+        assert!(!saved_path(&project, &a).exists(), "the active target was not saved");
+        assert!(session.target(&id_a).unwrap().annotations.comments.contains_key(&0x1000), "and it stays open with its edit");
+    }
+
+    /// Without an open project there is nowhere to save annotations to: closing an edited target
+    /// says they were not saved, and closing an unchanged one says nothing needed saving.
+    #[test]
+    fn closing_without_a_project_reports_unsaved_edits() {
+        let dir = crate::testing::temp_dir();
+        let target = Target::from_bytes(dir.join("alone.bin"), "alone.bin".into(), b"\x7fELF\x02\x01 alone".to_vec());
+        let mut session = crate::testing::session();
+        let id = session.add_target(target.clone());
+        let (_closed, saved) = session.close_target_saving(&id).unwrap().unwrap();
+        assert!(saved, "nothing was changed, so nothing needed saving");
+
+        let id = session.add_target(target);
+        session.target_mut(&id).unwrap().annotations.comments.insert(0x1000, "edit".into());
+        let (_closed, saved) = session.close_target_saving(&id).unwrap().unwrap();
+        assert!(!saved, "changed annotations with no project are not saved");
     }
 }

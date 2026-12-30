@@ -185,6 +185,13 @@ pub trait AgentAdapter: Send + Sync {
     fn streams_json(&self) -> bool {
         true
     }
+    /// The stream ends with a success terminal event, the one [`StreamParser::saw_result`] records.
+    /// A clean exit without it is a turn that stopped before its end. Off by default: an output with
+    /// no such event (plain text, or a stream whose end isn't known) has a clean exit as its only
+    /// evidence of completion.
+    fn expects_terminal_result(&self) -> bool {
+        false
+    }
     /// Events for one parsed JSON line.
     fn parse(&self, _p: &mut StreamParser, _v: &Value) -> Vec<AgentEvent> {
         Vec::new()
@@ -566,6 +573,9 @@ impl ClaudeCode {
 }
 
 impl AgentAdapter for ClaudeCode {
+    fn expects_terminal_result(&self) -> bool {
+        true
+    }
     fn ids(&self) -> &'static [&'static str] {
         &["claude-code", "claude"]
     }
@@ -1053,6 +1063,9 @@ pub fn claude_handoff(saved: &str, max: usize) -> Option<String> {
 pub struct Codex;
 
 impl AgentAdapter for Codex {
+    fn expects_terminal_result(&self) -> bool {
+        true
+    }
     fn ids(&self) -> &'static [&'static str] {
         &["codex"]
     }
@@ -1410,6 +1423,9 @@ const CODEX_NEEDS_APPROVAL: &str = "requires approval, but approval policy is ne
 pub struct GeminiCli;
 
 impl AgentAdapter for GeminiCli {
+    fn expects_terminal_result(&self) -> bool {
+        true
+    }
     fn ids(&self) -> &'static [&'static str] {
         &["gemini-cli", "gemini"]
     }
