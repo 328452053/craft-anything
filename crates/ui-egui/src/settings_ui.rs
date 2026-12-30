@@ -3295,14 +3295,16 @@ mod model_options_tests {
         // The same provider default the test added above (no base address: OpenAI's own).
         let openai_config =
             BackendConfig { name: "OpenAI".into(), kind: BackendKind::Openai, model: "gpt-4o".into(), base_url: None, ssh_host: None, enabled: true };
+        let openai_entry = craft_anything_ai::BackendEntry { config: openai_config.clone(), options: Default::default() };
         assert_eq!(
-            store.resolve_for_with("OpenAI", &openai_config, |v| (v == "OPENAI_API_KEY").then(|| "sk-stale-env".into())).as_deref(),
+            store.resolve_for_with("OpenAI", &openai_entry, |v| (v == "OPENAI_API_KEY").then(|| "sk-stale-env".into())).as_deref(),
             Some("sk-custom-override"),
             "pasted key must win over a stale OPENAI_API_KEY environment variable"
         );
-        let unpasted_config = BackendConfig { name: "Unpasted".into(), ..openai_config.clone() };
+        let unpasted_entry =
+            craft_anything_ai::BackendEntry { config: BackendConfig { name: "Unpasted".into(), ..openai_config }, options: Default::default() };
         assert_eq!(
-            store.resolve_for_with("Unpasted", &unpasted_config, |v| (v == "OPENAI_API_KEY").then(|| "sk-from-env".into())).as_deref(),
+            store.resolve_for_with("Unpasted", &unpasted_entry, |v| (v == "OPENAI_API_KEY").then(|| "sk-from-env".into())).as_deref(),
             Some("sk-from-env"),
             "a backend added without pasting still falls back to the environment variable"
         );

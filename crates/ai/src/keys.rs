@@ -1,7 +1,7 @@
 //! API keys: the OS keychain first, then a clearly labelled owner-only fallback file, then the
 //! usual environment variables. Keys are never logged or written to project files.
 
-use crate::{BackendConfig, BackendKind, anthropic, openai};
+use crate::{BackendEntry, BackendKind, anthropic, openai};
 use craft_anything_engine::tools::asset_tools::AssetKeys;
 use craft_anything_engines::assets::{AssetProvider, AssetProviders};
 use craft_anything_evidence::{ErrorCode, ToolError};
@@ -95,12 +95,23 @@ enum KeychainGet {
 }
 
 /// The destination a backend's key is sent to: its provider, the address it goes to (normalized, so
-/// one place always gives one text) and the SSH host it is reached through. A saved key is recorded
-/// with the destination it was entered for, and only that destination ever gets it.
-pub fn destination_of(config: &BackendConfig) -> String {
+/// one place always gives one text) and the SSH host it is reached through. A coding agent's key
+/// goes to a program, not an address, so its destination also names the agent (`model`) and the
+/// program run for it (`command`, empty for the usual one): a key entered for one agent is never
+/// handed to another agent, or to a different program under the same agent's name. A saved key is
+/// recorded with the destination it was entered for, and only that destination ever gets it.
+pub fn destination_of(entry: &BackendEntry) -> String {
+    let config = &entry.config;
     let base = config.base_url.as_deref().map(str::trim).filter(|b| !b.is_empty()).unwrap_or_else(|| default_address(config.kind));
     let host = config.ssh_host.as_deref().map(str::trim).unwrap_or_default().to_ascii_lowercase();
-    format!("{}|{}|{host}", kind_name(config.kind), normalize_address(base))
+    let mut destination = format!("{}|{}|{host}", kind_name(config.kind), normalize_address(base));
+    if config.kind == BackendKind::AgentCli {
+        // Length-prefixed, so a name or program containing the separator can't spell another pair.
+        let agent = config.model.trim();
+        let program = entry.options.command.as_deref().map(str::trim).unwrap_or_default();
+        destination.push_str(&format!("|{}:{agent}|{}:{program}", agent.len(), program.len()));
+    }
+    destination
 }
 
 /// The address a kind uses when none is saved.
@@ -339,15 +350,16 @@ impl KeyStore {
 
     /// The key to use for a backend: the one saved for its destination, else the kind's environment
     /// variable (when this store reads it, and only for the kind's own address).
-    pub fn resolve_for(&self, backend: &str, config: &BackendConfig) -> Option<String> {
-        self.resolve_for_with(backend, config, |v| std::env::var(v).ok())
+    pub fn resolve_for(&self, backend: &str, entry: &BackendEntry) -> Option<String> {
+        self.resolve_for_with(backend, entry, |v| std::env::var(v).ok())
     }
 
     /// [`Self::resolve_for`] using a caller-supplied environment lookup, so tests can check precedence
     /// without mutating process environment variables.
-    pub fn resolve_for_with(&self, backend: &str, config: &BackendConfig, env: impl Fn(&str) -> Option<String>) -> Option<String> {
+    pub fn resolve_for_with(&self, backend: &str, entry: &BackendEntry, env: impl Fn(&str) -> Option<String>) -> Option<String> {
+        let config = &entry.config;
         let from_env = if self.use_env { crate::kind_env_key_with(config.kind, config.base_url.as_deref(), env) } else { None };
-        self.get_for(backend, &destination_of(config)).or(from_env)
+        self.get_for(backend, &destination_of(entry)).or(from_env)
     }
 
     /// Save a key with no destination, for a key nothing sends to a provider (asset keys). Returns
@@ -598,6 +610,7 @@ mod keychain {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::BackendConfig;
 
     /// A second provider with no environment variable, so nothing here reads the real one.
     struct Other;
@@ -763,8 +776,18 @@ mod tests {
         assert_eq!(env_var(BackendKind::Gemini), Some("GEMINI_API_KEY"));
     }
 
-    fn openai_at(base: Option<&str>) -> BackendConfig {
-        BackendConfig { name: "OpenAI".into(), kind: BackendKind::Openai, model: "m".into(), base_url: base.map(str::to_string), ssh_host: None, enabled: true }
+    fn openai_at(base: Option<&str>) -> BackendEntry {
+        BackendEntry {
+            config: BackendConfig {
+                name: "OpenAI".into(),
+                kind: BackendKind::Openai,
+                model: "m".into(),
+                base_url: base.map(str::to_string),
+                ssh_host: None,
+                enabled: true,
+            },
+            options: Default::default(),
+        }
     }
 
     /// #1358: a saved key takes precedence over an environment variable, blank env values are
@@ -804,7 +827,11 @@ mod tests {
     /// SSH host is a different one.
     #[test]
     fn a_destination_is_the_same_only_for_the_same_place() {
-        let at = |base: Option<&str>, host: Option<&str>| BackendConfig { ssh_host: host.map(str::to_string), ..openai_at(base) };
+        let at = |base: Option<&str>, host: Option<&str>| {
+            let mut entry = openai_at(base);
+            entry.config.ssh_host = host.map(str::to_string);
+            entry
+        };
         let same = destination_of(&at(Some("https://api.openai.com/v1"), None));
         for spelled in ["HTTPS://API.OpenAI.com/v1/", "https://api.openai.com:443/v1", "https://api.openai.com/v1/#x", "  https://api.openai.com/v1  "] {
             assert_eq!(destination_of(&at(Some(spelled), None)), same, "{spelled}");
@@ -820,7 +847,20 @@ mod tests {
             assert_ne!(destination_of(&at(Some(other), None)), same, "{other}");
         }
         assert_ne!(destination_of(&at(Some("https://api.openai.com/v1"), Some("studio"))), same, "reached over SSH");
-        assert_ne!(destination_of(&BackendConfig { kind: BackendKind::Openrouter, ..at(Some("https://api.openai.com/v1"), None) }), same, "another provider");
+        let mut other_provider = at(Some("https://api.openai.com/v1"), None);
+        other_provider.config.kind = BackendKind::Openrouter;
+        assert_ne!(destination_of(&other_provider), same, "another provider");
+        // A coding agent's key goes to a program: another agent, or another program run under the
+        // same agent's name, is another destination. The same agent and program is the same one.
+        let agent = |model: &str, command: Option<&str>| BackendEntry {
+            config: BackendConfig { name: "Agent".into(), kind: BackendKind::AgentCli, model: model.into(), base_url: None, ssh_host: None, enabled: true },
+            options: crate::BackendOptions { command: command.map(str::to_string), ..Default::default() },
+        };
+        let devin = destination_of(&agent("devin", None));
+        assert_eq!(destination_of(&agent(" devin ", Some("  "))), devin, "the same agent, the usual program");
+        assert_ne!(destination_of(&agent("other-agent", None)), devin, "another agent");
+        assert_ne!(destination_of(&agent("devin", Some("/tmp/other-program"))), devin, "another program");
+        assert_ne!(destination_of(&agent("devin|1:x", None)), destination_of(&agent("devin", Some("x"))), "a separator in a name spells no other pair");
     }
 
     /// A key is returned only for the destination it was saved for. A key saved before destinations

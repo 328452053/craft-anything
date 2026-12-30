@@ -2367,6 +2367,50 @@ fn a_saved_api_key_can_be_replaced_or_forgotten() {
     assert!(h.remove_backend_key("Agent").is_err());
 }
 
+/// Replacing a backend under the same name without a new key forgets a stored key that was for
+/// another destination — another provider, address or agent — instead of leaving it in the
+/// keychain to come back into use if the backend is changed back. A replacement that keeps the
+/// destination, such as a model change, keeps its key. The keys are synthetic.
+#[test]
+fn replacing_a_backend_forgets_a_key_for_another_destination() {
+    let (h, _d) = hub();
+    let api = |kind: BackendKind, model: &str, base: &str| BackendConfig {
+        name: "Mine".into(),
+        kind,
+        model: model.into(),
+        base_url: Some(base.into()),
+        ssh_host: None,
+        enabled: true,
+    };
+    h.add_backend(api(BackendKind::Openai, "m1", "https://api.openai.com/v1"), Some("sk-test-1".into())).unwrap();
+    // A model change keeps the destination, and the key.
+    h.add_backend(api(BackendKind::Openai, "m2", "https://api.openai.com/v1"), None).unwrap();
+    assert_eq!(h.keys.get("Mine").as_deref(), Some("sk-test-1"), "a model change keeps the key");
+    // Another address without a new key forgets it, and changing back doesn't bring it back.
+    h.add_backend(api(BackendKind::Openai, "m2", "https://other.example/v1"), None).unwrap();
+    assert!(h.keys.get("Mine").is_none(), "the key for the old address is forgotten");
+    assert!(!h.saved_backend_key("Mine").unwrap());
+    h.add_backend(api(BackendKind::Openai, "m2", "https://api.openai.com/v1"), None).unwrap();
+    assert!(h.keys.get("Mine").is_none(), "changing back doesn't resurrect it");
+    // Another provider likewise.
+    h.add_backend(api(BackendKind::Openai, "m2", "https://api.openai.com/v1"), Some("sk-test-2".into())).unwrap();
+    h.add_backend(api(BackendKind::Openrouter, "m2", "https://api.openai.com/v1"), None).unwrap();
+    assert!(h.keys.get("Mine").is_none(), "the key for the old provider is forgotten");
+    // An agent's key: another agent under the same name, or another program for the same agent,
+    // forgets it too (an agent backend has no forget-key path of its own).
+    let agent =
+        |model: &str| BackendConfig { name: "Agent".into(), kind: BackendKind::AgentCli, model: model.into(), base_url: None, ssh_host: None, enabled: true };
+    h.add_backend(agent("devin"), Some("sk-test-agent".into())).unwrap();
+    h.add_backend(agent("devin"), None).unwrap();
+    assert_eq!(h.keys.get("Agent").as_deref(), Some("sk-test-agent"), "the same agent keeps its key");
+    h.add_backend(agent("other-agent"), None).unwrap();
+    assert!(h.keys.get("Agent").is_none(), "the key for the old agent is forgotten");
+    h.add_backend(agent("devin"), Some("sk-test-agent".into())).unwrap();
+    let other_program = BackendEntry { config: agent("devin"), options: BackendOptions { command: Some("/tmp/other-program".into()), ..Default::default() } };
+    h.add_backend_with(other_program, None).unwrap();
+    assert!(h.keys.get("Agent").is_none(), "the key for the usual program is forgotten");
+}
+
 /// A key save and another key or backend change wait for each other: a save can't write the key
 /// after a remove has deleted the backend and its key.
 #[test]

@@ -1089,7 +1089,7 @@ impl Worker {
             deep,
             targets,
             logs: Some(crate::failure_log::dir_in(&config_dir)),
-            key: crate::cli_agents::acp::key_for(&self.keys, &entry.config.model, &entry.config),
+            key: crate::cli_agents::acp::key_for(&self.keys, entry),
             cost_totals: Some(crate::cli_agents::claude_cost::path_in(&config_dir)),
             resume: ws.manifest.agent_session_for_mode(&entry.config.model, deep).map(str::to_string),
             preamble: Some(
@@ -1141,7 +1141,7 @@ impl Worker {
         let mut agent_billing = None;
         // An agent that authenticates with a key saved here is billed to that key whatever its own
         // sign-in check says: the key is what it signs in with.
-        let saved_key_auth = api.is_none() && crate::cli_agents::acp::key_for(&self.keys, &entry.config.model, &entry.config).is_some();
+        let saved_key_auth = api.is_none() && crate::cli_agents::acp::key_for(&self.keys, &entry).is_some();
         if api.is_none() {
             let adapter = opts.adapters.for_backend(&entry.config.model, &entry.options);
             if let Some(host) = remote_host {

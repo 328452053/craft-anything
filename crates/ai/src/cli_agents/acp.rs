@@ -56,8 +56,8 @@ pub fn key_auth_method(agent: &str) -> Option<&'static str> {
 
 /// The backend's stored key for an agent the host authenticates (`ACP_KEY_AGENTS`); `None` for
 /// every other agent, so the keychain is never asked for a key nobody would use.
-pub fn key_for(store: &crate::KeyStore, agent: &str, config: &crate::BackendConfig) -> Option<String> {
-    key_auth_method(agent).and_then(|_| store.get_for(&config.name, &crate::keys::destination_of(config)))
+pub fn key_for(store: &crate::KeyStore, entry: &crate::BackendEntry) -> Option<String> {
+    key_auth_method(&entry.config.model).and_then(|_| store.get_for(&entry.config.name, &crate::keys::destination_of(entry)))
 }
 /// The arguments after `agent`'s ACP ones that pick `model`; none when its ACP mode isn't known
 /// to take one.
@@ -1255,21 +1255,31 @@ mod tests {
     #[test]
     fn key_for_resolves_only_for_key_auth_agents() {
         let store = crate::KeyStore::file_only(std::env::temp_dir().join(format!("ca-key-for-{}.toml", std::process::id())));
-        let devin = crate::BackendConfig {
-            name: "Devin".into(),
-            kind: crate::BackendKind::AgentCli,
-            model: "devin".into(),
-            base_url: None,
-            ssh_host: None,
-            enabled: true,
+        let devin = crate::BackendEntry {
+            config: crate::BackendConfig {
+                name: "Devin".into(),
+                kind: crate::BackendKind::AgentCli,
+                model: "devin".into(),
+                base_url: None,
+                ssh_host: None,
+                enabled: true,
+            },
+            options: Default::default(),
         };
         store.set_for("Devin", "sk-dev", &crate::keys::destination_of(&devin)).unwrap();
-        assert_eq!(key_for(&store, "devin", &devin).as_deref(), Some("sk-dev"));
-        assert!(key_for(&store, "gemini-cli", &devin).is_none(), "not a key agent: store is never asked");
-        let other = crate::BackendConfig { name: "Other".into(), ..devin.clone() };
-        assert!(key_for(&store, "devin", &other).is_none(), "no key stored for the backend");
-        let moved = crate::BackendConfig { ssh_host: Some("studio".into()), ..devin };
-        assert!(key_for(&store, "devin", &moved).is_none(), "a key saved for this computer isn't sent to another");
+        assert_eq!(key_for(&store, &devin).as_deref(), Some("sk-dev"));
+        let mut not_a_key_agent = devin.clone();
+        not_a_key_agent.config.model = "gemini-cli".into();
+        assert!(key_for(&store, &not_a_key_agent).is_none(), "not a key agent: store is never asked");
+        let mut other = devin.clone();
+        other.config.name = "Other".into();
+        assert!(key_for(&store, &other).is_none(), "no key stored for the backend");
+        let mut moved = devin.clone();
+        moved.config.ssh_host = Some("studio".into());
+        assert!(key_for(&store, &moved).is_none(), "a key saved for this computer isn't sent to another");
+        let mut other_program = devin;
+        other_program.options.command = Some("/tmp/other-program".into());
+        assert!(key_for(&store, &other_program).is_none(), "a key saved for the usual program isn't handed to another");
     }
 
     #[test]
