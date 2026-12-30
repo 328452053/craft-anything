@@ -1405,7 +1405,10 @@ fn every_absolute_path_input_is_settled_by_the_tables() {
                             found.push(format!("{tool}.{name}"));
                             // A container (an object, or a list of objects) is settled by the
                             // reference keys inside it, which the walk reaches on its own.
-                            let container = schema.get("properties").is_some() || schema.pointer("/items/properties").is_some();
+                            let container = schema.get("properties").is_some()
+                                || schema.get("$ref").is_some()
+                                || schema.pointer("/items/properties").is_some()
+                                || schema.pointer("/items/$ref").is_some();
                             if !container && !automation::settled_key(name) {
                                 unsettled.push(format!("{tool}.{name}"));
                             }
