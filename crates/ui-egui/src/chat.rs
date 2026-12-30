@@ -961,11 +961,7 @@ mod tests {
     #[test]
     fn without_a_decoder_only_the_sections_question_is_offered() {
         for k in [TargetKind::Elf, TargetKind::Pe, TargetKind::MachO, TargetKind::MachOFat, TargetKind::DosCom, TargetKind::RawBinary] {
-            assert_eq!(
-                suggestions(Some(k), false, false, false),
-                vec![("How is it laid out in sections?", Some("native_sections_list"))],
-                "{k:?}"
-            );
+            assert_eq!(suggestions(Some(k), false, false, false), vec![("How is it laid out in sections?", Some("native_sections_list"))], "{k:?}");
         }
     }
 
