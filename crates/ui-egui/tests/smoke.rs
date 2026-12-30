@@ -358,7 +358,7 @@ fn make_offers_the_ai_that_takes_a_games_files_out_in_deep_mode() {
     h.state_mut().missing_key.insert("Hosted".into());
     h.run_steps(3);
     h.get_by_label("After the study, this AI takes the game's own files out for the builder. For everything you make, like Extracts in Settings → AI.");
-    // The label and the drop-down share the name, as "Built by" does: the drop-down is the second.
+    // The label and the drop-down share the name: the drop-down is the second.
     h.get_all_by_label("Extracted by").last().unwrap().click();
     h.run_steps(2);
     assert!(h.query_by_label("Hosted").is_none(), "a hosted AI without its key can't start the extraction");
@@ -4867,14 +4867,14 @@ fn make_says_who_builds_and_a_picked_builder_stays_with_the_project() {
     });
     h.run_steps(3);
     // The agent app builds by default, and every AI that can build is offered by name.
-    let combo = h.get_all_by_label("Built by").last().unwrap();
+    let combo = h.query_all_by_label_contains("Built by:").last().unwrap();
     assert_eq!(combo.value().as_deref(), Some("Automatic (Claude Code)"));
     let names: Vec<String> = h.state().builder_choices().into_iter().map(|c| c.name).collect();
     assert_eq!(names, ["Claude", "Claude Code"]);
     // Picked explicitly, though it's also the default: it stays with the project.
     h.state_mut().state.make.ai = Some("Claude Code".into());
     h.run_steps(2);
-    assert_eq!(h.get_all_by_label("Built by").last().unwrap().value().as_deref(), Some("Claude Code"));
+    assert_eq!(h.query_all_by_label_contains("Built by:").last().unwrap().value().as_deref(), Some("Claude Code"));
     h.state_mut().state.make.request = "A notes app".into();
     h.state_mut().start_make();
     assert!(wait(&mut h, |a| a.creating.is_none() && a.workspace.is_some()));
@@ -4903,7 +4903,7 @@ fn a_turned_off_make_choice_says_who_builds_instead() {
     h.run_steps(3);
     // The stale draft goes back to Automatic, and the toast says who builds instead.
     assert!(h.state().state.make.ai.is_none());
-    assert_eq!(h.get_all_by_label("Built by").last().unwrap().value().as_deref(), Some("Automatic (Claude)"));
+    assert_eq!(h.query_all_by_label_contains("Built by:").last().unwrap().value().as_deref(), Some("Automatic (Claude)"));
     assert!(h.state().state.toasts.iter().any(|(t, err)| !*err && t.contains("Off") && t.contains("Claude")), "{:?}", h.state().state.toasts);
 }
 
@@ -6602,4 +6602,63 @@ fn older_saved_findings_are_reached_a_page_at_a_time() {
     h.state_mut().mark_dirty();
     page_at(&mut h, 0, 1);
     assert_eq!(ids(&h).len(), 1);
+}
+
+#[test]
+fn the_built_by_menu_says_and_changes_the_choice_for_assistive_tech() {
+    use craft_anything_ai::{BackendConfig, BackendKind};
+    use egui::accesskit::{Action, ActionRequest, Role};
+    use egui_kittest::kittest::{NodeT, Queryable as _};
+    let mut h = harness(|| {
+        let mut a = demo::app(demo::engine(Mode::Beginner, true));
+        let cfg = |name: &str, kind, model: &str| BackendConfig { name: name.into(), kind, model: model.into(), base_url: None, ssh_host: None, enabled: true };
+        a.backends = vec![cfg("Claude", BackendKind::Anthropic, "claude-opus-5-5"), cfg("Claude Code", BackendKind::AgentCli, "claude-code")];
+        a
+    });
+    h.run_steps(3);
+    // The drop-down's name says who builds, and its value is the same choice; it starts closed.
+    let combo = h.query_all_by_label_contains("Built by:").last().unwrap();
+    assert_eq!(combo.accesskit_node().label().as_deref(), Some("Built by: Automatic (Claude Code)"));
+    assert_eq!(combo.value().as_deref(), Some("Automatic (Claude Code)"));
+    assert_eq!(combo.accesskit_node().data().is_expanded(), Some(false));
+    // An assistive-technology Expand opens the list, and the node says so.
+    let (node, tree) = combo.accesskit_node().locate();
+    h.event(egui::Event::AccessKitActionRequest(ActionRequest { target_node: node, target_tree: tree, action: Action::Expand, data: None }));
+    h.run_steps(3);
+    let combo = h.query_all_by_label_contains("Built by:").last().unwrap();
+    assert_eq!(combo.accesskit_node().data().is_expanded(), Some(true), "Expand opens the list");
+    // Each choice is an option of the list, with the current one selected.
+    let mut options: Vec<(String, Option<bool>)> =
+        h.query_all_by_role(Role::ListBoxOption).map(|n| (n.accesskit_node().label().unwrap_or_default(), n.accesskit_node().data().is_selected())).collect();
+    options.sort();
+    assert_eq!(options, [("Automatic (Claude Code)".to_string(), Some(true)), ("Claude".to_string(), Some(false)), ("Claude Code".to_string(), Some(false)),]);
+    // Picking another choice through assistive technology changes the project's AI and the name.
+    h.query_all_by_role(Role::ListBoxOption).find(|n| n.accesskit_node().label().as_deref() == Some("Claude")).unwrap().click_accesskit();
+    h.run_steps(3);
+    assert_eq!(h.state().state.make.ai.as_deref(), Some("Claude"));
+    let combo = h.query_all_by_label_contains("Built by:").last().unwrap();
+    assert_eq!(combo.accesskit_node().label().as_deref(), Some("Built by: Claude"));
+    assert_eq!(combo.value().as_deref(), Some("Claude"));
+    assert_eq!(combo.accesskit_node().data().is_expanded(), Some(false), "a pick closes the list");
+    // A Click from assistive technology opens it as well, and Collapse closes it again.
+    combo.click_accesskit();
+    h.run_steps(3);
+    let combo = h.query_all_by_label_contains("Built by:").last().unwrap();
+    assert_eq!(combo.accesskit_node().data().is_expanded(), Some(true), "Click opens the list");
+    let (node, tree) = combo.accesskit_node().locate();
+    h.event(egui::Event::AccessKitActionRequest(ActionRequest { target_node: node, target_tree: tree, action: Action::Collapse, data: None }));
+    h.run_steps(3);
+    assert_eq!(h.query_all_by_label_contains("Built by:").last().unwrap().accesskit_node().data().is_expanded(), Some(false), "Collapse closes the list");
+    // The keyboard: the drop-down takes focus, Enter opens it, and Escape closes it again.
+    h.query_all_by_label_contains("Built by:").last().unwrap().focus();
+    h.run_steps(2);
+    h.key_press(egui::Key::Enter);
+    h.run_steps(3);
+    let combo = h.query_all_by_label_contains("Built by:").last().unwrap();
+    assert_eq!(combo.accesskit_node().data().is_expanded(), Some(true), "Enter opens the list");
+    h.key_press(egui::Key::Escape);
+    h.run_steps(3);
+    let combo = h.query_all_by_label_contains("Built by:").last().unwrap();
+    assert_eq!(combo.accesskit_node().data().is_expanded(), Some(false), "Escape closes the list");
+    assert!(combo.is_focused(), "focus stays on the drop-down");
 }

@@ -1,7 +1,9 @@
 //! JavaScript applications: static analysis of Electron apps (ASAR or unpacked), web bundles and
 //! Node packages into an application graph, and reconciling that graph with runtime captures.
 
-use super::artifact_tools::{WALK_CUT_NOTE, WalkOptions, abs_path, env, is_path_input, read_capped, resolve_evidence_input, unread_files_note, walk_dir};
+use super::artifact_tools::{
+    WALK_CUT_NOTE, WalkOptions, abs_path, companion_mismatch, env, is_path_input, read_capped, resolve_evidence_input, unread_files_note, walk_dir,
+};
 use crate::tool::{Ctx, Effects, Requires, ToolOutput, ToolSpec, Toolset, parse_params, schema_of};
 use craft_anything_analysis::js_app::{AppFile, AppGraph, AppInput, AppOptions, analyze_application, in_node_modules, is_script};
 use craft_anything_analysis::js_trace::{RuntimeScript, reconcile, runtime_scripts_from};
@@ -172,12 +174,10 @@ impl Budget {
 /// Read a file an ASAR keeps beside itself, or say why it can't be. Its size there is only the
 /// archive's word for it.
 fn read_unpacked(root: &std::path::Path, name: &str, max: u64) -> Result<Vec<u8>, String> {
-    let file = super::artifact_tools::safe_components(name)?.iter().fold(root.to_path_buf(), |dir, part| dir.join(part));
-    match std::fs::symlink_metadata(&file) {
-        Ok(m) if !m.is_file() => Err("not a regular file".into()),
-        Ok(_) => read_capped(&file, max).map_err(|e| e.message),
-        Err(e) => Err(e.to_string()),
-    }
+    let parts = super::artifact_tools::safe_components(name)?;
+    let parts: Vec<&str> = parts.iter().map(String::as_str).collect();
+    // The same confined reader extraction and inventory use: a linked folder or part is refused, nothing is read past `max`.
+    craft_anything_platform::confined::read_confined(root, &parts, max).map_err(|e| e.to_string())
 }
 
 /// Read an input into files for the analyser. Returns the input, its subject, integrity problems
@@ -280,7 +280,14 @@ pub(crate) fn load_app_input(ctx: &Ctx<'_>, p: &AnalyzeParams) -> Result<(AppInp
             for e in entries {
                 ctx.cancel.check()?;
                 input.listing.push((e.path.clone(), e.size));
-                if !wanted(&e.path, p.include_node_modules) || !budget.admit(e.size) {
+                if !wanted(&e.path, p.include_node_modules) {
+                    continue;
+                }
+                if !budget.admit(e.size) {
+                    // A companion refused here is named, so the limitation says which file is missing.
+                    if e.unpacked {
+                        unread.push((e.path.clone(), "over the file or size limits".into()));
+                    }
                     continue;
                 }
                 if e.unpacked {
@@ -288,6 +295,11 @@ pub(crate) fn load_app_input(ctx: &Ctx<'_>, p: &AnalyzeParams) -> Result<(AppInp
                     let others = budget.bytes.saturating_sub(e.size);
                     match read_unpacked(&unpacked_root, &e.path, p.max_file_bytes.min(p.max_total_bytes.saturating_sub(others))) {
                         Ok(b) => {
+                            // Checked against the archive's record (size and SHA-256) under the same
+                            // policy as a packed file, so a tampered companion is not analysed as good.
+                            if companion_mismatch(e, &b).is_some() {
+                                integrity.push(e.path.clone());
+                            }
                             budget.bytes = others.saturating_add(b.len() as u64);
                             input.files.push(AppFile { path: e.path.clone(), bytes: b });
                         }
@@ -695,6 +707,22 @@ mod tests {
     }
 
     #[test]
+    fn an_unpacked_companion_that_disagrees_with_its_record_is_tampering() {
+        let dir = tempfile::tempdir().unwrap();
+        let asar = dir.path().join("app.asar");
+        std::fs::write(&asar, fx::asar_with_unpacked(&[], &[("main.js", b"console.log('recorded');\n")])).unwrap();
+        let companions = dir.path().join("app.asar.unpacked");
+        std::fs::create_dir(&companions).unwrap();
+        // Same length, different bytes: only the recorded hash can tell.
+        std::fs::write(companions.join("main.js"), b"console.log('tampered');\n").unwrap();
+        let e = Engine::new(crate::testing::session());
+        let refused = call(&e, "js_app_map", json!({"input_path": asar})).unwrap_err();
+        assert_eq!(refused.code, craft_anything_evidence::ErrorCode::FileHashMismatch, "{refused:?}");
+        let kept = call(&e, "js_app_map", json!({"input_path": asar, "if_tampered": "continue"})).unwrap();
+        assert!(kept["limitations"].to_string().contains("integrity_mismatch"), "{kept}");
+    }
+
+    #[test]
     fn single_bundle_file_and_bad_inputs() {
         let dir = tempfile::tempdir().unwrap();
         let f = dir.path().join("main.js");
@@ -835,16 +863,11 @@ mod tests {
             assert_eq!(v["coverage"]["status"], "partial", "{v}");
             v["limitations"].as_array().unwrap().iter().any(|l| l["message"].as_str().unwrap().contains(&format!("{name} (")))
         };
-        // Two files are kept beside the archive: this text is as long as the offsets it replaces.
-        let small = b"exports.bridge = 1;\n";
-        let mut asar = fx::asar(&[("main.js", &[b' '; 1000]), ("native/bridge.js", small), ("native/next.js", small)]);
-        for offset in [br#""offset":"1000""#, br#""offset":"1020""#] {
-            let at = asar.windows(15).position(|w| w == offset).unwrap();
-            asar[at..at + 15].copy_from_slice(br#""unpacked":true"#);
-        }
+        // Two files are kept beside the archive, recorded at the sizes they are written at below, so a
+        // size mismatch cannot refuse them before the budgets are tested.
+        let asar = fx::asar_with_unpacked(&[("main.js", &[b' '; 1000])], &[("native/bridge.js", &[b' '; 1400]), ("native/next.js", &[b' '; 1290])]);
         let asar = write("app.asar", &asar);
         assert!(said(&call(&e, "js_app_map", json!({"input_path": asar})).unwrap(), "native/bridge.js"));
-        // Both are longer than the archive says.
         for (name, long) in [("bridge", 1400), ("next", 1290)] {
             write(&format!("app.asar.unpacked/native/{name}.js"), &vec![b' '; long]);
         }

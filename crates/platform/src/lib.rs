@@ -9,6 +9,7 @@
 mod behind;
 pub mod cancel;
 pub mod capture;
+pub mod confined;
 pub mod display;
 pub mod fs;
 pub mod notify;
