@@ -507,6 +507,16 @@ mod tests {
     }
 
     #[test]
+    fn a_tool_that_exits_cleanly_is_not_an_error() {
+        let (text, is_error) = quit_at_once(&json!({"closed_at_once": {"code": 0}, "last_output": "hello\n"}));
+        assert_eq!(text, "It ran and finished. It said: hello");
+        assert!(!is_error);
+        for v in [json!({"closed_at_once": {"code": 1}, "last_output": "boom"}), json!({"closed_at_once": {}, "last_output": ""})] {
+            assert!(quit_at_once(&v).1, "{v}");
+        }
+    }
+
+    #[test]
     fn an_estimate_does_not_land_after_the_dialog_closed() {
         let mut app = app();
         app.state.modal = None;

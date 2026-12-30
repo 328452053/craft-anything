@@ -163,6 +163,7 @@ const ACTIONS: &[Action] = &[
     a("forget_site_sign_in", "forget a website's saved sign-in",               Tool(&["web_site_sign_out"])),
     a("Workbench › Targets", "switch between open targets",                    Tool(&["core_target_select", "core_targets_list"])),
     a("send",                "ask about the target",                           Cli("chat <question> --target")),
+    a("ask_local",           "answer a suggested question with a built-in tool, no AI", Tool(&["native_strings_browse", "native_named_addresses_list", "native_sections_list"])),
     a("answer_consent",      "allow or refuse running a program",              Cli("tool <id> --allow-run")),
     a("export_report",       "save a Markdown report",                         Tool(&["core_report_save"])),
     a("run_tool",            "run any tool (palette, rails, views)",           Cli("tool <id>")),

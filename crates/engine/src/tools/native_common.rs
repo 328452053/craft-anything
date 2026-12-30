@@ -74,6 +74,14 @@ pub fn image_for(t: &Target) -> Result<Image, ToolError> {
     }
 }
 
+/// Whether the built-in decoder can read this target's code. The strings and names tools need
+/// the full analysis, which refuses an image with no decoder, so the app checks this before
+/// offering questions those tools answer; the sections tool only parses the image.
+pub fn decoder_supported(t: &Target) -> bool {
+    use TargetKind::*;
+    matches!(t.kind, Elf | Pe | MachO | MachOFat | DosCom | RawBinary) && image_for(t).map(|img| img.mode.is_some()).unwrap_or(false)
+}
+
 /// Use `document` (a target id) as the active target when given.
 pub fn select_document(ctx: &mut Ctx<'_>, document: &Option<String>) -> Result<(), ToolError> {
     if let Some(d) = document {

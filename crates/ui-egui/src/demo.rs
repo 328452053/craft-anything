@@ -214,7 +214,7 @@ pub fn fill_workbench(app: &mut CraftApp) {
 /// A target summary for report tests.
 pub fn target_info() -> TargetInfo {
     let t = sample_target();
-    TargetInfo { id: t.id.clone(), name: t.name.clone(), kind: t.kind, path: t.path.clone(), sha256: t.sha256.clone(), bytes: t.bytes.clone() }
+    TargetInfo { id: t.id.clone(), name: t.name.clone(), kind: t.kind, path: t.path.clone(), sha256: t.sha256.clone(), bytes: t.bytes.clone(), decoder: true }
 }
 
 /// What "Pick a brain" might find on a typical machine.
