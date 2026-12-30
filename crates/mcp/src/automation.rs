@@ -221,16 +221,14 @@ const SETTINGS_TOOL_KEYS: &[&str] = &[
 /// Setting names that hold a path wherever they appear inside a `settings_set` object value.
 const SETTINGS_PATH_NAMES: &[&str] = &["install_dir", "java_home", "store_dir"];
 
+/// Resolves an evidence id to the parameters it was recorded with.
+type Recorded<'a> = Option<&'a dyn Fn(&str) -> Option<Value>>;
+
 /// Refuse `args` for `tool` if a path in them is outside the roots. `tool` is `None` for an id the
 /// registry doesn't know; the engine refuses that call itself. `recorded` resolves an evidence id
 /// to the parameters it was recorded with, so a retained reference's file is checked too; `None`
 /// from it (or no resolver) leaves the reference to the tool, which refuses an unknown id itself.
-pub(crate) fn check_arguments(
-    roots: &AutomationRoots,
-    tool: Option<&ToolSpec>,
-    args: &Value,
-    recorded: Option<&dyn Fn(&str) -> Option<Value>>,
-) -> Result<(), ToolError> {
+pub(crate) fn check_arguments(roots: &AutomationRoots, tool: Option<&ToolSpec>, args: &Value, recorded: Recorded<'_>) -> Result<(), ToolError> {
     let Some(tool) = tool else { return Ok(()) };
     let mut walk = Walk { roots, tool, recorded, nodes: 0, expanded: Vec::new() };
     if tool.id == "settings_set" {
@@ -242,7 +240,7 @@ pub(crate) fn check_arguments(
 struct Walk<'a> {
     roots: &'a AutomationRoots,
     tool: &'a ToolSpec,
-    recorded: Option<&'a dyn Fn(&str) -> Option<Value>>,
+    recorded: Recorded<'a>,
     nodes: usize,
     /// Evidence ids already expanded, so a record that references itself ends.
     expanded: Vec<String>,
