@@ -4201,7 +4201,9 @@ echo '{"type":"turn.completed","usage":{"input_tokens":1,"output_tokens":1}}'
         (events, c.last_failure())
     }
 
+    #[cfg(unix)]
     const CLAUDE_TEXT: &str = r#"{"type":"assistant","message":{"content":[{"type":"text","text":"Half"}]}}"#;
+    #[cfg(unix)]
     const CLAUDE_RESULT: &str = r#"{"type":"result","subtype":"success","is_error":false,"num_turns":1}"#;
 
     /// A stream that ends before its terminal result, with a clean exit, didn't finish the turn: the
