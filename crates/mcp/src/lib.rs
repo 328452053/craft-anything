@@ -580,7 +580,8 @@ impl Server {
             let registry = self.engine.registry();
             // A retained evidence reference can make a tool re-read the file it recorded, so the
             // boundary resolves it through the session and checks that file too.
-            let recorded = |id: &str| self.engine.session().resolve_evidence(id).ok().map(|ev| (ev.operation, ev.params));
+            // The stored links come with the record: they are references the boundary follows too.
+            let recorded = |id: &str| self.engine.session().resolve_evidence(id).ok().map(|ev| (ev.operation, ev.params, ev.links));
             automation::check_arguments(roots, registry.get(registry.canonical(name).unwrap_or(name)), &args, Some(&recorded))?;
         }
         let args = self.restricted_args(name, args)?;

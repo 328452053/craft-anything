@@ -40,6 +40,7 @@ use craft_anything_engine::ToolSpec;
 use craft_anything_engine::automation::{Access, AutomationRoots};
 use craft_anything_evidence::{ErrorCode, ToolError, is_evidence_id};
 use serde_json::{Map, Value, json};
+use std::collections::HashSet;
 use std::path::Path;
 
 /// Keys that name a path the tool writes to.
@@ -255,10 +256,12 @@ const SETTINGS_TOOL_KEYS: &[&str] = &[
 /// Setting names that hold a read path wherever they appear inside a `settings_set` object value.
 const SETTINGS_READ_NAMES: &[&str] = &["install_dir", "java_home"];
 
-/// Resolves an evidence id to the operation that recorded it and the parameters it was recorded
-/// with. The operation scopes the relative exemptions in the recorded walk to the tool they
-/// belong to, rather than to the tool being called now.
-type Recorded<'a> = Option<&'a dyn Fn(&str) -> Option<(String, Value)>>;
+/// Resolves an evidence id to the operation that recorded it, the parameters it was recorded
+/// with, and the ids it links to (its stored derived-from ids). The operation scopes the relative
+/// exemptions in the recorded walk to the tool they belong to, rather than to the tool being called
+/// now. The links are followed like any other reference: a tool given a record can reach the
+/// records it was derived from.
+type Recorded<'a> = Option<&'a dyn Fn(&str) -> Option<(String, Value, Vec<String>)>>;
 
 /// Refuse `args` for `tool` if a path in them is outside the roots. `tool` is `None` for an id the
 /// registry doesn't know; the engine refuses that call itself. `recorded` resolves an evidence id
@@ -266,7 +269,7 @@ type Recorded<'a> = Option<&'a dyn Fn(&str) -> Option<(String, Value)>>;
 /// from it (or no resolver) leaves the reference to the tool, which refuses an unknown id itself.
 pub(crate) fn check_arguments(roots: &AutomationRoots, tool: Option<&ToolSpec>, args: &Value, recorded: Recorded<'_>) -> Result<(), ToolError> {
     let Some(tool) = tool else { return Ok(()) };
-    let mut walk = Walk { roots, tool, recorded, nodes: 0, expanded: Vec::new() };
+    let mut walk = Walk { roots, tool, recorded, nodes: 0, expanded: HashSet::new() };
     if tool.id == "settings_set" {
         walk.settings_value(args)?;
     }
@@ -278,8 +281,9 @@ struct Walk<'a> {
     tool: &'a ToolSpec,
     recorded: Recorded<'a>,
     nodes: usize,
-    /// Evidence ids already expanded, so a record that references itself ends.
-    expanded: Vec<String>,
+    /// Evidence ids already expanded, so a record that references itself ends. A set, so a wide
+    /// graph of records is not quadratic to walk.
+    expanded: HashSet<String>,
 }
 
 impl Walk<'_> {
@@ -323,7 +327,7 @@ impl Walk<'_> {
                         continue;
                     }
                     if key == "source" {
-                        if INLINE_SOURCE_TOOLS.contains(&self.tool.id) && map.get("source_kind").and_then(Value::as_str) == Some("inline") {
+                        if is_inline_script(self.tool.id, map) {
                             continue;
                         }
                         if EVIDENCE_SOURCE_TOOLS.contains(&self.tool.id)
@@ -413,18 +417,30 @@ impl Walk<'_> {
     }
 
     /// Check the paths in the parameters evidence `id` was recorded with, against a read root:
-    /// a tool given the reference may re-read that file. An id that doesn't resolve is left to
-    /// the tool, which refuses it itself.
+    /// a tool given the reference may re-read that file. Then follow the ids the record links to
+    /// (its stored derived-from ids), each one expanded the same way, so a path behind a link
+    /// is checked too. The record is marked before it is resolved, so a cycle ends at the second
+    /// visit. An id that doesn't resolve is left to the tool, which refuses it itself.
     fn expand(&mut self, id: &str, pointer: &str, depth: usize) -> Result<(), ToolError> {
         self.tick(depth)?;
-        if self.expanded.iter().any(|seen| seen == id) {
+        if !self.expanded.insert(id.to_string()) {
             return Ok(());
         }
-        self.expanded.push(id.to_string());
-        let Some((operation, params)) = self.recorded.and_then(|recorded| recorded(id)) else {
+        let Some((operation, params, links)) = self.recorded.and_then(|recorded| recorded(id)) else {
             return Ok(());
         };
-        self.recorded_value(&params, pointer, depth + 1, &operation)
+        self.recorded_value(&params, pointer, depth + 1, &operation)?;
+        // Every stored link counts against the budget, whether or not it is an id, so a record
+        // with a huge link list is refused rather than walked.
+        for (i, link) in links.iter().enumerate() {
+            let link_pointer = format!("{pointer}/links/{i}");
+            if is_evidence_id(link) {
+                self.expand(link, &link_pointer, depth + 1)?;
+            } else {
+                self.tick(depth + 1)?;
+            }
+        }
+        Ok(())
     }
 
     /// Walk recorded parameters: every path-like key in them needs a read root, whatever the
@@ -449,6 +465,9 @@ impl Walk<'_> {
                         self.recorded_value(child, &child_pointer, depth + 1, inner)?;
                     } else if key == "links" || is_evidence_ref_key(key) {
                         self.expand_refs(child, &child_pointer, depth + 1, Some(operation))?;
+                    } else if key == "source" && is_inline_script(operation, map) {
+                        // The recorded script text is not a path, as in the live call.
+                        continue;
                     } else if is_path_key(operation, key) {
                         self.recorded_path(key, child, &child_pointer, depth + 1, operation)?;
                     } else {
@@ -621,6 +640,12 @@ impl Walk<'_> {
         }
         if self.tool.effects.intersects(Effects::WRITES_FILESYSTEM | Effects::MUTATES_PROJECT) { Direction::Both } else { Direction::Read }
     }
+}
+
+/// Whether the `source` beside `map` is inline script text under `tool` (or the operation that
+/// recorded it): only the tools in [`INLINE_SOURCE_TOOLS`], with `source_kind` set to `inline`.
+fn is_inline_script(tool: &str, map: &Map<String, Value>) -> bool {
+    INLINE_SOURCE_TOOLS.contains(&tool) && map.get("source_kind").and_then(Value::as_str) == Some("inline")
 }
 
 /// Whether `key` names an evidence reference outright (`evidence_id`, `evidence_ids`, a

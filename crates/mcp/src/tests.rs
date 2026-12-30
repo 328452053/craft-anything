@@ -1201,12 +1201,12 @@ fn a_retained_evidence_reference_checks_its_recorded_path() {
     let compare = engine.registry().get("core_archives_compare").expect("the tool exists");
     let roots = AutomationRoots::new(std::slice::from_ref(&read), &write).unwrap();
     let id = format!("ev_{}", "c".repeat(64));
-    let recorded_outside = |_: &str| Some(("core_archives_compare".to_string(), json!({"path": outside.join("thing.bin")})));
+    let recorded_outside = |_: &str| Some(("core_archives_compare".to_string(), json!({"path": outside.join("thing.bin")}), Vec::new()));
     let saved = json!({"left": {"kind": "saved", "evidence_id": id}, "right": {"kind": "saved", "evidence_id": id}});
     assert!(automation::check_arguments(&roots, Some(compare), &saved, Some(&recorded_outside)).is_err(), "a saved reference to a file outside the roots");
     let bare = json!({"left": id, "right": id});
     assert!(automation::check_arguments(&roots, Some(compare), &bare, Some(&recorded_outside)).is_err(), "a bare id naming the same file");
-    let recorded_inside = |_: &str| Some(("core_archives_compare".to_string(), json!({"input_path": read.join("thing.bin")})));
+    let recorded_inside = |_: &str| Some(("core_archives_compare".to_string(), json!({"input_path": read.join("thing.bin")}), Vec::new()));
     assert!(automation::check_arguments(&roots, Some(compare), &saved, Some(&recorded_inside)).is_ok(), "a recorded file inside a read root");
     let unknown = |_: &str| None;
     assert!(automation::check_arguments(&roots, Some(compare), &saved, Some(&unknown)).is_ok(), "an unknown id is the tool's to refuse");
@@ -1266,9 +1266,9 @@ fn evidence_references_expand_transitively() {
     // `source`); the second names a file outside the roots.
     let recorded = |id: &str| {
         if id == first {
-            Some(("core_archives_compare".to_string(), json!({"left": second, "source": second})))
+            Some(("core_archives_compare".to_string(), json!({"left": second, "source": second}), Vec::new()))
         } else if id == second {
-            Some(("core_archives_compare".to_string(), json!({"path": outside_file})))
+            Some(("core_archives_compare".to_string(), json!({"path": outside_file}), Vec::new()))
         } else {
             None
         }
@@ -1301,7 +1301,7 @@ fn plain_evidence_reference_keys_are_expanded() {
     let show = engine.registry().get("core_evidence_show").expect("the tool exists");
     let roots = AutomationRoots::new(std::slice::from_ref(&read), &write).unwrap();
     let id = format!("ev_{}", "f".repeat(64));
-    let recorded = |_: &str| Some(("core_archives_compare".to_string(), json!({"path": outside.join("thing.bin")})));
+    let recorded = |_: &str| Some(("core_archives_compare".to_string(), json!({"path": outside.join("thing.bin")}), Vec::new()));
     for args in [
         json!({"evidence_id": id}),
         json!({"evidence_ids": [id]}),
@@ -1312,7 +1312,7 @@ fn plain_evidence_reference_keys_are_expanded() {
     ] {
         assert!(automation::check_arguments(&roots, Some(show), &args, Some(&recorded)).is_err(), "a plain reference: {args}");
     }
-    let inside = |_: &str| Some(("core_archives_compare".to_string(), json!({"path": read.join("thing.bin")})));
+    let inside = |_: &str| Some(("core_archives_compare".to_string(), json!({"path": read.join("thing.bin")}), Vec::new()));
     assert!(automation::check_arguments(&roots, Some(show), &json!({"evidence_id": id}), Some(&inside)).is_ok(), "a recorded file inside a read root");
 }
 
@@ -1329,7 +1329,7 @@ fn expansion_and_walkers_stay_inside_the_budget() {
     let recorded = |id: &str| {
         let at = ids.iter().position(|known| known == id)?;
         let next = ids.get(at + 1)?;
-        Some(("core_archives_compare".to_string(), json!({"left": next})))
+        Some(("core_archives_compare".to_string(), json!({"left": next}), Vec::new()))
     };
     let compare = registry.get("core_archives_compare").expect("the tool exists");
     assert!(automation::check_arguments(&roots, Some(compare), &json!({"left": ids[0]}), Some(&recorded)).is_err(), "a reference chain deeper than the limit");
@@ -1349,7 +1349,7 @@ fn expansion_and_walkers_stay_inside_the_budget() {
     for _ in 0..40 {
         recorded_nested = json!([recorded_nested]);
     }
-    let deep_recorded = |_: &str| Some(("core_archives_compare".to_string(), json!({"path": recorded_nested})));
+    let deep_recorded = |_: &str| Some(("core_archives_compare".to_string(), json!({"path": recorded_nested}), Vec::new()));
     let id = format!("ev_{}", "a".repeat(64));
     assert!(automation::check_arguments(&roots, Some(show), &json!({"evidence_id": id}), Some(&deep_recorded)).is_err(), "nested recorded arrays");
 }
@@ -1395,20 +1395,36 @@ fn resolved<'a>(schema: &'a Value, root: &'a Value) -> &'a Value {
     at
 }
 
-/// Whether a schema can take a string: a string type, a list of types with one, or a branch of
-/// `anyOf`/`oneOf` that can.
+/// Whether a schema can take a string: a string type, a list of types with one, a branch of
+/// `anyOf`/`oneOf`/`allOf` that can, or no type at all (a `const`, an `enum`, an untyped property)
+/// unless it plainly names an object or an array.
 fn can_be_string(schema: &Value, root: &Value) -> bool {
     let typed = match schema.get("type") {
         Some(Value::String(kind)) => kind == "string",
         Some(Value::Array(kinds)) => kinds.iter().any(|kind| kind == "string"),
-        _ => false,
+        Some(_) => false,
+        None => !["properties", "items", "anyOf", "oneOf", "allOf"].iter().any(|key| schema.get(*key).is_some()),
     };
     typed
-        || ["anyOf", "oneOf"]
+        || ["anyOf", "oneOf", "allOf"]
             .iter()
             .filter_map(|key| schema.get(*key).and_then(Value::as_array))
             .flatten()
             .any(|branch| can_be_string(resolved(branch, root), root))
+}
+
+/// The schema of one value under `schema`, through any number of array levels (an array of arrays
+/// of strings holds strings), with `$ref`s followed. Bounded, so a schema that refers to itself
+/// through its items ends.
+fn element<'a>(schema: &'a Value, root: &'a Value) -> &'a Value {
+    let mut at = resolved(schema, root);
+    for _ in 0..8 {
+        match at.get("items") {
+            Some(items) => at = resolved(items, root),
+            None => break,
+        }
+    }
+    at
 }
 
 /// The inventory guard's check of one property that is described as a path or an evidence id (or
@@ -1418,48 +1434,94 @@ fn can_be_string(schema: &Value, root: &Value) -> bool {
 /// container's walk would miss is refused, not passed over.
 fn settle_described(tool: &str, name: &str, schema: &Value, root: &Value, unsettled: &mut Vec<String>) {
     let schema = resolved(schema, root);
-    let items = schema.get("items").map(|items| resolved(items, root)).unwrap_or(schema);
-    let container = !can_be_string(schema, root) && items.get("properties").is_some();
+    let inner = element(schema, root);
+    let container = !can_be_string(schema, root) && inner.get("properties").is_some();
     if !container {
         if !automation::settled_key(tool, name) {
             unsettled.push(format!("{tool}.{name}"));
         }
         return;
     }
-    settle_inside(tool, items, root, unsettled, 0);
+    settle_inside(tool, inner, root, unsettled, 0);
 }
 
+/// The strings inside a container. Each property that can be a string must be settled by its name
+/// or declared free text; a nested container is walked; and a string map (`additionalProperties`
+/// holding strings) is refused, since its keys are free and nothing settles them. Past the depth
+/// the guard walks, the container is refused rather than passed over.
 fn settle_inside(tool: &str, object: &Value, root: &Value, unsettled: &mut Vec<String>, depth: usize) {
     if depth > 8 {
+        unsettled.push(format!("{tool} (nested deeper than the guard walks)"));
         return;
+    }
+    if let Some(extra) = object.get("additionalProperties").filter(|extra| extra.is_object()) {
+        let value = element(extra, root);
+        if can_be_string(value, root) {
+            unsettled.push(format!("{tool} (a string map inside a container)"));
+        } else if value.get("properties").is_some() || value.get("additionalProperties").is_some() {
+            settle_inside(tool, value, root, unsettled, depth + 1);
+        }
     }
     let Some(properties) = object.get("properties").and_then(Value::as_object) else { return };
     for (name, schema) in properties {
-        let schema = resolved(schema, root);
-        let items = schema.get("items").map(|items| resolved(items, root)).unwrap_or(schema);
-        if items.get("properties").is_some() && !can_be_string(schema, root) {
-            settle_inside(tool, items, root, unsettled, depth + 1);
-        } else if can_be_string(items, root) && !(automation::settled_key(tool, name) || automation::free_text(tool, name)) {
+        let inner = element(schema, root);
+        let nested = inner.get("properties").is_some() || inner.get("additionalProperties").is_some();
+        if nested && !can_be_string(inner, root) {
+            settle_inside(tool, inner, root, unsettled, depth + 1);
+        } else if can_be_string(inner, root) && !(automation::settled_key(tool, name) || automation::free_text(tool, name)) {
             unsettled.push(format!("{tool}.{name} (inside a container)"));
         }
     }
 }
 
-/// One tool's input schema through the inventory guard: the properties described as an absolute
-/// path, a full path or an evidence id (or named as one), and those the tables don't settle.
+/// Every text a schema carries that says what it is, lowercased: its own description, and those of
+/// its `$ref` target, its items and its `anyOf`/`oneOf`/`allOf` branches. `depth` bounds a schema
+/// that refers to itself.
+fn described(schema: &Value, root: &Value, depth: usize) -> String {
+    if depth > 4 {
+        return String::new();
+    }
+    let mut text = schema.get("description").and_then(Value::as_str).unwrap_or_default().to_lowercase();
+    if let Some(target) = schema.get("$ref").and_then(Value::as_str).and_then(|r| root.pointer(r.strip_prefix('#').unwrap_or(r))) {
+        text.push(' ');
+        text.push_str(&described(target, root, depth + 1));
+    }
+    if let Some(items) = schema.get("items") {
+        text.push(' ');
+        text.push_str(&described(items, root, depth + 1));
+    }
+    for key in ["anyOf", "oneOf", "allOf"] {
+        for branch in schema.get(key).and_then(Value::as_array).into_iter().flatten() {
+            text.push(' ');
+            text.push_str(&described(branch, root, depth + 1));
+        }
+    }
+    text
+}
+
+/// Whether a description (lowercased) says the input is a path or an evidence reference. The
+/// registry words paths as "Absolute path of …", "Absolute host file …", "Absolute destination
+/// path …", "Absolute device path …", "Absolute program path …", "an absolute folder" and so on,
+/// and an evidence reference as "evidence id", "… evidence (inline or retained)" or "inline or by
+/// reference". A bare "path" or "file" without "absolute" is not enough: many inputs are free text.
+fn describes_path_or_evidence(text: &str) -> bool {
+    let absolute = text.contains("absolute") && ["path", "file", "folder", "directory", "assembly"].iter().any(|word| text.contains(word));
+    absolute
+        || text.contains("full path to")
+        || text.contains("evidence id")
+        || text.contains("(inline or retained)")
+        || text.contains("inline or by reference")
+}
+
+/// One tool's input schema through the inventory guard: the properties described as a path or an
+/// evidence reference (see [`describes_path_or_evidence`]), and those the tables don't settle.
 fn inventory(tool: &str, schema: &Value) -> (Vec<String>, Vec<String>) {
     fn walk(tool: &str, root: &Value, value: &Value, found: &mut Vec<String>, unsettled: &mut Vec<String>) {
         match value {
             Value::Object(map) => {
                 if let Some(properties) = map.get("properties").and_then(Value::as_object) {
                     for (name, schema) in properties {
-                        let description = schema.get("description").and_then(Value::as_str).unwrap_or_default().to_lowercase();
-                        if description.contains("absolute path")
-                            || description.contains("full path to")
-                            || description.contains("evidence id")
-                            || name.ends_with("_evidence_id")
-                            || name.ends_with("_evidence_ids")
-                        {
+                        if describes_path_or_evidence(&described(schema, root, 0)) || name.ends_with("_evidence_id") || name.ends_with("_evidence_ids") {
                             found.push(format!("{tool}.{name}"));
                             settle_described(tool, name, schema, root, unsettled);
                         }
@@ -1534,6 +1596,87 @@ fn a_name_settled_in_one_tool_is_not_settled_in_another() {
     assert_eq!(inventory("core_evidence_import", &schema).1, ["core_evidence_import.root"]);
 }
 
+/// The description of a path can sit on its `$ref` target, its items or an `anyOf` branch rather
+/// than on the property, and the registry words paths as "Absolute host file", "Absolute device
+/// path" and so on. The guard reads each of those, so such a path with a name the tables don't
+/// know is refused.
+#[test]
+fn a_path_described_through_a_reference_a_branch_or_its_items_is_found() {
+    let by_ref = json!({"type": "object", "properties": {"where": {"$ref": "#/$defs/Where"}}, "$defs": {"Where": {"type": "string", "description": "Absolute host file to copy."}}});
+    assert_eq!(inventory("core_evidence_import", &by_ref).1, ["core_evidence_import.where"], "the $ref target's description");
+    let by_items =
+        json!({"type": "object", "properties": {"wheres": {"type": "array", "items": {"type": "string", "description": "Absolute host folder to read."}}}});
+    assert_eq!(inventory("core_evidence_import", &by_items).1, ["core_evidence_import.wheres"], "the items' description");
+    let by_branch =
+        json!({"type": "object", "properties": {"where": {"anyOf": [{"type": "string", "description": "Absolute device path."}, {"type": "null"}]}}});
+    assert_eq!(inventory("core_evidence_import", &by_branch).1, ["core_evidence_import.where"], "an anyOf branch's description");
+    let evidence = json!({"type": "object", "properties": {"record": {"description": "A record (inline or retained).", "type": "object"}}});
+    assert_eq!(inventory("core_evidence_import", &evidence).1, ["core_evidence_import.record"], "an evidence reference's wording");
+    // A bare word is not enough: a relative file named in free text is not an absolute path.
+    let free = json!({"type": "object", "properties": {"note": {"description": "A file relative to the project.", "type": "string"}}});
+    assert!(inventory("core_evidence_import", &free).0.is_empty(), "free text that mentions a file");
+}
+
+/// Nested arrays of strings are lists of strings: a path-like name two array levels down inside a
+/// container is checked, not passed over because the item isn't a string at the first level.
+#[test]
+fn a_nested_array_of_strings_inside_a_container_is_checked() {
+    let schema = json!({
+        "type": "object",
+        "properties": {"mappings": {"description": "Each mapping names evidence ids.", "type": "array", "items": {"$ref": "#/$defs/Mapping"}}},
+        "$defs": {"Mapping": {"type": "object", "properties": {"static_evidence_id": {"type": "string"}, "pairs": {"type": "array", "items": {"type": "array", "items": {"type": "string"}}}}}}
+    });
+    assert_eq!(inventory("app_runtime_correlate", &schema).1, ["app_runtime_correlate.pairs (inside a container)"]);
+}
+
+/// A schema with no type can still take a string: an untyped property, a `const`, and an `allOf`
+/// that refers to a string are each checked by name inside a container. An integer is not.
+#[test]
+fn an_untyped_or_combined_string_inside_a_container_is_checked() {
+    let schema = json!({
+        "type": "object",
+        "properties": {"mappings": {"description": "Each mapping names evidence ids.", "type": "array", "items": {"$ref": "#/$defs/Mapping"}}},
+        "$defs": {
+            "Mapping": {"type": "object", "properties": {
+                "static_evidence_id": {"type": "string"},
+                "untyped": {},
+                "fixed": {"const": "x"},
+                "combined": {"allOf": [{"$ref": "#/$defs/Where"}]},
+                "count": {"type": "integer"}
+            }},
+            "Where": {"type": "string"}
+        }
+    });
+    let unsettled = inventory("app_runtime_correlate", &schema).1;
+    assert_eq!(unsettled.len(), 3, "untyped, const and allOf are strings: {unsettled:?}");
+    for name in ["untyped", "fixed", "combined"] {
+        assert!(unsettled.contains(&format!("app_runtime_correlate.{name} (inside a container)")), "{name}: {unsettled:?}");
+    }
+}
+
+/// A string map inside a container (`additionalProperties` holding strings) has free keys, so no
+/// name settles its values: the guard refuses it.
+#[test]
+fn a_string_map_inside_a_container_is_refused() {
+    let schema = json!({
+        "type": "object",
+        "properties": {"mappings": {"description": "Each mapping names evidence ids.", "type": "array", "items": {"$ref": "#/$defs/Mapping"}}},
+        "$defs": {"Mapping": {"type": "object", "properties": {"static_evidence_id": {"type": "string"}, "by_name": {"type": "object", "additionalProperties": {"type": "string"}}}}}
+    });
+    assert_eq!(inventory("app_runtime_correlate", &schema).1, ["app_runtime_correlate (a string map inside a container)"]);
+}
+
+/// A container nested past the depth the guard walks is refused, not passed over silently.
+#[test]
+fn a_container_nested_past_the_guard_depth_is_refused() {
+    let mut inner = json!({"type": "object", "properties": {"chain": {"type": "string"}}});
+    for _ in 0..10 {
+        inner = json!({"type": "object", "properties": {"next": {"type": "array", "items": inner}}});
+    }
+    let schema = json!({"type": "object", "properties": {"mappings": {"description": "Each mapping names evidence ids.", "type": "array", "items": inner}}});
+    assert_eq!(inventory("app_runtime_correlate", &schema).1, ["app_runtime_correlate (nested deeper than the guard walks)"]);
+}
+
 /// `links` (a record's derived-from ids) are evidence references wherever they sit: on a saved
 /// reference, in a bare list, and in recorded parameters. The file behind a linked id is checked.
 #[test]
@@ -1544,7 +1687,7 @@ fn links_are_expanded_on_a_saved_reference_and_in_a_bare_list() {
     let roots = AutomationRoots::new(std::slice::from_ref(&read), &write).unwrap();
     let first = format!("ev_{}", "1".repeat(64));
     let linked = format!("ev_{}", "2".repeat(64));
-    let linked_outside = |id: &str| (id == linked).then(|| ("core_archives_compare".to_string(), json!({"path": outside.join("thing.bin")})));
+    let linked_outside = |id: &str| (id == linked).then(|| ("core_archives_compare".to_string(), json!({"path": outside.join("thing.bin")}), Vec::new()));
     let saved = json!({"kind": "saved", "evidence_id": first, "links": [linked]});
     assert!(automation::check_arguments(&roots, Some(show), &saved, Some(&linked_outside)).is_err(), "a saved reference's link to a file outside the roots");
     let bare = json!({"links": [linked]});
@@ -1552,14 +1695,144 @@ fn links_are_expanded_on_a_saved_reference_and_in_a_bare_list() {
     // The same link inside a recorded parameter: the first record links to the second.
     let recorded = |id: &str| {
         if id == first {
-            Some(("core_archives_compare".to_string(), json!({"input_path": read.join("ok.bin"), "links": [linked]})))
+            Some(("core_archives_compare".to_string(), json!({"input_path": read.join("ok.bin"), "links": [linked]}), Vec::new()))
         } else {
             linked_outside(id)
         }
     };
     assert!(automation::check_arguments(&roots, Some(show), &json!({"evidence_id": first}), Some(&recorded)).is_err(), "a link in recorded parameters");
-    let linked_inside = |id: &str| (id == linked).then(|| ("core_archives_compare".to_string(), json!({"path": read.join("thing.bin")})));
+    let linked_inside = |id: &str| (id == linked).then(|| ("core_archives_compare".to_string(), json!({"path": read.join("thing.bin")}), Vec::new()));
     assert!(automation::check_arguments(&roots, Some(show), &saved, Some(&linked_inside)).is_ok(), "a linked file inside a read root");
+}
+
+/// A resolver for a chain of records: each stores a link to the next, and the last records `leaf`
+/// as its path. The links are the record's own, not something the caller passed.
+fn chain_resolver(ids: Vec<String>, leaf: PathBuf) -> impl Fn(&str) -> Option<(String, Value, Vec<String>)> {
+    move |id: &str| {
+        let at = ids.iter().position(|known| known == id)?;
+        let op = "core_archives_compare".to_string();
+        Some(match ids.get(at + 1) {
+            Some(next) => (op, json!({}), vec![next.clone()]),
+            None => (op, json!({"path": leaf}), Vec::new()),
+        })
+    }
+}
+
+/// A record's stored links are followed as its recorded parameters are: a saved reference, a bare
+/// id under a plain or structured key, and a `source` id all reach a chain of records that links
+/// on to a file, several hops out. A chain inside the roots is fine; one leaving them is refused.
+#[test]
+fn a_stored_link_of_a_saved_record_is_followed() {
+    let (_dir, read, write, outside) = root_layout();
+    let engine = Arc::new(Engine::new(craft_anything_engine::testing::session()));
+    let registry = engine.registry();
+    let roots = AutomationRoots::new(std::slice::from_ref(&read), &write).unwrap();
+    let ids: Vec<String> = (0..3).map(|i| format!("ev_{:064x}", 0x40 + i)).collect();
+    let outside_chain = chain_resolver(ids.clone(), outside.join("thing.bin"));
+    let inside_chain = chain_resolver(ids.clone(), read.join("thing.bin"));
+    let show = registry.get("core_evidence_show").expect("the tool exists");
+    let compare = registry.get("core_archives_compare").expect("the tool exists");
+    let bundle = registry.get("js_source_bundle_compare").expect("the tool exists");
+    let saved = json!({"kind": "saved", "evidence_id": ids[0]});
+    assert!(automation::check_arguments(&roots, Some(show), &saved, Some(&outside_chain)).is_err(), "a saved reference's stored links, several hops out");
+    assert!(automation::check_arguments(&roots, Some(show), &json!({"evidence_id": ids[0]}), Some(&outside_chain)).is_err(), "a bare id under a plain key");
+    assert!(automation::check_arguments(&roots, Some(compare), &json!({"left": ids[0]}), Some(&outside_chain)).is_err(), "a bare id under a structured key");
+    assert!(automation::check_arguments(&roots, Some(bundle), &json!({"source": ids[0]}), Some(&outside_chain)).is_err(), "a source id");
+    assert!(automation::check_arguments(&roots, Some(show), &saved, Some(&inside_chain)).is_ok(), "every link inside a read root");
+}
+
+/// Stored links may form a cycle (two records linking to each other, one linking to itself) or a
+/// diamond (two records linking to the same one). The walk ends on its own, and a file outside the
+/// roots at the far end is still refused.
+#[test]
+fn cyclic_and_diamond_links_terminate_and_still_check_every_path() {
+    let (_dir, read, write, outside) = root_layout();
+    let engine = Arc::new(Engine::new(craft_anything_engine::testing::session()));
+    let show = engine.registry().get("core_evidence_show").expect("the tool exists");
+    let roots = AutomationRoots::new(std::slice::from_ref(&read), &write).unwrap();
+    let ids: Vec<String> = (0..4).map(|i| format!("ev_{:064x}", 0x50 + i)).collect();
+    // 0 -> 1, 1 -> 0 and 1 -> 1 (a cycle and a self-link); 2 and 3 both link to 0 and 1 (diamonds).
+    let graph = |leaf: PathBuf| {
+        let ids = ids.clone();
+        move |id: &str| {
+            let at = ids.iter().position(|known| known == id)?;
+            let links = match at {
+                0 => vec![ids[1].clone()],
+                1 => vec![ids[0].clone(), ids[1].clone()],
+                _ => vec![ids[0].clone(), ids[1].clone()],
+            };
+            Some(("core_archives_compare".to_string(), json!({"path": leaf}), links))
+        }
+    };
+    let inside = graph(read.join("thing.bin"));
+    let outside_graph = graph(outside.join("thing.bin"));
+    let start = json!({"evidence_ids": [ids[2], ids[3]]});
+    assert!(automation::check_arguments(&roots, Some(show), &start, Some(&inside)).is_ok(), "a cyclic graph with every path inside");
+    assert!(automation::check_arguments(&roots, Some(show), &start, Some(&outside_graph)).is_err(), "a cyclic graph with a path outside");
+}
+
+/// A record with more stored links than the budget is refused, not walked: one that links to
+/// 100,000 ids (none resolving) and one that links to 100,000 values that aren't ids are both
+/// refused by the node budget. A handful of links is fine.
+#[test]
+fn a_record_with_too_many_stored_links_is_refused_by_the_budget() {
+    let (_dir, read, write, _outside) = root_layout();
+    let engine = Arc::new(Engine::new(craft_anything_engine::testing::session()));
+    let show = engine.registry().get("core_evidence_show").expect("the tool exists");
+    let roots = AutomationRoots::new(std::slice::from_ref(&read), &write).unwrap();
+    let root = format!("ev_{}", "8".repeat(64));
+    let many_ids: Vec<String> = (0..100_000).map(|i| format!("ev_{i:064x}")).collect();
+    let many_text = vec!["not-an-id".to_string(); 100_000];
+    let few = vec![format!("ev_{}", "9".repeat(64))];
+    let ok_file = read.join("ok.bin");
+    let wide = |links: Vec<String>| {
+        let root = root.clone();
+        let ok_file = ok_file.clone();
+        move |id: &str| (id == root).then(|| ("core_archives_compare".to_string(), json!({"path": ok_file.clone()}), links.clone()))
+    };
+    let saved = json!({"kind": "saved", "evidence_id": root});
+    assert!(automation::check_arguments(&roots, Some(show), &saved, Some(&wide(many_ids))).is_err(), "100,000 stored links to ids");
+    assert!(automation::check_arguments(&roots, Some(show), &saved, Some(&wide(many_text))).is_err(), "100,000 stored links that aren't ids");
+    assert!(automation::check_arguments(&roots, Some(show), &saved, Some(&wide(few))).is_ok(), "a few stored links are fine");
+}
+
+/// A chain of stored links longer than the depth limit is refused, not partly checked; a chain
+/// within the limit, inside the roots, is fine.
+#[test]
+fn a_long_chain_of_stored_links_is_refused_past_the_depth_limit() {
+    let (_dir, read, write, outside) = root_layout();
+    let engine = Arc::new(Engine::new(craft_anything_engine::testing::session()));
+    let show = engine.registry().get("core_evidence_show").expect("the tool exists");
+    let roots = AutomationRoots::new(std::slice::from_ref(&read), &write).unwrap();
+    let long: Vec<String> = (0..40).map(|i| format!("ev_{:064x}", 0x100 + i)).collect();
+    let short: Vec<String> = long[..8].to_vec();
+    let saved = |ids: &[String]| json!({"kind": "saved", "evidence_id": ids[0]});
+    // The long chain's leaf is outside the roots, so an unlimited walk would refuse it too: the
+    // point is that the walk refuses past the limit instead of reaching it.
+    assert!(
+        automation::check_arguments(&roots, Some(show), &saved(&long), Some(&chain_resolver(long.clone(), outside.join("thing.bin")))).is_err(),
+        "a chain past the depth limit"
+    );
+    assert!(
+        automation::check_arguments(&roots, Some(show), &saved(&short), Some(&chain_resolver(short.clone(), read.join("thing.bin")))).is_ok(),
+        "a short chain inside the roots"
+    );
+}
+
+/// A saved frida record keeps its script text inline, so the text is not a path (as in the live
+/// call). A script saved as a file is still checked as one.
+#[test]
+fn a_saved_inline_script_is_not_checked_as_a_path() {
+    let (_dir, read, write, _outside) = root_layout();
+    let engine = Arc::new(Engine::new(craft_anything_engine::testing::session()));
+    let show = engine.registry().get("core_evidence_show").expect("the tool exists");
+    let roots = AutomationRoots::new(std::slice::from_ref(&read), &write).unwrap();
+    let id = format!("ev_{}", "7".repeat(64));
+    let saved = json!({"kind": "saved", "evidence_id": id});
+    let inline = |_: &str| Some(("frida_script_run".to_string(), json!({"source_kind": "inline", "source": "send('hello')"}), Vec::new()));
+    assert!(automation::check_arguments(&roots, Some(show), &saved, Some(&inline)).is_ok(), "an inline script saved as evidence");
+    let file = |_: &str| Some(("frida_script_run".to_string(), json!({"source_kind": "file", "source": "/etc/hosts.js"}), Vec::new()));
+    assert!(automation::check_arguments(&roots, Some(show), &saved, Some(&file)).is_err(), "a script file saved as evidence, outside the roots");
 }
 
 /// A path in a list of lists under a path or structured key is checked however deeply it nests,
@@ -1578,7 +1851,7 @@ fn a_path_in_a_nested_array_is_checked() {
     assert!(automation::check_arguments(&roots, Some(import), &json!({"path": [[read.join("thing.bin")]]}), None).is_ok(), "inside a read root");
     let show = registry.get("core_evidence_show").expect("the tool exists");
     let id = format!("ev_{}", "3".repeat(64));
-    let recorded = |_: &str| Some(("core_archives_compare".to_string(), json!({"path": [[outside_file]]})));
+    let recorded = |_: &str| Some(("core_archives_compare".to_string(), json!({"path": [[outside_file]]}), Vec::new()));
     assert!(automation::check_arguments(&roots, Some(show), &json!({"evidence_id": id}), Some(&recorded)).is_err(), "a recorded nested list");
 }
 
