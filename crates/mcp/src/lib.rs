@@ -578,7 +578,10 @@ impl Server {
         // ask the person or to start.
         if let Some(roots) = &self.opts.roots {
             let registry = self.engine.registry();
-            automation::check_arguments(roots, registry.get(registry.canonical(name).unwrap_or(name)), &args)?;
+            // A retained evidence reference can make a tool re-read the file it recorded, so the
+            // boundary resolves it through the session and checks that file too.
+            let recorded = |id: &str| self.engine.session().resolve_evidence(id).ok().map(|ev| ev.params);
+            automation::check_arguments(roots, registry.get(registry.canonical(name).unwrap_or(name)), &args, Some(&recorded))?;
         }
         let args = self.restricted_args(name, args)?;
         // A tool from a toolset that isn't enabled yet: enable it rather than refusing.

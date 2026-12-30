@@ -14,6 +14,16 @@
 //! (its effects include `WRITES_FILESYSTEM` or `MUTATES_PROJECT`). The overrides in
 //! [`KEY_ACCESS`] settle the few that the key alone doesn't.
 //!
+//! Structured values: several inputs take evidence or a path in one value (`application`, `left`,
+//! `right`, `managed`, `native`, `evidence`, `members`, `input`, and the evidence lists and
+//! captures in [`STRUCTURED_KEYS`]). A string there is a path unless it is an evidence id, and an
+//! evidence reference (a bare id, or `{"kind":"saved","evidence_id":...}`) is expanded through the
+//! session: some tools re-read the file the evidence recorded (`inventory`, a paged application
+//! graph, a managed assembly), so the recorded parameters' paths need a read root too. Inline
+//! evidence is walked like any other object, so its recorded `params.path` is checked in place.
+//! `settings_set` names its path in the setting key rather than the value key, so a path-valued
+//! setting's value is checked as the setting it names (see `settings_value` below).
+//!
 //! Not checked, by design: `command`, `args` and other shell text (consent-gated tools run what the
 //! person approved, and the roots bound the file arguments, not that shell); URLs and device ids
 //! (`device_path` is on the phone); `unit_path`, `parent_unit_path` and `module_path` (names inside
@@ -60,11 +70,74 @@ const INPUT_KEYS: &[&str] = &[
     "left_path",
     "right_path",
     "members",
+    // Structured evidence-or-path values (see [`STRUCTURED_KEYS`]) and plain paths whose key
+    // doesn't say so: `core` is a core dump, `wasm` a plugin file, `target` a rebuild target
+    // (a web address or `-` when it isn't a path; see `relative_is_elsewhere`).
+    "application",
+    "left",
+    "right",
+    "managed",
+    "native",
+    "evidence",
+    "before",
+    "after",
+    "ignore",
+    "inventory",
+    "ledger",
+    "capture",
+    "comparisons",
+    "functions",
+    "static_checks",
+    "runtime_checks",
+    "runtime_evidence",
+    "core",
+    "wasm",
+    "target",
+];
+
+/// Keys whose value is structured: evidence (inline, retained, or a bare id) or a path, in one
+/// value or a list of them. A string under one is a path unless it is an evidence id, and an
+/// evidence reference is expanded so the file it recorded is checked before a tool re-reads it.
+const STRUCTURED_KEYS: &[&str] = &[
+    "application",
+    "left",
+    "right",
+    "managed",
+    "native",
+    "evidence",
+    "before",
+    "after",
+    "ignore",
+    "inventory",
+    "ledger",
+    "capture",
+    "comparisons",
+    "functions",
+    "static_checks",
+    "runtime_checks",
+    "runtime_evidence",
+    "members",
+    "input",
+    "source",
 ];
 
 /// Keys that name a path, besides those in [`OUTPUT_KEYS`], [`INPUT_KEYS`] and the ones ending in
 /// [`PATH_SUFFIXES`]. `path` is the target or the file a tool takes, whichever way it goes.
-const PATH_KEYS: &[&str] = &["path", "paths", "file", "files", "dir", "dirs", "directory", "folder", "project", "projects_dir"];
+const PATH_KEYS: &[&str] = &[
+    "path",
+    "paths",
+    "file",
+    "files",
+    "dir",
+    "dirs",
+    "directory",
+    "folder",
+    "project",
+    "projects_dir",
+    // Settings values a `settings_set` object form can carry.
+    "recent",
+    "project_folders",
+];
 
 /// Suffixes of keys that name a path (`capture_path`, `skills_dir`, `js_glue_files`, ...).
 const PATH_SUFFIXES: &[&str] = &["_path", "_paths", "_dir", "_dirs", "_file", "_files", "_folder", "_roots", "_root", "_directory"];
@@ -120,18 +193,59 @@ const MAX_DEPTH: usize = 32;
 /// The most values this walks. More is refused for the same reason.
 const MAX_NODES: usize = 10_000;
 
+/// `settings_set` keys whose value is a folder later work writes into, so it needs both roots,
+/// like the project and inbox at startup.
+const SETTINGS_WRITE_KEYS: &[&str] = &["projects_dir", "project_folders", "recent", "engines.store_dir"];
+/// `settings_set` keys whose value is a program or install folder later work reads or runs.
+const SETTINGS_READ_KEYS: &[&str] = &["engines.ghidra.install_dir", "engines.ghidra.java_home"];
+/// The per-engine tool path settings, under `engines.tools.` (the ids in the engine's settings).
+const SETTINGS_TOOL_KEYS: &[&str] = &[
+    "adb",
+    "jadx",
+    "apktool",
+    "chromium",
+    "frida",
+    "gdb",
+    "lldb",
+    "mitmdump",
+    "binwalk",
+    "unblob",
+    "ilspy",
+    "java",
+    "tshark",
+    "objdump",
+    "rizin",
+    "rtl433",
+    "vineflower",
+];
+/// Setting names that hold a path wherever they appear inside a `settings_set` object value.
+const SETTINGS_PATH_NAMES: &[&str] = &["install_dir", "java_home", "store_dir"];
+
 /// Refuse `args` for `tool` if a path in them is outside the roots. `tool` is `None` for an id the
-/// registry doesn't know; the engine refuses that call itself.
-pub(crate) fn check_arguments(roots: &AutomationRoots, tool: Option<&ToolSpec>, args: &Value) -> Result<(), ToolError> {
+/// registry doesn't know; the engine refuses that call itself. `recorded` resolves an evidence id
+/// to the parameters it was recorded with, so a retained reference's file is checked too; `None`
+/// from it (or no resolver) leaves the reference to the tool, which refuses an unknown id itself.
+pub(crate) fn check_arguments(
+    roots: &AutomationRoots,
+    tool: Option<&ToolSpec>,
+    args: &Value,
+    recorded: Option<&dyn Fn(&str) -> Option<Value>>,
+) -> Result<(), ToolError> {
     let Some(tool) = tool else { return Ok(()) };
-    let mut walk = Walk { roots, tool, nodes: 0 };
+    let mut walk = Walk { roots, tool, recorded, nodes: 0, expanded: Vec::new() };
+    if tool.id == "settings_set" {
+        walk.settings_value(args)?;
+    }
     walk.value(args, "", 0)
 }
 
 struct Walk<'a> {
     roots: &'a AutomationRoots,
     tool: &'a ToolSpec,
+    recorded: Option<&'a dyn Fn(&str) -> Option<Value>>,
     nodes: usize,
+    /// Evidence ids already expanded, so a record that references itself ends.
+    expanded: Vec<String>,
 }
 
 impl Walk<'_> {
@@ -143,6 +257,13 @@ impl Walk<'_> {
         }
         match value {
             Value::Object(map) => {
+                // A retained evidence reference: check the file it recorded before a tool
+                // re-reads it, then walk the reference itself as usual.
+                if map.get("kind").and_then(Value::as_str) == Some("saved")
+                    && let Some(id) = map.get("evidence_id").and_then(Value::as_str)
+                {
+                    self.expand(id, pointer, depth)?;
+                }
                 for (key, child) in map {
                     if key == "source" && source_is_not_a_path(map, child) {
                         continue;
@@ -190,9 +311,14 @@ impl Walk<'_> {
         }
     }
 
-    fn check(&self, key: &str, text: &str, pointer: &str) -> Result<(), ToolError> {
+    fn check(&mut self, key: &str, text: &str, pointer: &str) -> Result<(), ToolError> {
         if text.is_empty() || PROJECT_CONFINED_PREFIXES.iter().any(|p| self.tool.id.starts_with(p)) {
             return Ok(());
+        }
+        // An evidence id under a structured key names a record, not a file; the file the record
+        // names is checked through its recorded parameters instead.
+        if STRUCTURED_KEYS.contains(&key) && is_evidence_id(text) {
+            return self.expand(text, pointer, 0);
         }
         let absolute = is_absolute_text(text);
         if !absolute && self.relative_is_elsewhere(key, text) {
@@ -207,13 +333,162 @@ impl Walk<'_> {
         Ok(())
     }
 
+    /// Check the paths in the parameters evidence `id` was recorded with, against a read root:
+    /// a tool given the reference may re-read that file. An id that doesn't resolve is left to
+    /// the tool, which refuses it itself.
+    fn expand(&mut self, id: &str, pointer: &str, depth: usize) -> Result<(), ToolError> {
+        if self.expanded.iter().any(|seen| seen == id) {
+            return Ok(());
+        }
+        self.expanded.push(id.to_string());
+        let Some(params) = self.recorded.and_then(|recorded| recorded(id)) else {
+            return Ok(());
+        };
+        self.recorded_value(&params, pointer, depth + 1)
+    }
+
+    /// Walk recorded parameters: every path-like key in them needs a read root, whatever the
+    /// calling tool's own direction, since the file is being re-read.
+    fn recorded_value(&mut self, value: &Value, pointer: &str, depth: usize) -> Result<(), ToolError> {
+        self.nodes += 1;
+        if depth > MAX_DEPTH || self.nodes > MAX_NODES {
+            return Err(ToolError::invalid("The arguments are too large or too deeply nested to check their file paths.")
+                .with_remediation("Send fewer or smaller arguments, or split the call."));
+        }
+        match value {
+            Value::Object(map) => {
+                if map.get("kind").and_then(Value::as_str) == Some("saved")
+                    && let Some(id) = map.get("evidence_id").and_then(Value::as_str)
+                {
+                    self.expand(id, pointer, depth)?;
+                }
+                for (key, child) in map {
+                    if is_path_key(key) {
+                        self.recorded_path(key, child, pointer, depth + 1)?;
+                    } else {
+                        self.recorded_value(child, pointer, depth + 1)?;
+                    }
+                }
+                Ok(())
+            }
+            Value::Array(items) => {
+                for item in items {
+                    self.recorded_value(item, pointer, depth + 1)?;
+                }
+                Ok(())
+            }
+            _ => Ok(()),
+        }
+    }
+
+    fn recorded_path(&mut self, key: &str, value: &Value, pointer: &str, depth: usize) -> Result<(), ToolError> {
+        match value {
+            Value::String(text) => {
+                if text.is_empty() || (STRUCTURED_KEYS.contains(&key) && is_evidence_id(text)) {
+                    return Ok(());
+                }
+                if !is_absolute_text(text) && self.relative_is_elsewhere(key, text) {
+                    return Ok(());
+                }
+                if self.roots.contains(Access::Read, Path::new(text)) { Ok(()) } else { Err(outside(Access::Read, pointer, text)) }
+            }
+            Value::Array(items) => {
+                for item in items {
+                    match item {
+                        Value::String(_) => self.recorded_path(key, item, pointer, depth + 1)?,
+                        other => self.recorded_value(other, pointer, depth + 1)?,
+                    }
+                }
+                Ok(())
+            }
+            other => self.recorded_value(other, pointer, depth + 1),
+        }
+    }
+
+    /// `settings_set` names the path in its `key`, not under a path key: when the setting holds
+    /// a path, its `value` (a string, or a list of them) is checked as that setting. An object
+    /// value is walked by the main walk, which sees the path-like names inside it; the tool-path
+    /// names inside one (`engines.tools.adb` and friends) are checked here.
+    fn settings_value(&mut self, args: &Value) -> Result<(), ToolError> {
+        let Some(key) = args.get("key").and_then(Value::as_str) else { return Ok(()) };
+        let Some(value) = args.get("value") else { return Ok(()) };
+        let direction = if SETTINGS_WRITE_KEYS.contains(&key) {
+            Some(Direction::Both)
+        } else if SETTINGS_READ_KEYS.contains(&key) || key.strip_prefix("engines.tools.").is_some_and(|tool| SETTINGS_TOOL_KEYS.contains(&tool)) {
+            Some(Direction::Read)
+        } else {
+            None
+        };
+        if let Some(direction) = direction {
+            self.settings_strings(value, "/value", direction)?;
+        }
+        self.settings_object(value, "/value", 0, "")
+    }
+
+    fn settings_strings(&self, value: &Value, pointer: &str, direction: Direction) -> Result<(), ToolError> {
+        match value {
+            Value::String(text) if !text.is_empty() => {
+                let accesses = match direction {
+                    Direction::Read => vec![Access::Read],
+                    Direction::Write => vec![Access::Write],
+                    Direction::Both => vec![Access::Read, Access::Write],
+                };
+                for access in accesses {
+                    if !self.roots.contains(access, Path::new(text)) {
+                        return Err(outside(access, pointer, text));
+                    }
+                }
+                Ok(())
+            }
+            Value::Array(items) => {
+                for (i, item) in items.iter().enumerate() {
+                    self.settings_strings(item, &format!("{pointer}/{i}"), direction)?;
+                }
+                Ok(())
+            }
+            _ => Ok(()),
+        }
+    }
+
+    /// Tool-path and install-folder names inside a `settings_set` object value, which the main
+    /// walk doesn't recognise as path keys.
+    fn settings_object(&mut self, value: &Value, pointer: &str, depth: usize, parent: &str) -> Result<(), ToolError> {
+        self.nodes += 1;
+        if depth > MAX_DEPTH || self.nodes > MAX_NODES {
+            return Err(ToolError::invalid("The arguments are too large or too deeply nested to check their file paths.")
+                .with_remediation("Send fewer or smaller arguments, or split the call."));
+        }
+        match value {
+            Value::Object(map) => {
+                for (key, child) in map {
+                    let child_pointer = format!("{pointer}/{}", escape(key));
+                    if (parent == "tools" && SETTINGS_TOOL_KEYS.contains(&key.as_str())) || SETTINGS_PATH_NAMES.contains(&key.as_str()) {
+                        self.settings_strings(child, &child_pointer, Direction::Read)?;
+                    } else {
+                        self.settings_object(child, &child_pointer, depth + 1, key)?;
+                    }
+                }
+                Ok(())
+            }
+            Value::Array(items) => {
+                for (i, item) in items.iter().enumerate() {
+                    self.settings_object(item, &format!("{pointer}/{i}"), depth + 1, parent)?;
+                }
+                Ok(())
+            }
+            _ => Ok(()),
+        }
+    }
+
     /// Whether a relative `text` under `key` is resolved by the tool somewhere other than the working
     /// directory, so it isn't checked against the roots here.
     fn relative_is_elsewhere(&self, key: &str, text: &str) -> bool {
         if RELATIVE_NAME_KEYS.contains(&key) && (key != "file" || ARCHIVE_TOOL_PREFIXES.iter().any(|p| self.tool.id.starts_with(p))) {
             return true;
         }
-        PATH_LOOKUP_KEYS.contains(&key) && !text.contains(['/', '\\'])
+        // A rebuild `target` that isn't absolute is a web address or `-`; the tool refuses a
+        // relative path itself, so only the absolute spelling is a file to check.
+        key == "target" || (PATH_LOOKUP_KEYS.contains(&key) && !text.contains(['/', '\\']))
     }
 
     fn accesses(&self, key: &str) -> Vec<Access> {
@@ -275,6 +550,13 @@ fn outside(access: Access, pointer: &str, text: &str) -> ToolError {
             "Restart the MCP server with --automation-{word}-root set to a folder that contains it, or use a path inside the folders it already has."
         ))
         .with_details(json!({"reason": "outside_automation_root", "access": word, "param": pointer}))
+}
+
+/// Whether `key` is settled by the tables (checked, or deliberately not a path), so a test can
+/// inventory every tool schema's properties against them.
+#[cfg(test)]
+pub(crate) fn settled_key(key: &str) -> bool {
+    is_path_key(key) || NOT_PATHS.contains(&key)
 }
 
 /// The tables' tool ids and prefixes, so a test can check each one names a real tool.
