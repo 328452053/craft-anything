@@ -1729,14 +1729,18 @@ fn kinds_of_from(ws: Option<&Workspace>, tool: &str, input: &Value, from: Option
     // A command that only reads the records (`head -c 100 craft.json`, #2484) changes nothing; one
     // that names the approvals tool or the agent marker is refused whatever else it does. Only a
     // command known to run in a POSIX shell is read that way.
-    let reads = CommandShell::of_tool(tool).is_some_and(|shell| reads_only_in(shell, cfg!(windows), command));
+    let reads = match CommandShell::of_tool(tool) {
+        Some(shell) => reads_only_in(shell, cfg!(windows), command),
+        None => tool == "PowerShell" && powershell_reads_only(command),
+    };
     let changes_records = names_controls(&c) || (names_records(&c, ws) && !reads);
     if SYSTEM_COMMANDS.iter().any(|k| c.contains(k)) || changes_records {
         kinds.push(ActionKind::System);
     }
     // The agent's Bash is a POSIX shell on Windows too; a shell that may be either is read both ways.
     let escapes = cfg!(not(windows)) || matches!(CommandShell::of_tool(tool), Some(CommandShell::Posix | CommandShell::Unknown));
-    if spells_a_delete(command) && deletes_outside(command, ws, from, escapes) {
+    let powershell = tool == "PowerShell";
+    if spells_a_delete(command, powershell) && deletes_outside(command, ws, from, escapes, powershell) {
         kinds.push(ActionKind::DeleteOutside);
     }
     if kinds.is_empty() {
@@ -1865,6 +1869,14 @@ const CMD_SPECIAL: &[char] = &['\'', '%', '^', '!', '&', '|', '<', '>', '"'];
 fn reads_only_in(shell: CommandShell, windows: bool, command: &str) -> bool {
     let may_reach_cmd = shell != CommandShell::Posix || windows;
     shell == CommandShell::Posix && !(may_reach_cmd && command.contains(CMD_SPECIAL)) && only_reads(command)
+}
+
+/// Whether a PowerShell command only reads: [`only_reads`] takes it, so each command is one of
+/// [`READS_ONLY`] (`cat`, `ls` and `cd` are Get-Content, Get-ChildItem and Set-Location there), and
+/// it has nothing PowerShell reads otherwise than a POSIX shell: no splatting or array (`@`, `,`),
+/// type (`[`), `%` (ForEach-Object) or redirection (`> /dev/null` writes a file there).
+fn powershell_reads_only(command: &str) -> bool {
+    !command.contains(['@', ',', '[', ']', '%', '>', '<']) && only_reads(command)
 }
 
 /// What the next word of a command is to [`only_reads`].
@@ -2232,7 +2244,7 @@ fn names_a_shell(word: &str) -> bool {
 /// it sits in: the word reading can be fooled about where a word starts, so it can't be what decides
 /// that no delete is there. Only whole names count, so `platform` isn't `rm`. The word reading,
 /// joined and without comments too, adds what isn't a name (`find -delete`, an expanded command).
-fn spells_a_delete(command: &str) -> bool {
+fn spells_a_delete(command: &str, powershell: bool) -> bool {
     let joined = command.replace("\\\n", "");
     // cmd doesn't join a continuation, so the text is read both ways.
     let names = |text: &str| {
@@ -2245,8 +2257,41 @@ fn spells_a_delete(command: &str) -> bool {
     // Bash doesn't continue a comment on a backslash, so comments are cut both before and after joining.
     [command, &joined, &without_comments(command), &without_comments(&joined)].into_iter().any(|cmd| {
         let words = shell_words_spoken(cmd);
-        words.iter().any(|word| names_a_delete(&word.text)) || spells_a_find_delete(&words) || expands_a_command_beside_an_outside_word(&words)
+        words.iter().any(|word| names_a_delete(&word.text))
+            || spells_a_find_delete(&words)
+            || expands_a_command_beside_an_outside_word(&shell_words_spoken(&without_cat_heredoc_bodies(cmd)), powershell.then_some(cmd))
     })
+}
+
+/// The command without the bodies of the quoted here-documents `cat` reads (`cat > f <<'E'`):
+/// the shell neither expands nor runs them, they are the file's text (#3449). A body another
+/// program reads (`bash <<'E'`) may run, so it stays, and so does everything when a body has no
+/// end line or a line holds more than one `<<`.
+fn without_cat_heredoc_bodies(command: &str) -> String {
+    let mut out = Vec::new();
+    let mut lines = command.lines();
+    while let Some(line) = lines.next() {
+        out.push(line);
+        let Some((before, after)) = line.split_once("<<") else { continue };
+        if after.contains("<<") {
+            return command.to_string();
+        }
+        let segment = before.rsplit(['&', ';', '|']).next().unwrap_or(before);
+        let tabs = after.starts_with('-');
+        let after = after.strip_prefix('-').unwrap_or(after).trim_start();
+        let quoted = after.strip_prefix('\'').and_then(|r| r.split_once('\'')).or_else(|| after.strip_prefix('"').and_then(|r| r.split_once('"')));
+        let Some((end, rest)) = quoted else { continue };
+        // `cat <<'E' | bash` hands the body to a shell.
+        if segment.split_whitespace().next() != Some("cat") || end.is_empty() || rest.contains('|') {
+            continue;
+        }
+        let closed = lines.by_ref().any(|body| (if tabs { body.trim_start_matches('\t') } else { body }) == end);
+        if !closed {
+            return command.to_string();
+        }
+        out.push(end);
+    }
+    out.join("\n")
 }
 
 /// Each line cut at a `#` that starts a word, where a POSIX shell's comment begins. Quotes aren't
@@ -2307,15 +2352,49 @@ fn spells_a_find_delete(words: &[ShellWord]) -> bool {
 /// can be any program, a delete included, and the text doesn't say which, so it is read as a delete
 /// and its operands are checked. An expanded command with only relative operands (`$CC main.c`) is
 /// an ordinary build step and is left alone.
-fn expands_a_command_beside_an_outside_word(words: &[ShellWord]) -> bool {
+fn expands_a_command_beside_an_outside_word(words: &[ShellWord], powershell: Option<&str>) -> bool {
     let separator = |word: &ShellWord| !word.quoted && word.text.contains([';', '|', '(', ')', '\n', '&']);
     let reaches = |word: &ShellWord| {
         let text = word.text.as_str();
         text.starts_with(['/', '~']) || text.contains("..") || text.get(1..3).is_some_and(|d| d == ":/" || d == ":\\")
     };
     words.iter().enumerate().any(|(i, word)| {
-        (i == 0 || separator(&words[i - 1])) && has_expansion(&word.text) && words.iter().enumerate().any(|(j, other)| j != i && reaches(other))
+        (i == 0 || separator(&words[i - 1]))
+            && has_expansion(&word.text)
+            && !powershell.is_some_and(|raw| powershell_value(raw, words, i))
+            && words.iter().enumerate().any(|(j, other)| j != i && reaches(other))
     })
+}
+
+/// Whether PowerShell reads the word at `i`, at the start of a statement, as a value that runs
+/// nothing: a variable given a quoted literal (`$t = 'C:\x'`), or a double-quoted string whose
+/// only expansions are plain variables (`"exit $LASTEXITCODE"`), which PowerShell prints. A
+/// POSIX shell would run either as a command. Anything that may run code (`$x = $f.Delete()`,
+/// `"$(…)"`, a value that isn't quoted) is not a value. `raw` is the command as written, since
+/// the words have lost their quotes.
+fn powershell_value(raw: &str, words: &[ShellWord], i: usize) -> bool {
+    let literal = |value: &str| !value.is_empty() && !value.contains(['$', '(', ')', '`', '@']);
+    let name = |text: &str| text.strip_prefix('$').is_some_and(|n| !n.is_empty() && n.chars().all(|c| c.is_ascii_alphanumeric() || c == '_'));
+    let quoted_in_raw = |prefix: &str, value: &str| ['\'', '"'].iter().any(|q| raw.contains(&format!("{prefix}{q}{value}{q}")));
+    let text = words[i].text.as_str();
+    // `$t='C:\x'`: one word.
+    if let Some((var, value)) = text.split_once('=') {
+        let value = value.strip_suffix(';').unwrap_or(value);
+        return name(var) && literal(value) && quoted_in_raw(&format!("{var}="), value);
+    }
+    // `$t = 'C:\x'`: three words.
+    if name(text) && words.get(i + 1).is_some_and(|w| w.text == "=" && !w.quoted) {
+        return words.get(i + 2).is_some_and(|w| {
+            let value = w.text.strip_suffix(';').unwrap_or(&w.text);
+            w.quoted && literal(value) && quoted_in_raw("= ", value)
+        });
+    }
+    // `"exit $LASTEXITCODE"`: a whole double-quoted string after the start or a `;`, not after
+    // `&` (PowerShell's call operator runs it) or a pipe.
+    let statement_start = i == 0 || words[i - 1].text.ends_with([';', '\n']);
+    let plain_variables = text.split('$').skip(1).all(|after| after.chars().next().is_some_and(|c| c.is_ascii_alphanumeric() || c == '_'));
+    let text = text.strip_suffix(';').unwrap_or(text);
+    statement_start && words[i].quoted && !text.contains(['(', ')', '`', '@']) && plain_variables && raw.contains(&format!("\"{text}\""))
 }
 
 /// A Windows drive or UNC path on a host that can't open it (the tests read Windows paths on
@@ -2370,9 +2449,9 @@ fn windows_normalizes(path: &str) -> bool {
 /// this check and the delete (a build command is checked again just before it runs).
 /// `escapes`: the shell removes a backslash before opening a path (a POSIX shell, Git Bash on
 /// Windows too); cmd keeps it as a separator.
-fn deletes_outside(command: &str, ws: Option<&Workspace>, from: Option<&Path>, escapes: bool) -> bool {
+fn deletes_outside(command: &str, ws: Option<&Workspace>, from: Option<&Path>, escapes: bool, powershell: bool) -> bool {
     let words = shell_words_spoken(command);
-    let text_delete = spells_a_delete(command);
+    let text_delete = spells_a_delete(command, powershell);
     if !text_delete {
         // The build tool checks every command; a command that doesn't delete has nothing to check.
         return false;
@@ -2576,7 +2655,8 @@ fn deletes_outside(command: &str, ws: Option<&Workspace>, from: Option<&Path>, e
         if home {
             return true;
         }
-        if has_expansion(tok) {
+        // `$?` is the last exit status, always a number, so it names no path (`echo "exit $?"`).
+        if has_expansion(&tok.replace("$?", "")) {
             return true;
         }
         // Git Bash writes C:\x as /c/x.
@@ -2691,7 +2771,7 @@ fn deletes_outside(command: &str, ws: Option<&Workspace>, from: Option<&Path>, e
 /// Whether a command's delete operands reach outside, from the folder it will run in. Used again
 /// immediately before a build command runs.
 pub(crate) fn command_deletes_outside(command: &str, ws: &Workspace, from: &Path) -> bool {
-    deletes_outside(command, Some(ws), Some(from), CommandShell::for_build_commands() == CommandShell::Posix)
+    deletes_outside(command, Some(ws), Some(from), CommandShell::for_build_commands() == CommandShell::Posix, false)
 }
 
 /// A shell word and whether any part of it was quoted, so a quoted `&&` stays an argument
@@ -4513,9 +4593,9 @@ mod tests {
     #[test]
     fn auto_mode_keeps_relative_deletes_without_a_move() {
         for cmd in ["rm -rf dist", "rm -rf dist; npm run build", "rm -rf dist | tee log", "rm -rf dist &", "(rm -rf dist)"] {
-            assert!(!deletes_outside(cmd, None, None, true), "{cmd}");
+            assert!(!deletes_outside(cmd, None, None, true, false), "{cmd}");
         }
-        assert!(deletes_outside("rm -rf ../dist", None, None, true));
+        assert!(deletes_outside("rm -rf ../dist", None, None, true, false));
     }
 
     #[test]
@@ -4698,6 +4778,44 @@ mod tests {
         assert_eq!(decide(Some(&w), "Write", &file("checks/round-1/notes.md")), Decision::Allow);
         for own in ["craft.json", "inbox/a.json", "feed.json"] {
             assert!(matches!(decide(Some(&w), "Write", &file(own)), Decision::Ask { .. }), "{own}");
+        }
+    }
+
+    /// Read-only commands a builder ran on Windows were refused (#3448): a PowerShell assignment
+    /// or printed string read as a POSIX command beside an outside path, `$?` after a delete inside
+    /// the project, and a read of the records in PowerShell. Each is let through;
+    /// what may still run or delete something stays refused.
+    #[test]
+    fn harmless_windows_commands_are_not_refused_and_risky_ones_still_are() {
+        let (_d, w) = ws();
+        std::fs::create_dir_all(w.app_dir().join("tmp")).unwrap();
+        std::fs::write(w.app_dir().join("tmp/a.exe"), b"x").unwrap();
+        let kinds = |tool: &str, cmd: &str| kinds_of(Some(&w), tool, &json!({"command": cmd}));
+        for (tool, cmd) in [
+            ("PowerShell", "C:\\Windows\\System32\\hostname.exe '/?' ; \"exit $LASTEXITCODE\""),
+            ("PowerShell", "$t = 'C:\\Windows\\System32\\hostname.exe'; Get-FileHash $t"),
+            ("PowerShell", "$t='C:/Windows/System32/hostname.exe'; Get-FileHash $t"),
+            ("Bash", "rm app/tmp/a.exe && rmdir app/tmp; echo \"exit $?\""),
+            ("PowerShell", "cat craft.json | head -5"),
+            ("PowerShell", "cat craft.json feed.json; ls inbox"),
+            ("Bash", "mkdir -p app/src && cat > app/README.md <<'E'\n| `--help` | prints it |\n// see /etc/hosts\nE\ncat > app/b.txt <<'E'\n`x` ../y\nE"),
+        ] {
+            assert_eq!(kinds(tool, cmd), vec![ActionKind::Commands], "{tool}: {cmd}");
+        }
+        for (tool, cmd) in [
+            ("PowerShell", "$x = $f.Delete(); ls C:/Users"),
+            ("PowerShell", "$t = 'C:/Users/me'; & $t C:/Users"),
+            ("PowerShell", "\"$($f.Delete())\"; ls C:/"),
+            ("PowerShell", "$t = Get-Item C:/Users/me; ls C:/"),
+            ("Bash", "rm -rf C:/Users/me/Documents; echo \"exit $?\""),
+            ("Bash", "for p in /c/Users/me; do echo; $p /c/Users; done"),
+            ("Bash", "cat > a <<'E'\nx\necho; $X /c/Users"),
+            ("Bash", "cat > a <<'E'\nx\nE\necho; $X /c/Users"),
+        ] {
+            assert!(kinds(tool, cmd).contains(&ActionKind::DeleteOutside), "{tool}: {cmd}");
+        }
+        for (tool, cmd) in [("PowerShell", "cat craft.json > /dev/null"), ("PowerShell", "cat craft.json @x"), ("Bash", "cat craft.json | tee craft.json")] {
+            assert!(kinds(tool, cmd).contains(&ActionKind::System), "{tool}: {cmd}");
         }
     }
 }
