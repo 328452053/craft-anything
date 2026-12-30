@@ -361,7 +361,7 @@ impl Walk<'_> {
         // An evidence id under a structured key names a record, not a file; the file the record
         // names is checked through its recorded parameters instead. The expansion carries the
         // current depth, so a chain of references runs into the same limit as nested arguments.
-        if STRUCTURED_KEYS.contains(&key) && is_evidence_id(text) {
+        if STRUCTURED_KEYS.contains(&key) && is_evidence_id(text) && (key != "source" || EVIDENCE_SOURCE_TOOLS.contains(&self.tool.id)) {
             return self.expand(text, pointer, depth);
         }
         let absolute = is_absolute_text(text);
