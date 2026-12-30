@@ -2367,6 +2367,28 @@ fn a_saved_api_key_can_be_replaced_or_forgotten() {
     assert!(h.remove_backend_key("Agent").is_err());
 }
 
+/// Another Craft Anything process moves a backend to another address and saves that. This process's
+/// copy still names the old address, so a key edit must be refused rather than bind the new key to
+/// the old place. The key stored before is left as it was, and the edit works again once the
+/// settings file names the address this process has. The values are synthetic.
+#[test]
+fn a_key_edit_is_refused_when_the_settings_file_moved_the_backend() {
+    let (h, dir) = hub_without_env();
+    add(&h, "Mine", BackendKind::Openai, "https://api.openai.com/v1", Some("sk-test-old"));
+    let config = dir.path().join("config.toml");
+    let saved = std::fs::read_to_string(&config).unwrap();
+    assert!(saved.contains("https://api.openai.com/v1"), "the test needs the saved address: {saved}");
+    std::fs::write(&config, saved.replace("https://api.openai.com/v1", "https://other.example/v1")).unwrap();
+
+    let e = h.set_backend_key("Mine", "sk-test-new").unwrap_err();
+    assert!(e.message.contains("changed somewhere else") && e.message.contains("wasn't saved"), "{e:?}");
+    assert_eq!(h.keys.get("Mine").as_deref(), Some("sk-test-old"), "the stored key was replaced");
+
+    std::fs::write(&config, saved).unwrap();
+    h.set_backend_key("Mine", "sk-test-new").unwrap();
+    assert_eq!(h.keys.get("Mine").as_deref(), Some("sk-test-new"));
+}
+
 /// A key saved before destinations were recorded (or for another address) is held back, and the
 /// person is told it needs entering again for this destination — before any request is sent, so
 /// the server's refusal is never reported as the key being rejected. Entering it again binds it

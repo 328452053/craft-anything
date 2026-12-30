@@ -133,7 +133,9 @@ fn key_destination_with(entry: &BackendEntry, search: Option<std::ffi::OsString>
 fn destination_with_program(entry: &BackendEntry, program: &str) -> String {
     let config = &entry.config;
     let base = config.base_url.as_deref().map(str::trim).filter(|b| !b.is_empty()).unwrap_or_else(|| default_address(config.kind));
-    let host = config.ssh_host.as_deref().map(str::trim).unwrap_or_default().to_ascii_lowercase();
+    // Kept as typed: OpenSSH matches a `Host` block against the alias case-sensitively, so `Studio`
+    // and `studio` can reach different machines and must not share a key.
+    let host = config.ssh_host.as_deref().map(str::trim).unwrap_or_default();
     let mut destination = format!("{}|{}|{host}", kind_name(config.kind), normalize_address(base));
     if config.kind == BackendKind::AgentCli {
         // Length-prefixed, so a name, program or argument containing the separator can't spell
@@ -1077,6 +1079,11 @@ mod tests {
             assert_ne!(destination_of(&at(Some(other), None)), same, "{other}");
         }
         assert_ne!(destination_of(&at(Some("https://api.openai.com/v1"), Some("studio"))), same, "reached over SSH");
+        assert_ne!(
+            destination_of(&at(Some("https://api.openai.com/v1"), Some("Studio"))),
+            destination_of(&at(Some("https://api.openai.com/v1"), Some("studio"))),
+            "an SSH alias that differs only in case is another machine"
+        );
         let mut other_provider = at(Some("https://api.openai.com/v1"), None);
         other_provider.config.kind = BackendKind::Openrouter;
         assert_ne!(destination_of(&other_provider), same, "another provider");

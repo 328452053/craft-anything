@@ -1518,6 +1518,7 @@ impl AiHub {
             return Err(ToolError::invalid("The key is empty."));
         }
         let destination = keys::destination_of(&entry);
+        self.refuse_if_moved_elsewhere(name, &destination)?;
         // What it replaces is kept, so a save or read-back that leaves the old key in use puts it back.
         let previous = self.keys.prior(name);
         refuse_unknown_prior(name, &previous, "replacing its saved key")?;
@@ -1536,6 +1537,19 @@ impl AiHub {
             ));
         }
         Ok(())
+    }
+
+    /// Refuses a key edit for `name` when the settings file no longer names `destination` for it.
+    /// This process's copy of the settings can be behind a change another Craft Anything process
+    /// saved, and a key must not be bound to the old place when the backend now lives elsewhere.
+    /// Called under the backend-edit lock.
+    fn refuse_if_moved_elsewhere(&self, name: &str, destination: &str) -> Result<(), ToolError> {
+        let saved = AiConfig::from_settings(&Settings::load_from(&self.settings_path()));
+        if saved.get(name).is_some_and(|e| keys::destination_of(e) == destination) {
+            return Ok(());
+        }
+        Err(ToolError::new(ErrorCode::StaleRevision, format!("{name} was changed somewhere else, so its key wasn't saved."))
+            .with_remediation("Reload the AI settings, then enter the key again."))
     }
 
     /// Forget the key saved for an API backend, so the one in the environment is used again. The

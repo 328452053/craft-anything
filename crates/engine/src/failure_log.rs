@@ -159,14 +159,16 @@ fn known_values(known: &[String]) -> impl Iterator<Item = &[u8]> {
     known.iter().map(|k| k.trim().as_bytes()).filter(|k| !k.is_empty())
 }
 
-/// `start` with a known value's prefix hidden where it runs on into the cut. Whole values are
-/// left for [`scrubbed`], which hides them together with what is secret by its form: replacing
-/// a whole value here first would break that check (`password=<known>.extra` would become
-/// `password=[hidden].extra`, and the suffix would survive). A prefix at the cut is replaced
-/// before the form check, which then hides the whole value it labels.
+/// `start` with a known value's prefix hidden where it runs on into the cut. Values that don't
+/// touch the cut are left for [`scrubbed`], which hides them together with what is secret by its
+/// form: replacing a whole value here first would break that check (`password=<known>.extra`
+/// would become `password=[hidden].extra`, and the suffix would survive). A prefix at the cut is
+/// replaced before the form check, which then hides the whole value it labels. A whole value that
+/// overlaps the cut is hidden here, with its word, by [`widen_mask`].
 fn hide_cut_start(start: &[u8], known: &[String]) -> Vec<u8> {
+    let values: Vec<&[u8]> = known_values(known).collect();
     let mut mask = vec![false; start.len()];
-    for k in known_values(known) {
+    for k in &values {
         // A prefix of the value that ends the head is the start of an occurrence cut off by it.
         for n in 1..=k.len() {
             if start.ends_with(&k[..n]) {
@@ -174,15 +176,16 @@ fn hide_cut_start(start: &[u8], known: &[String]) -> Vec<u8> {
             }
         }
     }
-    expand_mask_to_words(start, &mut mask);
+    widen_mask(start, &values, &mut mask);
     replace_masked_bytes(start, &mask)
 }
 
 /// `end` with a known value's suffix hidden where it runs back into the cut. As in
-/// [`hide_cut_start`], whole values are left for [`scrubbed`].
+/// [`hide_cut_start`], values that don't touch the cut are left for [`scrubbed`].
 fn hide_cut_end(end: &[u8], known: &[String]) -> Vec<u8> {
+    let values: Vec<&[u8]> = known_values(known).collect();
     let mut mask = vec![false; end.len()];
-    for k in known_values(known) {
+    for k in &values {
         // A suffix of the value at the start of the tail is the end of an occurrence the cut split.
         for n in 1..=k.len() {
             if end.starts_with(&k[k.len() - n..]) {
@@ -190,32 +193,78 @@ fn hide_cut_end(end: &[u8], known: &[String]) -> Vec<u8> {
             }
         }
     }
-    expand_mask_to_words(end, &mut mask);
+    widen_mask(end, &values, &mut mask);
     replace_masked_bytes(end, &mask)
 }
 
-/// Widen each masked run to the whole word holding it. A fragment at the cut can overlap a
+/// Widen `mask` until a pass changes nothing. Two rules apply in turn. A whole known value that
+/// overlaps a masked byte is masked whole: a value with a space in it can reach past the word the
+/// cut is in, and the word rule alone would leave its other words showing. And the word holding a
+/// masked byte is masked whole, as [`expand_mask_to_words`] does. Each pass only adds masked bytes,
+/// so the loop ends.
+fn widen_mask(bytes: &[u8], values: &[&[u8]], mask: &mut [bool]) {
+    let mut occurrences: Vec<Range<usize>> = values.iter().flat_map(|v| occurrences_of(bytes, v)).collect();
+    occurrences.sort_by_key(|r| r.start);
+    loop {
+        let before = mask.iter().filter(|&&m| m).count();
+        // Forwards and then backwards, so a chain of overlapping values is followed whichever way it runs.
+        for r in occurrences.iter().chain(occurrences.iter().rev()) {
+            if mask[r.clone()].contains(&true) {
+                mask[r.clone()].fill(true);
+            }
+        }
+        expand_mask_to_words(bytes, mask);
+        if mask.iter().filter(|&&m| m).count() == before {
+            return;
+        }
+    }
+}
+
+/// Every place `value` occurs in `bytes`, overlapping ones included. `value` is never empty.
+fn occurrences_of(bytes: &[u8], value: &[u8]) -> Vec<Range<usize>> {
+    bytes.windows(value.len()).enumerate().filter(|(_, w)| *w == value).map(|(i, _)| i..i + value.len()).collect()
+}
+
+/// Widen each masked byte to the whole word holding it. A fragment at the cut can overlap a
 /// whole value just inside it (`ababa` for `abab`), whose unmasked start would show; and a
 /// labelled value replaced in part (`password=[hidden].extra`) would leave its suffix for the
-/// form check to miss. The word goes whole instead.
+/// form check to miss. The word goes whole instead. A masked space is part of a value that runs
+/// across words, so the words either side of it go whole too; the space itself stays masked.
 fn expand_mask_to_words(bytes: &[u8], mask: &mut [bool]) {
     let mut i = 0;
     while i < bytes.len() {
         if !mask[i] {
             i += 1;
-            continue;
+        } else if bytes[i].is_ascii_whitespace() {
+            if i > 0 && !bytes[i - 1].is_ascii_whitespace() {
+                let (start, end) = word_around(bytes, i - 1);
+                mask[start..end].fill(true);
+            }
+            if i + 1 < bytes.len() && !bytes[i + 1].is_ascii_whitespace() {
+                let (start, end) = word_around(bytes, i + 1);
+                mask[start..end].fill(true);
+            }
+            i += 1;
+        } else {
+            let (start, end) = word_around(bytes, i);
+            mask[start..end].fill(true);
+            // Every byte of this word is now masked, so the scan resumes after it. `end` is past `i`.
+            i = end;
         }
-        let mut start = i;
-        while start > 0 && !bytes[start - 1].is_ascii_whitespace() {
-            start -= 1;
-        }
-        let mut end = i;
-        while end < bytes.len() && !bytes[end].is_ascii_whitespace() {
-            end += 1;
-        }
-        mask[start..end].fill(true);
-        i = end;
     }
+}
+
+/// The byte range of the non-whitespace run that holds `bytes[at]`, which must not be whitespace.
+fn word_around(bytes: &[u8], at: usize) -> (usize, usize) {
+    let mut start = at;
+    while start > 0 && !bytes[start - 1].is_ascii_whitespace() {
+        start -= 1;
+    }
+    let mut end = at + 1;
+    while end < bytes.len() && !bytes[end].is_ascii_whitespace() {
+        end += 1;
+    }
+    (start, end)
 }
 
 /// `bytes` with each run of masked bytes replaced by one [`HIDDEN`].
@@ -471,6 +520,89 @@ mod tests {
         let out = String::from_utf8_lossy(&hide_cut_end(b"babab end", &["abab".to_string()])).into_owned();
         assert!(out.ends_with(" end"), "the text after it was lost: {out}");
         assert!(!out.contains("ab"), "a part of the known value was shown: {out}");
+    }
+
+    /// A masked space used to stop the word scan where it stood, so the widening never finished.
+    /// Every single masked byte of several texts, spaces included, must finish. The work runs on a
+    /// worker thread, so a regression fails the test instead of hanging the suite.
+    #[test]
+    fn a_masked_space_at_any_edge_or_inside_a_run_ends_the_widening() {
+        let (done, finished) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let texts: [&[u8]; 6] = [b" ab", b"ab ", b"ab cd", b"  ", b" ", b"ab cd ef\t gh"];
+            for text in texts {
+                for at in 0..text.len() {
+                    let mut mask = vec![false; text.len()];
+                    mask[at] = true;
+                    expand_mask_to_words(text, &mut mask);
+                    assert!(mask[at], "the masked byte {at} of {text:?} was cleared");
+                }
+            }
+            let _ = done.send(());
+        });
+        finished.recv_timeout(Duration::from_secs(30)).expect("widening a masked space did not finish");
+    }
+
+    /// A secret with a space in it that the head's cut splits at the space, or inside the value,
+    /// leaves no part of the value in the head. The value is synthetic.
+    #[test]
+    fn a_spaced_secret_cut_at_the_head_edge_leaves_no_part_of_it() {
+        let key = ["SYNTH-KEY ONE".to_string()];
+        // The head ends on the space that follows the first word.
+        let out = String::from_utf8_lossy(&hide_cut_start(b"ref SYNTH-KEY ", &key)).into_owned();
+        assert!(!out.contains("SYNTH") && out.starts_with("ref "), "a part of the value was shown: {out}");
+        // The head ends inside the value, past the space.
+        let out = String::from_utf8_lossy(&hide_cut_start(b"ref SYNTH-KEY O", &key)).into_owned();
+        assert!(!out.contains("SYNTH") && !out.contains("KEY") && out.starts_with("ref "), "a part of the value was shown: {out}");
+    }
+
+    /// The tail's cut, which starts on a space or inside the value, leaves no part of the value.
+    #[test]
+    fn a_spaced_secret_cut_at_the_tail_edge_leaves_no_part_of_it() {
+        let key = ["SYNTH-KEY ONE".to_string()];
+        // The tail starts on the space that comes before the last word.
+        let out = String::from_utf8_lossy(&hide_cut_end(b" ONE end", &key)).into_owned();
+        assert!(!out.contains("ONE") && out.ends_with(" end"), "a part of the value was shown: {out}");
+        // The tail starts inside the value, at its second word.
+        let out = String::from_utf8_lossy(&hide_cut_end(b"KEY ONE end", &key)).into_owned();
+        assert!(!out.contains("KEY") && !out.contains("ONE") && out.ends_with(" end"), "a part of the value was shown: {out}");
+    }
+
+    /// A whole value with a space in it that overlaps the head's cut is hidden whole, though the cut
+    /// itself only matches a different value's fragment (`ONE N`, the start of `ONE NOW`). The
+    /// fragment's word is then masked, and the first value's earlier words would show without the
+    /// overlap rule. The values are synthetic.
+    #[test]
+    fn a_spaced_value_overlapping_the_head_cut_is_hidden_whole() {
+        let keys = ["SYNTH-KEY ONE".to_string(), "ONE NOW".to_string()];
+        let out = String::from_utf8_lossy(&hide_cut_start(b"ref SYNTH-KEY ONE N", &keys)).into_owned();
+        assert!(!out.contains("SYNTH") && !out.contains("KEY") && out.starts_with("ref "), "a part of the value was shown: {out}");
+    }
+
+    /// The same at the tail: the cut matches the start of `ab S` in another value, and the spaced value
+    /// that starts inside that match runs on past the cut into its second word.
+    #[test]
+    fn a_spaced_value_overlapping_the_tail_cut_is_hidden_whole() {
+        let keys = ["SYNTH-KEY ONE".to_string(), "xx ab S".to_string()];
+        let out = String::from_utf8_lossy(&hide_cut_end(b"ab SYNTH-KEY ONE end", &keys)).into_owned();
+        assert!(!out.contains("SYNTH") && !out.contains("ONE") && out.ends_with(" end"), "a part of the value was shown: {out}");
+    }
+
+    /// Through the whole path: a spaced value cut between its words leaves no part of it in the log.
+    #[test]
+    fn a_spaced_value_split_by_the_output_cut_is_absent_from_the_log() {
+        let dir = tempfile::tempdir().unwrap();
+        let key = "SYNTH-KEY ONE".to_string();
+        let start = b"diagnostic one\nSYNTH-KEY ";
+        let end = format!("ONE and then diagnostic two\n{}", "x".repeat(TAIL_KEEP));
+        let report =
+            Report { what: "X".into(), stdout: kept_output(start, end.as_bytes(), std::slice::from_ref(&key)), known_secrets: vec![key], ..Default::default() };
+        let path = write(&dir.path().join("logs"), &report).unwrap();
+        let text = std::fs::read_to_string(&path).unwrap();
+        for part in ["SYNTH", "KEY", "ONE and"] {
+            assert!(!text.contains(part), "{part} reached the log: {text}");
+        }
+        assert!(text.contains("diagnostic one") && text.contains("and then diagnostic two"), "ordinary output was lost: {text}");
     }
 
     #[test]
