@@ -36,9 +36,15 @@
 //! project's own files). Residuals are listed in the pull request.
 //!
 //! Fail-closed inventory: inside a record's `subject` and `result`, and a `source` input (see
-//! [`SEALED_KEYS`]), an absolute-looking string under a key the tables don't settle is refused, not
-//! passed. Every walk counts against one depth and node budget ([`MAX_DEPTH`], [`MAX_NODES`]), and
-//! going past it is a refusal, never a partial check.
+//! [`SEALED_KEYS`]), a path-like string (absolute, or relative with a separator, a traversal or
+//! home spelling, a drive-relative or root-relative spelling, or a `file:` address) under a key
+//! the tables don't settle is refused, not passed. An exemption that belongs to a tool's own
+//! input (an inline script, a relative `save_as`/`target`/`file`, a phone `device_path`, a
+//! project-confined `build_*` path) does not settle the same key inside a sealed subtree, where
+//! it is record data a tool may later open some other way; nor does an evidence-reference key
+//! settle a string that is not an evidence id. Every walk, the sealed one included, counts
+//! against one depth and node budget ([`MAX_DEPTH`], [`MAX_NODES`]), and going past it is a
+//! refusal, never a partial check.
 
 use craft_anything_engine::Effects;
 use craft_anything_engine::ToolSpec;
@@ -132,9 +138,9 @@ const STRUCTURED_KEYS: &[&str] = &[
 ];
 
 /// Keys whose subtree is an evidence record's `subject` or `result`, or a `source` input. Their
-/// strings are inventoried fail-closed (see [`Walk::sealed`]): an absolute-looking string under a
-/// key the tables don't settle is refused, rather than passed, because the key may be a path that
-/// nothing checks.
+/// strings are inventoried fail-closed (see [`Walk::sealed`]): a path-like string under a key the
+/// tables don't settle (or settle only by an exemption for the tool's own input) is refused,
+/// rather than passed, because the key may be a path that nothing checks.
 const SEALED_KEYS: &[&str] = &["subject", "result", "source"];
 
 /// Keys that name a path, besides those in [`OUTPUT_KEYS`], [`INPUT_KEYS`] and the ones ending in
@@ -287,6 +293,17 @@ pub(crate) fn check_arguments(roots: &AutomationRoots, tool: Option<&ToolSpec>, 
     walk.value(args, "", 0)
 }
 
+/// Where a value sits in a sealed subtree (see [`Walk::sealed`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Sealed {
+    /// The sealed key's own value.
+    Root,
+    /// Inside the sealed subtree.
+    Nested,
+    /// Inside a subtree the normal walk skips whole, so nothing in it is checked there.
+    Skipped,
+}
+
 struct Walk<'a> {
     roots: &'a AutomationRoots,
     tool: &'a ToolSpec,
@@ -338,7 +355,9 @@ impl Walk<'_> {
                         continue;
                     }
                     if key == "source" {
-                        if is_inline_script(self.tool.id, map) {
+                        // Only script text is exempt: a non-string `source` is not a script, so
+                        // its subtree is inventoried and walked like any other value.
+                        if child.is_string() && is_inline_script(self.tool.id, map) {
                             continue;
                         }
                         if EVIDENCE_SOURCE_TOOLS.contains(&self.tool.id)
@@ -349,7 +368,7 @@ impl Walk<'_> {
                         }
                     }
                     if SEALED_KEYS.contains(&key.as_str()) {
-                        self.sealed(self.tool.id, key, child, &child_pointer, depth + 1)?;
+                        self.sealed(self.tool.id, key, child, &child_pointer, depth + 1, Sealed::Root)?;
                     }
                     if is_path_key(self.tool.id, key) {
                         self.path_value(key, child, &child_pointer, depth + 1)?;
@@ -473,8 +492,8 @@ impl Walk<'_> {
                 let record = evidence_record(map);
                 for (key, child) in map {
                     let child_pointer = format!("{pointer}/{}", escape(key));
-                    if SEALED_KEYS.contains(&key.as_str()) && !(key == "source" && is_inline_script(operation, map)) {
-                        self.sealed(operation, key, child, &child_pointer, depth + 1)?;
+                    if SEALED_KEYS.contains(&key.as_str()) && !(key == "source" && child.is_string() && is_inline_script(operation, map)) {
+                        self.sealed(operation, key, child, &child_pointer, depth + 1, Sealed::Root)?;
                     }
                     if let Some(inner) = record
                         && key == "params"
@@ -482,8 +501,9 @@ impl Walk<'_> {
                         self.recorded_value(child, &child_pointer, depth + 1, inner)?;
                     } else if key == "links" || is_evidence_ref_key(key) {
                         self.expand_refs(child, &child_pointer, depth + 1, Some(operation))?;
-                    } else if key == "source" && is_inline_script(operation, map) {
-                        // The recorded script text is not a path, as in the live call.
+                    } else if key == "source" && child.is_string() && is_inline_script(operation, map) {
+                        // The recorded script text is not a path, as in the live call. A
+                        // non-string recorded `source` is not script text and is walked below.
                         continue;
                     } else if is_path_key(operation, key) {
                         self.recorded_path(key, child, &child_pointer, depth + 1, operation)?;
@@ -530,29 +550,58 @@ impl Walk<'_> {
         }
     }
 
-    /// Fail-closed inventory of a sealed subtree (see [`SEALED_KEYS`]): an absolute-looking string
-    /// under a key the tables don't settle is refused, since the key may name a path nothing else
-    /// checks. A string under a settled key is left to the normal walk, which checks it as a path,
-    /// a reference or a structured value. Every value counts against the same depth and node
-    /// budget as the normal walk.
-    fn sealed(&mut self, tool: &str, key: &str, value: &Value, pointer: &str, depth: usize) -> Result<(), ToolError> {
+    /// Fail-closed inventory of a sealed subtree (see [`SEALED_KEYS`]): a path-like string
+    /// (absolute or relative, see [`is_path_like_text`]) is refused unless the normal walk will
+    /// check that exact string against the roots or expand it as an evidence reference, since
+    /// the key may otherwise name a path nothing checks. In particular an exemption for the
+    /// tool's own input does not settle a key inside the subtree: a relative `save_as`,
+    /// `target` or archive `file`, a bare-name lookup, a [`NOT_PATHS`] key, a project-confined
+    /// `build_*` path and an inline-script `source` nested in record data are all refused when
+    /// path-like, as is a non-id string under an evidence-reference key (the walk leaves those
+    /// to the tool). [`Sealed::Root`] marks the sealed key's own value: a direct `source` string there
+    /// is the tool's own input, checked or exempted as such by the normal walk. [`Sealed::Skipped`]
+    /// marks a subtree the normal walk skips whole (a nested inline `source`), where no key
+    /// inside it is checked at all. Every value counts against the same depth and node budget
+    /// as the normal walk, so a deep or wide sealed subtree is refused, never partly checked.
+    fn sealed(&mut self, tool: &str, key: &str, value: &Value, pointer: &str, depth: usize, context: Sealed) -> Result<(), ToolError> {
         self.tick(depth)?;
         match value {
             Value::String(text) => {
-                if is_absolute_text(text) && !is_settled(tool, key) {
+                if !is_path_like_text(text) || (context == Sealed::Root && key == "source") {
+                    return Ok(());
+                }
+                if context == Sealed::Skipped
+                    || is_evidence_ref_key(key)
+                    || NOT_PATHS.contains(&(tool, key))
+                    || !is_path_key(tool, key)
+                    || PROJECT_CONFINED_PREFIXES.iter().any(|p| tool.starts_with(p))
+                    || self.relative_is_elsewhere(tool, key, text)
+                {
                     return Err(unsettled(pointer));
                 }
                 Ok(())
             }
             Value::Array(items) => {
                 for (i, item) in items.iter().enumerate() {
-                    self.sealed(tool, key, item, &format!("{pointer}/{i}"), depth + 1)?;
+                    self.sealed(
+                        tool,
+                        key,
+                        item,
+                        &format!("{pointer}/{i}"),
+                        depth + 1,
+                        if context == Sealed::Skipped { Sealed::Skipped } else { Sealed::Nested },
+                    )?;
                 }
                 Ok(())
             }
             Value::Object(map) => {
                 for (child_key, child) in map {
-                    self.sealed(tool, child_key, child, &format!("{pointer}/{}", escape(child_key)), depth + 1)?;
+                    // A `source` nested inside the subtree with an inline sibling is record
+                    // data, not the tool's script input, but the normal walk skips it whole
+                    // as if it were; inventory it as skipped so nothing inside it passes.
+                    let child_context =
+                        if context == Sealed::Skipped || (child_key == "source" && is_inline_script(tool, map)) { Sealed::Skipped } else { Sealed::Nested };
+                    self.sealed(tool, child_key, child, &format!("{pointer}/{}", escape(child_key)), depth + 1, child_context)?;
                 }
                 Ok(())
             }
@@ -738,14 +787,55 @@ fn escape(key: &str) -> String {
     key.replace('~', "~0").replace('/', "~1")
 }
 
-/// Whether `key` under `tool` is settled for the fail-closed inventory: a path key the walk checks,
-/// a key the tables exempt by name (`NOT_PATHS`), an evidence reference, or a structured key whose
-/// values the walk resolves.
-fn is_settled(tool: &str, key: &str) -> bool {
-    is_path_key(tool, key) || NOT_PATHS.contains(&(tool, key)) || is_evidence_ref_key(key) || STRUCTURED_KEYS.contains(&key)
+/// Whether `text` looks like a file path, absolute or relative: an absolute spelling (see
+/// [`is_absolute_text`]), a root-relative (`\windows\win.ini`) or drive-relative (`C:secret`)
+/// spelling, a home spelling (`~`, `~/secret`, `~user/secret`, `$HOME/secret`,
+/// `%USERPROFILE%\secret`), `.` or `..` alone, a `file:` address, or any string with a path
+/// separator in it (`../secret`, `./secret`, `folder/secret`, `folder\secret`). A web or other
+/// scheme address (`https://…`, `evidence://…`) is not a file path. A bare word with no
+/// separator (a label, a hash, a display name such as `app.apk`) is not path-like by this test:
+/// it cannot be told from free text, and the inventory does not refuse free text.
+fn is_path_like_text(text: &str) -> bool {
+    let text = text.trim();
+    if text.is_empty() {
+        return false;
+    }
+    if is_absolute_text(text) || text.starts_with('\\') || matches!(text, "." | ".." | "~") {
+        return true;
+    }
+    let bytes = text.as_bytes();
+    if bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' {
+        // `C:secret` and `C:` are drive-relative paths; a longer scheme is an address, and
+        // only a `file:` address names a file.
+        return true;
+    }
+    if let Some((scheme, _)) = text.split_once("://")
+        && scheme.len() > 1
+        && scheme.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'-' | b'.'))
+        && scheme.bytes().next().is_some_and(|b| b.is_ascii_alphabetic())
+    {
+        // Only an address with an authority is exempt: `ab:../secret` is a relative path
+        // spelling, not an address, and a `file:` address names a file.
+        return scheme.eq_ignore_ascii_case("file");
+    }
+    if text.to_ascii_lowercase().starts_with("file:") {
+        return true;
+    }
+    if text.starts_with('~') && (text.contains(['/', '\\']) || text[1..].bytes().next().is_some_and(|b| b.is_ascii_alphabetic())) {
+        return true;
+    }
+    // A bare environment-variable spelling of a folder (`$HOME`, `${HOME}`, `%APPDATA%`).
+    let env = text.strip_prefix('$').map(|rest| rest.trim_start_matches('{').trim_end_matches('}'));
+    if env.is_some_and(|name| !name.is_empty() && name.bytes().all(|b| b.is_ascii_uppercase() || b == b'_')) {
+        return true;
+    }
+    if text.len() > 2 && text.starts_with('%') && text.ends_with('%') && text[1..text.len() - 1].bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_') {
+        return true;
+    }
+    text.contains('/') || text.contains('\\')
 }
 
-/// The refusal for an absolute-looking string the boundary can't place (see [`Walk::sealed`]).
+/// The refusal for a path-like string the boundary can't place (see [`Walk::sealed`]).
 fn unsettled(pointer: &str) -> ToolError {
     ToolError::new(ErrorCode::NoPermission, format!("The value at {pointer} looks like a file path under a name the boundary doesn't check, so it can't be verified against the folders this server may use."))
         .with_remediation("Give the path under the key the tool takes it by, or remove it.")

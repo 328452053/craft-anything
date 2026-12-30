@@ -1951,3 +1951,179 @@ fn a_sealed_result_stays_inside_the_budget() {
     let shallow = json!({"record": {"result": {"a": {"b": {"c": ["text", "more text"]}}}}});
     assert!(automation::check_arguments(&roots, Some(import), &shallow, None).is_ok(), "a shallow result with harmless strings");
 }
+
+/// Fail-closed inventory, relative spellings: a relative path-like string under a key the tables
+/// don't settle, inside `subject`, `result` or a `source` object, is refused like an absolute
+/// one, since a tool that later opens it resolves it somewhere the roots never checked. Free
+/// text, a hash, a display name and a web address are not paths and stay allowed.
+#[test]
+fn an_unsettled_relative_string_in_a_records_subject_or_result_is_refused() {
+    let (_dir, read, write, _outside) = root_layout();
+    let engine = Arc::new(Engine::new(craft_anything_engine::testing::session()));
+    let import = engine.registry().get("core_evidence_import").expect("the tool exists");
+    let roots = AutomationRoots::new(std::slice::from_ref(&read), &write).unwrap();
+    let relative = [
+        "../secret",
+        "..\\secret",
+        "./secret",
+        "folder/secret",
+        "folder\\secret",
+        "a/../../secret",
+        "~/secret",
+        "~user/secret",
+        "\\windows\\win.ini",
+        "C:secret",
+        "..",
+        "file:///etc/shadow",
+        "file:secret",
+        "ab:../secret",
+        "$HOME",
+        "%APPDATA%",
+        "~user",
+        " ../secret ",
+    ];
+    for text in relative {
+        for args in [
+            json!({"record": {"result": {"blob": text}}}),
+            json!({"record": {"subject": {"kind": "native", "location": text}}}),
+            json!({"source": {"blob": text}}),
+            json!({"record": {"result": {"nested": [{"deep": text}]}}}),
+        ] {
+            let err = automation::check_arguments(&roots, Some(import), &args, None).expect_err(&format!("refused: {args}"));
+            assert_eq!(err.details.as_ref().and_then(|d| d["reason"].as_str()), Some("unsettled_path_input"), "{args}");
+        }
+    }
+    let allowed = [
+        json!({"record": {"result": {"label": "relative text", "count": 3}}}),
+        json!({"record": {"subject": {"kind": "native", "name": "app.apk", "sha256": "ab".repeat(32)}}}),
+        json!({"record": {"result": {"homepage": "https://example.com/app", "language": "RISCV:LE:64:RV64GC"}}}),
+        json!({"record": {"result": {"path": read.join("note.bin")}}}),
+    ];
+    for args in allowed {
+        assert!(automation::check_arguments(&roots, Some(import), &args, None).is_ok(), "{args}");
+    }
+}
+
+/// An exemption for a tool's own input does not settle the same key inside a sealed subtree,
+/// where it is record data: a relative `save_as`, rebuild `target` or archive `file`, a phone
+/// `device_path`, a project-confined `build_*` path and a non-id under an evidence-reference
+/// key are refused when path-like inside `result`, while each exemption still works for the
+/// tool's own top-level input.
+#[test]
+fn an_exemption_for_a_tools_own_input_does_not_settle_a_sealed_subtree() {
+    let (_dir, read, write, _outside) = root_layout();
+    let engine = Arc::new(Engine::new(craft_anything_engine::testing::session()));
+    let registry = engine.registry();
+    let roots = AutomationRoots::new(std::slice::from_ref(&read), &write).unwrap();
+    let check =
+        |tool: &str, args: Value| automation::check_arguments(&roots, Some(registry.get(tool).unwrap_or_else(|| panic!("{tool} is a tool"))), &args, None);
+
+    assert!(check("assets_image_generate", json!({"save_as": "Assets/sky.png"})).is_ok(), "the tool's own save_as");
+    assert!(check("assets_image_generate", json!({"record": {"result": {"save_as": "../sky.png"}}})).is_err(), "a save_as inside a result");
+
+    let import = registry.get("core_evidence_import").expect("the tool exists");
+    let mut rebuild = *import;
+    rebuild.id = "rebuild_start";
+    assert!(automation::check_arguments(&roots, Some(&rebuild), &json!({"target": "https://example.com/app"}), None).is_ok(), "the tool's own target");
+    assert!(
+        automation::check_arguments(&roots, Some(&rebuild), &json!({"record": {"result": {"target": "../app"}}}), None).is_err(),
+        "a target inside a result"
+    );
+
+    assert!(check("game_archives_list", json!({"path": read.join("a.zip"), "file": "folder/member.bin"})).is_ok(), "the tool's own archive member");
+    assert!(check("game_archives_list", json!({"record": {"result": {"file": "../member.bin"}}})).is_err(), "an archive file inside a result");
+
+    assert!(check("adb_folder_list", json!({"device_path": "/sdcard/Download"})).is_ok(), "the tool's own device path");
+    assert!(check("adb_folder_list", json!({"record": {"result": {"device_path": "/sdcard/secret"}}})).is_err(), "a device path inside a result");
+    assert!(check("adb_folder_list", json!({"record": {"result": {"device_path": "../secret"}}})).is_err(), "a relative device path inside a result");
+
+    assert!(check("build_file_read", json!({"path": "src/main.rs"})).is_ok(), "the tool's own project path");
+    assert!(check("build_file_read", json!({"record": {"result": {"path": "src/main.rs"}}})).is_err(), "a project path inside a result");
+
+    let id = format!("ev_{}", "8".repeat(64));
+    assert!(check("core_evidence_import", json!({"record": {"result": {"evidence_id": id}}})).is_ok(), "an evidence id inside a result");
+    assert!(check("core_evidence_import", json!({"record": {"result": {"evidence_id": "../secret"}}})).is_err(), "a path under an evidence-reference key");
+    assert!(check("core_evidence_import", json!({"record": {"result": {"evidence_ids": ["../secret"]}}})).is_err(), "a path in an evidence-reference list");
+}
+
+/// The inline-script exemption belongs to the tool's own `source` string: script text with
+/// path-like strings in it is still accepted there (live and recorded), but a `source` nested
+/// inside a sealed subtree with an inline sibling is record data the walk would otherwise skip
+/// whole, and a non-string `source` is not script text at all. Both are inventoried.
+#[test]
+fn an_inline_source_exemption_does_not_seal_record_data() {
+    let (_dir, read, write, _outside) = root_layout();
+    let engine = Arc::new(Engine::new(craft_anything_engine::testing::session()));
+    let registry = engine.registry();
+    let roots = AutomationRoots::new(std::slice::from_ref(&read), &write).unwrap();
+    let frida = registry.get("frida_script_run").expect("the tool exists");
+    let script = json!({"source": "fetch('../secret'); /* folder/secret */", "source_kind": "inline"});
+    assert!(automation::check_arguments(&roots, Some(frida), &script, None).is_ok(), "the tool's own inline script");
+    let nested = json!({"record": {"result": {"source": "../secret.js", "source_kind": "inline"}}});
+    assert!(automation::check_arguments(&roots, Some(frida), &nested, None).is_err(), "an inline source inside a result");
+    let nested_object = json!({"record": {"result": {"source": {"path": "../secret"}, "source_kind": "inline"}}});
+    assert!(automation::check_arguments(&roots, Some(frida), &nested_object, None).is_err(), "a settled key inside a nested inline source");
+    let not_a_script = json!({"source": {"blob": "../secret"}, "source_kind": "inline"});
+    assert!(automation::check_arguments(&roots, Some(frida), &not_a_script, None).is_err(), "a non-string source is not script text");
+
+    let show = registry.get("core_evidence_show").expect("the tool exists");
+    let id = format!("ev_{}", "9".repeat(64));
+    let saved = json!({"evidence_id": id});
+    let recorded_script = |_: &str| Some(("frida_script_run".to_string(), json!({"source_kind": "inline", "source": "fetch('../secret')"}), Vec::new()));
+    assert!(automation::check_arguments(&roots, Some(show), &saved, Some(&recorded_script)).is_ok(), "a recorded inline script");
+    let recorded_nested = |_: &str| Some(("frida_script_run".to_string(), json!({"result": {"source": "../secret.js", "source_kind": "inline"}}), Vec::new()));
+    assert!(automation::check_arguments(&roots, Some(show), &saved, Some(&recorded_nested)).is_err(), "a recorded inline source inside a result");
+    let recorded_object = |_: &str| Some(("frida_script_run".to_string(), json!({"source_kind": "inline", "source": {"blob": "../secret"}}), Vec::new()));
+    assert!(automation::check_arguments(&roots, Some(show), &saved, Some(&recorded_object)).is_err(), "a recorded non-string source");
+}
+
+/// The relative fail-closed inventory applies to recorded parameters too, in `subject`,
+/// `result` and a `source` object, not only to the live call.
+#[test]
+fn an_unsettled_relative_string_in_recorded_parameters_is_refused() {
+    let (_dir, read, write, _outside) = root_layout();
+    let engine = Arc::new(Engine::new(craft_anything_engine::testing::session()));
+    let show = engine.registry().get("core_evidence_show").expect("the tool exists");
+    let roots = AutomationRoots::new(std::slice::from_ref(&read), &write).unwrap();
+    let id = format!("ev_{}", "a".repeat(64));
+    let saved = json!({"evidence_id": id});
+    for params in [
+        json!({"result": {"blob": "../secret"}}),
+        json!({"subject": {"kind": "native", "location": "folder/secret"}}),
+        json!({"source": {"blob": "../secret"}}),
+        json!({"result": {"save_as": "../secret"}}),
+    ] {
+        let recorded = |_: &str| Some(("core_archives_compare".to_string(), params.clone(), Vec::new()));
+        assert!(automation::check_arguments(&roots, Some(show), &saved, Some(&recorded)).is_err(), "recorded {params}");
+    }
+    let clean = |_: &str| Some(("core_archives_compare".to_string(), json!({"result": {"label": "relative text"}}), Vec::new()));
+    assert!(automation::check_arguments(&roots, Some(show), &saved, Some(&clean)).is_ok(), "a clean recorded result");
+}
+
+/// The depth and node budget bind the sealed walk wherever it runs: a `source` object and a
+/// recorded `result` past either limit are refused rather than partly checked.
+#[test]
+fn a_sealed_source_and_recorded_result_stay_inside_the_budget() {
+    let (_dir, read, write, _outside) = root_layout();
+    let engine = Arc::new(Engine::new(craft_anything_engine::testing::session()));
+    let registry = engine.registry();
+    let roots = AutomationRoots::new(std::slice::from_ref(&read), &write).unwrap();
+    let import = registry.get("core_evidence_import").expect("the tool exists");
+    let mut deep = json!("harmless text");
+    for _ in 0..40 {
+        deep = json!({"x": deep});
+    }
+    assert!(automation::check_arguments(&roots, Some(import), &json!({"source": deep.clone()}), None).is_err(), "a source nested past the depth limit");
+    assert!(
+        automation::check_arguments(&roots, Some(import), &json!({"record": {"subject": deep.clone()}}), None).is_err(),
+        "a subject nested past the depth limit"
+    );
+    let wide = json!({"source": {"strings": vec!["text"; 10_001]}});
+    assert!(automation::check_arguments(&roots, Some(import), &wide, None).is_err(), "a source with more values than the node budget");
+    let show = registry.get("core_evidence_show").expect("the tool exists");
+    let id = format!("ev_{}", "b".repeat(64));
+    let recorded = |_: &str| Some(("core_archives_compare".to_string(), json!({"result": deep.clone()}), Vec::new()));
+    assert!(automation::check_arguments(&roots, Some(show), &json!({"evidence_id": id}), Some(&recorded)).is_err(), "a recorded result past the depth limit");
+    let shallow = json!({"source": {"label": "text"}});
+    assert!(automation::check_arguments(&roots, Some(import), &shallow, None).is_ok(), "a shallow source with harmless strings");
+}
