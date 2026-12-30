@@ -27,12 +27,18 @@
       "description": "One step of the core loop.",
       "type": "object",
       "properties": {
+        "applicable": {
+          "description": "False when the original has no such step (a non-game program has no player to move and\nno on-screen information): the step is left out of the verdict and the claims, and\n`passed` is ignored. A report without the field reads as true.",
+          "type": "boolean",
+          "default": true
+        },
         "detail": {
-          "description": "What was measured (\"walked 3.1 m forward\").",
+          "description": "What was measured (\"walked 3.1 m forward\"), or for a step that doesn't apply, why.",
           "type": "string",
           "default": ""
         },
         "passed": {
+          "description": "Whether the step works. Not meaningful when `applicable` is false.",
           "type": "boolean"
         },
         "step": {

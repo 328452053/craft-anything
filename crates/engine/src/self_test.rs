@@ -27,10 +27,20 @@ fn version() -> u32 {
 pub struct SelfTestStep {
     /// "move", "act" or "hud" (any case).
     pub step: String,
+    /// Whether the step works. Not meaningful when `applicable` is false.
     pub passed: bool,
-    /// What was measured ("walked 3.1 m forward").
+    /// What was measured ("walked 3.1 m forward"), or for a step that doesn't apply, why.
     #[serde(default)]
     pub detail: String,
+    /// False when the original has no such step (a non-game program has no player to move and
+    /// no on-screen information): the step is left out of the verdict and the claims, and
+    /// `passed` is ignored. A report without the field reads as true.
+    #[serde(default = "applicable")]
+    pub applicable: bool,
+}
+
+fn applicable() -> bool {
+    true
 }
 
 /// The JSON Schema of the report as published in `docs/schemas/self-test.schema.json`.
@@ -49,5 +59,13 @@ mod tests {
         assert!(schema.contains("\"steps\"") && schema.contains("\"passed\""), "{schema}");
         let r: SelfTestReport = serde_json::from_str(r#"{"steps": [{"step": "move", "passed": true}]}"#).unwrap();
         assert_eq!((r.version, r.steps[0].detail.as_str()), (SELF_TEST_VERSION, ""), "no version means 1, no detail means empty");
+    }
+
+    #[test]
+    fn an_old_report_has_every_step_applicable() {
+        let old: SelfTestReport = serde_json::from_str(r#"{"steps": [{"step": "move", "passed": false}]}"#).unwrap();
+        assert!(old.steps[0].applicable, "a step without the field applies");
+        let na: SelfTestReport = serde_json::from_str(r#"{"steps": [{"step": "move", "passed": false, "applicable": false}]}"#).unwrap();
+        assert!(!na.steps[0].applicable, "a step marked not applicable reads so");
     }
 }
