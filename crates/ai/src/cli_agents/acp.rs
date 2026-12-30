@@ -17,9 +17,8 @@ use serde_json::{Value, json};
 use std::collections::{HashMap, VecDeque};
 use std::io::Write;
 use std::path::PathBuf;
-use std::process::ChildStdin;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::mpsc::{Receiver, Sender};
+use std::sync::mpsc::{Receiver, Sender, SyncSender};
 use std::sync::{Arc, PoisonError};
 use std::time::{Duration, Instant};
 
@@ -71,6 +70,16 @@ pub fn model_args(agent: &str, model: Option<&str>) -> Vec<String> {
 
 /// The ACP version we speak.
 const PROTOCOL_VERSION: u64 = 1;
+
+/// How long a stopped prompt has to answer `session/cancel` before its process is ended. Long
+/// enough for an agent to wind down the tool call it is in the middle of; short enough that Stop
+/// never leaves the chat waiting on an agent that has stopped listening.
+const CANCEL_GRACE: Duration = Duration::from_secs(10);
+
+/// Lines waiting to be written to the agent. Writing runs on its own thread (see [`write_input`]),
+/// so a full queue means the agent has stopped reading its input: the transport is treated as lost
+/// rather than letting lines pile up without bound.
+const INPUT_QUEUE_CAPACITY: usize = 128;
 
 /// The arguments that start `agent` in ACP mode, if it has one.
 pub fn acp_args(agent: &str) -> Option<&'static [&'static str]> {
@@ -208,6 +217,10 @@ pub struct AcpCore {
     /// The agent's thought so far, which arrives in pieces: each whole line is said as one status,
     /// and the rest when anything else comes from the agent ([`AcpCore::think`]).
     thought: String,
+    /// Set once `session/cancel` has gone out for the active prompt ([`AcpCore::cancel`]): the
+    /// time after which an agent that still hasn't answered is ended. A second stop doesn't send
+    /// the cancellation again.
+    cancel_deadline: Option<Instant>,
 }
 
 /// A thought this long with no line break is said as it is, so one never waits without end.
@@ -244,6 +257,7 @@ impl AcpCore {
             can_load: false,
             lost: false,
             thought: String::new(),
+            cancel_deadline: None,
         }
     }
 
@@ -424,7 +438,17 @@ impl AcpCore {
 
     fn fail(&mut self, message: String, remediation: Option<String>) -> Vec<Out> {
         self.queued.clear();
+        self.cancel_deadline = None;
         vec![Out::Event(AgentEvent::Error { message, remediation, log: None }), self.turn_done(), Out::TurnEnded]
+    }
+
+    /// A turn the agent didn't complete fails. The typed failure is `Unknown`, which is never
+    /// retried: a refusal or a length limit comes back the same way on a retry, and the rebuild's
+    /// retry path would send a continuation (`Transient`/`RateLimited` only). Failing the message
+    /// clears its queue, as every other failed turn does.
+    fn incomplete(&mut self, message: String, remediation: &str) -> Vec<Out> {
+        self.failure = Some(TurnFailure::new(FailureKind::Unknown));
+        self.fail(message, Some(remediation.into()))
     }
 
     fn turn_done(&self) -> Out {
@@ -541,18 +565,34 @@ impl AcpCore {
                 self.advance_config()
             }
             Pending::Prompt => {
-                let mut out = Vec::new();
+                // The agent answered, so no cancellation is left waiting on it.
+                self.cancel_deadline = None;
+                let agent = self.agent_name.clone();
                 match result.get("stopReason").and_then(Value::as_str) {
-                    Some("cancelled") => out.push(Out::Event(AgentEvent::Status { text: "Stopped.".into() })),
-                    Some("max_tokens" | "max_turn_requests") => {
-                        out.push(Out::Event(AgentEvent::Status { text: format!("{} stopped at its length limit.", self.agent_name) }))
+                    Some("end_turn") => {
+                        let mut out = vec![self.turn_done(), Out::TurnEnded];
+                        out.extend(self.flush());
+                        out
                     }
-                    Some("refusal") => out.push(Out::Event(AgentEvent::Status { text: format!("{} declined to continue.", self.agent_name) })),
-                    _ => {}
+                    // The person stopped it: that is not a failure of the work, so there is no
+                    // error and no typed failure (which would retry it).
+                    Some("cancelled") => {
+                        let mut out = vec![Out::Event(AgentEvent::Status { text: "Stopped.".into() }), self.turn_done(), Out::TurnEnded];
+                        out.extend(self.flush());
+                        out
+                    }
+                    Some("refusal") => self.incomplete(format!("{agent} declined to continue this message."), "Rephrase the request, or send it again."),
+                    // The turn ran out of room: whatever it had done may be unfinished.
+                    Some("max_tokens" | "max_turn_requests") => self.incomplete(
+                        format!("{agent} stopped at its length limit, so the work may be unfinished."),
+                        "Ask it to continue, or send a shorter request.",
+                    ),
+                    // A stop reason we don't know (or none) is a protocol failure, not a finished turn.
+                    _ => self.incomplete(
+                        format!("{agent} ended the turn without saying it had finished."),
+                        "Send the message again. If it keeps happening, run the agent in a terminal to check it.",
+                    ),
                 }
-                out.extend([self.turn_done(), Out::TurnEnded]);
-                out.extend(self.flush());
-                out
             }
         }
     }
@@ -612,11 +652,61 @@ impl AcpCore {
             self.asks.drain().map(|(_, (id, _))| Out::Send(json!({"jsonrpc": "2.0", "id": id, "result": {"outcome": {"outcome": "cancelled"}}}).to_string())),
         );
         if let Some(sid) = self.session.clone().filter(|_| self.pending.values().any(|p| *p == Pending::Prompt)) {
-            out.push(Out::Send(json!({"jsonrpc": "2.0", "method": "session/cancel", "params": {"sessionId": sid}}).to_string()));
+            // Sent once. A stop pressed again waits on the same grace period rather than asking again.
+            if self.cancel_deadline.is_none() {
+                out.push(Out::Send(json!({"jsonrpc": "2.0", "method": "session/cancel", "params": {"sessionId": sid}}).to_string()));
+                self.cancel_deadline = Some(Instant::now() + CANCEL_GRACE);
+            }
         }
         if waiting {
             out.extend([self.turn_done(), Out::TurnEnded]);
         }
+        out
+    }
+
+    /// The message in progress is over for the agent's side: its queued follow-ups, its open
+    /// permission requests and the answers it still owes are all dropped. Used once a turn is
+    /// settled without the agent's own answer, so nothing it sends later can settle it again.
+    fn abandon_message(&mut self) {
+        self.queued.clear();
+        self.asks.clear();
+        self.pending.clear();
+        self.cancel_deadline = None;
+    }
+
+    /// A stopped message the agent didn't answer within [`CANCEL_GRACE`]: `now` is at or past the
+    /// deadline. Its turn is settled with a status (the person stopped it, so it is not a failure
+    /// and carries no typed failure to retry). `None` before the deadline, or when no cancellation
+    /// is waiting, so a settled message can't be settled twice.
+    pub fn cancel_timed_out(&mut self, now: Instant) -> Option<Vec<Out>> {
+        if !self.cancel_deadline.is_some_and(|deadline| now >= deadline) {
+            return None;
+        }
+        self.abandon_message();
+        Some(vec![
+            Out::Event(AgentEvent::Status { text: format!("Stopped. {} didn't answer the stop request in time, so its process was ended.", self.agent_name) }),
+            self.turn_done(),
+            Out::TurnEnded,
+        ])
+    }
+
+    /// The agent's input is gone (a write to it failed): the message in progress fails. It is
+    /// never marked retryable: the failed write may have been the message itself, so an automatic
+    /// retry continuing the saved session could carry on the previous request instead of
+    /// delivering this one. The person sending it again delivers it whole.
+    pub fn transport_lost(&mut self) -> Vec<Out> {
+        let mut out = self.end_thought();
+        self.failure = Some(TurnFailure::new(FailureKind::Unknown));
+        self.abandon_message();
+        out.extend([
+            Out::Event(AgentEvent::Error {
+                message: format!("{} stopped taking messages.", self.agent_name),
+                remediation: Some("Send the message again. If it keeps happening, run the agent in a terminal to check it.".into()),
+                log: None,
+            }),
+            self.turn_done(),
+            Out::TurnEnded,
+        ]);
         out
     }
 
@@ -674,9 +764,20 @@ fn finished(u: &Value, id: &str, tool: String) -> Option<AgentEvent> {
 /// The running agent and its protocol state, shared with the output reader.
 struct Shared {
     core: AcpCore,
-    stdin: Option<ChildStdin>,
+    /// Lines for the agent, written by the process's input thread ([`write_input`]). Queueing a
+    /// line never blocks, so the protocol-state lock is never held across a write an agent that
+    /// has stopped reading its input could stall forever — `poll` can always take the lock, check
+    /// the cancellation deadline and end the process.
+    input: Option<SyncSender<String>>,
     stderr: VecDeque<String>,
     approver: Option<Approver>,
+    /// A write to the agent failed. Its message was settled then, and nothing more goes out or is
+    /// said for this process: the next send starts a new one ([`AcpConversation::send_prompt`]).
+    broken: bool,
+    /// Which process this state belongs to. A replaced process's output callbacks and approval
+    /// threads carry its generation and are ignored once a newer process is installed, so a late
+    /// line from the old agent can't answer the new one's requests (ids restart each process).
+    generation: u64,
 }
 
 type SharedRef = Arc<Mutex<Option<Shared>>>;
@@ -686,11 +787,18 @@ impl Shared {
     /// person) so the agent's output keeps being read.
     fn apply(&mut self, outs: Vec<Out>, shared: &SharedRef, tx: &Sender<AgentEvent>, busy: &Arc<AtomicBool>) {
         for o in outs {
+            if self.broken {
+                return;
+            }
             match o {
                 Out::Send(line) => {
-                    let ok = self.stdin.as_mut().is_some_and(|s| s.write_all(format!("{line}\n").as_bytes()).and_then(|_| s.flush()).is_ok());
-                    if !ok {
-                        self.stdin = None;
+                    // Queued for the input thread, never written here: this runs under the
+                    // protocol-state lock, and a blocking write would keep `poll` from ever
+                    // reaching the cancellation deadline. A queue that is full (the agent has
+                    // stopped reading) or gone is a lost transport, settled like a failed write.
+                    let queued = self.input.as_ref().is_some_and(|input| input.try_send(line).is_ok());
+                    if !queued {
+                        self.lose_transport(tx, busy);
                     }
                 }
                 Out::Event(e) => {
@@ -698,11 +806,12 @@ impl Shared {
                 }
                 Out::TurnEnded => busy.store(false, Ordering::SeqCst),
                 Out::Decide { call_id, tool, input } => {
-                    let (sh, tx2, busy2, approver, id) = (shared.clone(), tx.clone(), busy.clone(), self.approver.clone(), call_id.clone());
+                    let (sh, tx2, busy2, approver, id, generation) =
+                        (shared.clone(), tx.clone(), busy.clone(), self.approver.clone(), call_id.clone(), self.generation);
                     let spawned = std::thread::Builder::new().name("acp-approval".into()).spawn(move || {
                         let allow = approver.is_some_and(|a| a(&tool, &input));
                         let mut g = sh.lock().unwrap_or_else(PoisonError::into_inner);
-                        if let Some(s) = g.as_mut() {
+                        if let Some(s) = g.as_mut().filter(|s| s.generation == generation) {
                             let outs = s.core.answer(&id, allow);
                             s.apply(outs, &sh, &tx2, &busy2);
                         }
@@ -714,6 +823,42 @@ impl Shared {
                     }
                 }
             }
+        }
+    }
+
+    /// A write to the agent failed, so it can't take this message any more. The message is settled
+    /// here, once: an error and its turn's end, with the turn no longer busy before `TurnDone` is
+    /// sent (whoever reads it may send the next message at once). Nothing is settled when no turn is
+    /// running, since there is then no `TurnDone` to send.
+    fn lose_transport(&mut self, tx: &Sender<AgentEvent>, busy: &Arc<AtomicBool>) {
+        self.broken = true;
+        self.input = None;
+        if !busy.load(Ordering::SeqCst) {
+            return;
+        }
+        let outs = self.core.transport_lost();
+        busy.store(false, Ordering::SeqCst);
+        for o in outs {
+            if let Out::Event(e) = o {
+                let _ = tx.send(e);
+            }
+        }
+    }
+}
+
+/// Write queued lines to the agent's input, in order, on this process's own thread. A write may
+/// block for as long as the agent refuses to read; that must never hold the protocol-state lock,
+/// or `poll` could not check the cancellation deadline and end the process. A failed write loses
+/// the transport — unless this process has already been replaced or cleared, in which case its
+/// failure settles nothing: the turn it belonged to has already ended another way.
+fn write_input(mut stdin: impl Write, lines: Receiver<String>, shared: SharedRef, tx: Sender<AgentEvent>, busy: Arc<AtomicBool>, generation: u64) {
+    while let Ok(line) = lines.recv() {
+        if stdin.write_all(format!("{line}\n").as_bytes()).and_then(|_| stdin.flush()).is_err() {
+            let mut g = shared.lock().unwrap_or_else(PoisonError::into_inner);
+            if let Some(s) = g.as_mut().filter(|s| s.generation == generation) {
+                s.lose_transport(&tx, &busy);
+            }
+            return;
         }
     }
 }
@@ -751,6 +896,8 @@ pub struct AcpConversation {
     auth: Option<(String, String)>,
     /// The run is in Deep mode; otherwise our CLI the agent runs stays in Clean room.
     deep: bool,
+    /// The generation the next spawned process gets ([`Shared::generation`]).
+    next_generation: u64,
 }
 
 impl AcpConversation {
@@ -793,6 +940,15 @@ impl AcpConversation {
                         None => error,
                     });
                 }
+            }
+            // The input failed before the turn was marked busy, so no error event settled it:
+            // waiting would only run out the deadline.
+            if self.input_lost() {
+                let error = craft_anything_evidence::ToolError::unavailable(format!("{} stopped taking messages.", display_for(&self.agent)));
+                return Err(match self.adapter.sign_in_fix() {
+                    Some(fix) => error.with_remediation(fix),
+                    None => error,
+                });
             }
             if started.elapsed() >= timeout {
                 return Err(self.model_metadata_timeout());
@@ -893,6 +1049,7 @@ impl AcpConversation {
             session_config: Vec::new(),
             auth: None,
             deep: false,
+            next_generation: 0,
         }
     }
 
@@ -921,7 +1078,12 @@ impl AcpConversation {
         if self.approver.is_some() {
             core = core.deciding();
         }
-        *self.lock() = Some(Shared { core, stdin: None, stderr: VecDeque::new(), approver: self.approver.clone() });
+        self.next_generation += 1;
+        let generation = self.next_generation;
+        // The input queue exists before the process does, so a line the agent sends the moment it
+        // starts can already be answered; the queue is drained once the process is up.
+        let (input, lines) = std::sync::mpsc::sync_channel(INPUT_QUEUE_CAPACITY);
+        *self.lock() = Some(Shared { core, input: Some(input), stderr: VecDeque::new(), approver: self.approver.clone(), broken: false, generation });
         let (shared, tx, busy) = (self.shared.clone(), self.tx.clone(), self.busy.clone());
         let shared_err = self.shared.clone();
         let tx_err = tx.clone();
@@ -940,31 +1102,41 @@ impl AcpConversation {
             .stderr_cap(1 << 20)
             .on_stdout_line(move |l| {
                 let mut g = shared.lock().unwrap_or_else(PoisonError::into_inner);
-                if let Some(s) = g.as_mut() {
+                // A replaced process's late line finds a newer generation and is ignored: its
+                // request ids restart, so it could otherwise answer the new process's prompt.
+                if let Some(s) = g.as_mut().filter(|s| s.generation == generation) {
                     let outs = s.core.line(l);
                     s.apply(outs, &shared, &tx, &busy);
                 }
             })
             .on_stderr_line(move |l| {
+                let mut g = shared_err.lock().unwrap_or_else(PoisonError::into_inner);
+                // Nothing more is said for a process whose input failed and whose turn settled.
+                let Some(s) = g.as_mut().filter(|s| s.generation == generation && !s.broken) else { return };
                 if !l.trim().is_empty() {
                     let _ = tx_err.send(AgentEvent::Output { text: l.to_string() });
                 }
-                let mut g = shared_err.lock().unwrap_or_else(PoisonError::into_inner);
-                if let Some(s) = g.as_mut() {
-                    if s.stderr.len() >= 20 {
-                        s.stderr.pop_front();
-                    }
-                    s.stderr.push_back(l.to_string());
+                if s.stderr.len() >= 20 {
+                    s.stderr.pop_front();
                 }
+                s.stderr.push_back(l.to_string());
             })
             .label(name.clone())
             .remediation(format!("Install {name}, or choose its program in Settings → AI."))
             .spawn()?;
         let stdin = proc.take_stdin();
         self.proc = Some(proc);
+        // The input thread owns the pipe; without one (or without a thread to write on) the agent
+        // can't be spoken to, and the turn is settled as a lost transport instead of waiting.
+        let writing = stdin.is_some_and(|stdin| {
+            let (shared, tx, busy) = (self.shared.clone(), self.tx.clone(), self.busy.clone());
+            std::thread::Builder::new().name("acp-input".into()).spawn(move || write_input(stdin, lines, shared, tx, busy, generation)).is_ok()
+        });
         let mut g = self.lock();
-        if let Some(s) = g.as_mut() {
-            s.stdin = stdin;
+        if let Some(s) = g.as_mut().filter(|s| s.generation == generation) {
+            if !writing {
+                s.lose_transport(&self.tx, &self.busy);
+            }
             let outs = s.core.start();
             s.apply(outs, &self.shared, &self.tx, &self.busy);
         }
@@ -979,18 +1151,72 @@ impl AcpConversation {
             s.apply(outs, &self.shared, &self.tx, &self.busy);
         }
     }
-    fn send_prompt(&mut self, text: &str, retry: bool) {
-        if self.busy.swap(true, Ordering::SeqCst) {
-            let _ = self.tx.send(AgentEvent::Error {
-                message: "Still working on the last message.".into(),
-                remediation: Some("Wait for it to finish or press stop.".into()),
-                log: None,
-            });
+
+    /// Whether the running agent's input has failed, so it can't take the next message.
+    fn input_lost(&self) -> bool {
+        self.lock().as_ref().is_some_and(|s| s.broken)
+    }
+
+    /// A stopped message the agent never answered: once its grace period is over, the message is
+    /// settled here, once, and the agent's process is ended. Its state goes with it (`shared` is
+    /// cleared), so the lines it still prints find nothing to answer and can't settle a turn twice.
+    /// The session stays on as the one a later message continues.
+    fn end_unanswered_stop(&mut self, now: Instant) {
+        let mut g = self.shared.lock().unwrap_or_else(PoisonError::into_inner);
+        let Some(s) = g.as_mut() else { return };
+        // The turn may already have settled another way (the process exited during the grace
+        // period and `poll` reported it): then there is nothing left to settle a second time.
+        if !self.busy.load(Ordering::SeqCst) {
+            s.core.cancel_deadline = None;
             return;
         }
+        let Some(outs) = s.core.cancel_timed_out(now) else { return };
+        s.apply(outs, &self.shared, &self.tx, &self.busy);
+        let session = s.core.session_id();
+        *g = None;
+        drop(g);
+        if session.is_some() {
+            self.resume = session;
+        }
+        // Asked to stop, not waited on: the supervisor ends the process without blocking the poll.
+        if let Some(process) = self.proc.take() {
+            process.kill();
+        }
+    }
+    fn send_prompt(&mut self, text: &str, retry: bool) {
+        // The busy swap and the running check happen under the protocol-state lock, so losing the
+        // old process's input can't slip between them: a failure before this point settles nothing
+        // (no turn was running) and the replacement below takes the message; a failure after it
+        // settles this message, and the queue step at the end then skips it. Without the lock, a
+        // failure in the gap would settle the message and the replacement would still run it.
+        let running = {
+            let mut g = self.shared.lock().unwrap_or_else(PoisonError::into_inner);
+            if self.busy.swap(true, Ordering::SeqCst) {
+                let _ = self.tx.send(AgentEvent::Error {
+                    message: "Still working on the last message.".into(),
+                    remediation: Some("Wait for it to finish or press stop.".into()),
+                    log: None,
+                });
+                return;
+            }
+            let running = self.proc.as_mut().is_some_and(|p| !p.is_finished()) && !g.as_ref().is_some_and(|s| s.broken);
+            if !running {
+                // The old process's state goes now, before its replacement exists: its late output
+                // or input failure then finds nothing to settle, and can't end this message while
+                // the replacement is starting. The session it held stays the one to continue.
+                if let Some(session) = g.as_ref().and_then(|s| s.core.session_id()) {
+                    self.resume = Some(session);
+                }
+                *g = None;
+            }
+            running
+        };
         self.failure = None;
-        let running = self.proc.as_mut().is_some_and(|p| !p.is_finished());
         if !running {
+            // A process still up whose input is gone is ended before its replacement starts.
+            if let Some(old) = self.proc.take() {
+                old.kill();
+            }
             let _ = self.tx.send(AgentEvent::Status { text: format!("Starting {}…", display_for(&self.agent)) });
             if let Err(e) = self.spawn() {
                 self.busy.store(false, Ordering::SeqCst);
@@ -1006,10 +1232,22 @@ impl AcpConversation {
                 });
                 return;
             }
+            // Startup itself settled the turn (its first write failed): the error and TurnDone
+            // already went out, and queuing the prompt would clear the typed failure and wait on
+            // a process that can't take it.
+            if self.input_lost() {
+                return;
+            }
         }
         let text = format!("{}{text}", self.preamble);
         let continuation = retry.then(|| format!("{}{}", self.preamble, crate::failure::CONTINUE_TURN));
-        self.with_core(|c| c.queue_prompt(&text, continuation));
+        // Queued under the same lock that checks the input: a write failing in between settles
+        // the turn, and queuing after it would clear the typed failure it recorded.
+        let mut g = self.lock();
+        if let Some(s) = g.as_mut().filter(|s| !s.broken) {
+            let outs = s.core.queue_prompt(&text, continuation);
+            s.apply(outs, &self.shared, &self.tx, &self.busy);
+        }
     }
 }
 
@@ -1037,10 +1275,15 @@ impl Conversation for AcpConversation {
     }
 
     fn poll(&mut self) -> Vec<AgentEvent> {
+        self.end_unanswered_stop(Instant::now());
         let mut events: Vec<AgentEvent> = self.rx.try_iter().collect();
         // An agent that exits mid-message would otherwise leave the conversation busy forever.
         if self.busy.load(Ordering::SeqCst) && self.proc.as_mut().is_some_and(RunningProcess::is_finished) {
             self.busy.store(false, Ordering::SeqCst);
+            // This settlement is the turn's end, even if a cancellation grace period was running.
+            if let Some(s) = self.lock().as_mut() {
+                s.core.cancel_deadline = None;
+            }
             let ready = self.lock().as_ref().is_some_and(|s| s.core.ready);
             self.failure = Some(TurnFailure::new(if ready { FailureKind::Transient } else { FailureKind::Unknown }));
             let tail = self.lock().as_ref().map(|s| s.stderr.iter().cloned().collect::<Vec<_>>().join("\n")).unwrap_or_default();
@@ -1782,5 +2025,281 @@ printf '{"jsonrpc":"2.0","id":%s,"result":{"stopReason":"end_turn"}}\n' "$prompt
         let out = sent(&c.cancel());
         assert!(out.iter().any(|m| m["id"] == 5 && m["result"]["outcome"]["outcome"] == "cancelled"));
         assert!(out.iter().any(|m| m["method"] == "session/cancel" && m["params"]["sessionId"] == "s"));
+    }
+
+    /// A core whose message has gone out: the session is ready and the prompt (request 3) waits
+    /// for its answer.
+    fn prompting() -> AcpCore {
+        let mut c = core(None);
+        c.start();
+        c.prompt("Build it.");
+        c.line(r#"{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":1}}"#);
+        c.line(r#"{"jsonrpc":"2.0","id":2,"result":{"sessionId":"s-1"}}"#);
+        c
+    }
+
+    fn prompt_ends(c: &mut AcpCore, reason: &str) -> Vec<Out> {
+        c.line(&format!(r#"{{"jsonrpc":"2.0","id":3,"result":{{"stopReason":"{reason}"}}}}"#))
+    }
+
+    /// The refusal keeps the text the agent had already written, and ends the turn as a failure
+    /// that isn't retried: a retry gets the same refusal.
+    #[test]
+    fn a_refused_message_keeps_its_partial_text_and_fails_without_a_retry() {
+        let mut c = prompting();
+        let said = events(update(&mut c, json!({"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": "Part"}})));
+        assert_eq!(said, [AgentEvent::TextDelta { text: "Part".into() }]);
+        let outs = prompt_ends(&mut c, "refusal");
+        assert!(outs.contains(&Out::TurnEnded));
+        let ev = events(outs);
+        assert!(
+            matches!(&ev[..], [AgentEvent::Error { message, remediation: Some(_), .. }, AgentEvent::TurnDone { .. }] if message.contains("declined")),
+            "{ev:?}"
+        );
+        let failure = c.failure.expect("a refusal is a typed failure");
+        assert!(!failure.retryable(), "{failure:?}");
+    }
+
+    #[test]
+    fn a_message_stopped_at_its_length_limit_fails_as_incomplete() {
+        for reason in ["max_tokens", "max_turn_requests"] {
+            let mut c = prompting();
+            let ev = events(prompt_ends(&mut c, reason));
+            assert!(
+                matches!(&ev[..], [AgentEvent::Error { message, remediation: Some(_), .. }, AgentEvent::TurnDone { .. }] if message.contains("length limit")),
+                "{reason}: {ev:?}"
+            );
+            assert!(!c.failure.expect("typed").retryable(), "a length limit would loop on retry");
+        }
+    }
+
+    #[test]
+    fn a_stop_the_person_asked_for_is_not_an_error_or_a_failure() {
+        let mut c = prompting();
+        let ev = events(prompt_ends(&mut c, "cancelled"));
+        assert!(matches!(&ev[..], [AgentEvent::Status { text }, AgentEvent::TurnDone { .. }] if text == "Stopped."), "{ev:?}");
+        assert!(c.failure.is_none());
+    }
+
+    #[test]
+    fn a_finished_message_completes_without_an_error() {
+        let mut c = prompting();
+        let outs = prompt_ends(&mut c, "end_turn");
+        assert!(outs.contains(&Out::TurnEnded));
+        assert!(matches!(events(outs)[..], [AgentEvent::TurnDone { .. }]));
+        assert!(c.failure.is_none());
+    }
+
+    /// An answer with no stop reason, or one this client doesn't know, isn't taken as a finished turn.
+    #[test]
+    fn a_turn_without_a_known_stop_reason_is_a_protocol_failure() {
+        let mut c = prompting();
+        let ev = events(c.line(r#"{"jsonrpc":"2.0","id":3,"result":{}}"#));
+        assert!(
+            matches!(&ev[..], [AgentEvent::Error { message, .. }, AgentEvent::TurnDone { .. }] if message.contains("without saying it had finished")),
+            "{ev:?}"
+        );
+        let mut c = prompting();
+        let ev = events(prompt_ends(&mut c, "something_new"));
+        assert!(matches!(&ev[..], [AgentEvent::Error { .. }, AgentEvent::TurnDone { .. }]), "{ev:?}");
+    }
+
+    /// The failed message clears what was queued behind it, as every failed message does: the next
+    /// message is the one sent, not the queued follow-up.
+    #[test]
+    fn a_refusal_drops_the_messages_queued_behind_it() {
+        let mut c = prompting();
+        c.prompt("Second.");
+        prompt_ends(&mut c, "refusal");
+        assert_eq!(sent(&c.prompt("Third."))[0]["params"]["prompt"][0]["text"], "Third.");
+    }
+
+    /// Stop sends the cancellation once, and the message is settled once the grace period is over,
+    /// whatever the agent does after. A late answer from the ended agent settles nothing.
+    #[test]
+    fn a_stop_the_agent_never_answers_settles_the_message_once() {
+        let mut c = prompting();
+        let first = sent(&c.cancel());
+        assert!(first.iter().any(|m| m["method"] == "session/cancel"));
+        assert!(sent(&c.cancel()).iter().all(|m| m["method"] != "session/cancel"), "one cancellation is enough");
+        assert!(c.cancel_timed_out(Instant::now()).is_none(), "the grace period hasn't run out");
+
+        c.cancel_deadline = Some(Instant::now());
+        let settled = c.cancel_timed_out(Instant::now()).expect("the grace period ran out");
+        assert!(settled.contains(&Out::TurnEnded));
+        let ev = events(settled);
+        assert!(matches!(&ev[..], [AgentEvent::Status { text }, AgentEvent::TurnDone { .. }] if text.starts_with("Stopped.")), "{ev:?}");
+        assert!(c.cancel_timed_out(Instant::now()).is_none(), "settled once");
+        assert!(c.line(r#"{"jsonrpc":"2.0","id":3,"result":{"stopReason":"end_turn"}}"#).is_empty(), "a late answer is ignored");
+    }
+
+    #[test]
+    fn an_answered_cancellation_clears_its_grace_period() {
+        let mut c = prompting();
+        c.cancel();
+        let ev = events(prompt_ends(&mut c, "cancelled"));
+        assert!(matches!(&ev[..], [AgentEvent::Status { .. }, AgentEvent::TurnDone { .. }]), "{ev:?}");
+        assert!(c.cancel_deadline.is_none());
+        assert!(c.cancel_timed_out(Instant::now() + CANCEL_GRACE).is_none());
+    }
+
+    /// A write to the agent that fails settles the message once, with an error, and the agent is
+    /// not written to again; a late line from it says nothing more.
+    #[test]
+    fn a_failed_write_settles_the_message_once_and_stops_the_agent() {
+        // No input to write to: the write fails the way a closed pipe does.
+        let mut s = Shared { core: prompting(), input: None, stderr: VecDeque::new(), approver: None, broken: false, generation: 1 };
+        let (tx, rx) = std::sync::mpsc::channel();
+        let busy = Arc::new(AtomicBool::new(true));
+        let cell: SharedRef = Arc::new(Mutex::new(None));
+        s.apply(vec![Out::Send("{}".into()), Out::Event(AgentEvent::Status { text: "after".into() }), Out::TurnEnded], &cell, &tx, &busy);
+        let said: Vec<AgentEvent> = rx.try_iter().collect();
+        assert!(matches!(&said[..], [AgentEvent::Error { .. }, AgentEvent::TurnDone { .. }]), "{said:?}");
+        assert!(!busy.load(Ordering::SeqCst) && s.broken);
+        s.apply(vec![Out::Event(AgentEvent::TextDelta { text: "late".into() })], &cell, &tx, &busy);
+        assert!(rx.try_iter().next().is_none(), "nothing more is said for the settled message");
+    }
+
+    /// Losing the agent's input is never retried automatically, before the session is up or
+    /// after: the failed write may have been the message itself, and a retry continuing the
+    /// saved session would carry on the previous request instead of delivering this one.
+    #[test]
+    fn losing_the_input_is_not_retried_automatically() {
+        let mut c = core(None);
+        c.start();
+        let outs = c.transport_lost();
+        assert!(outs.contains(&Out::TurnEnded));
+        assert!(!c.failure.expect("typed").retryable());
+
+        let mut c = prompting();
+        assert!(c.ready);
+        let outs = c.transport_lost();
+        assert!(outs.contains(&Out::TurnEnded));
+        assert!(!c.failure.expect("typed").retryable(), "a ready session doesn't prove the message arrived");
+    }
+
+    /// An agent that has stopped reading its input blocks the write, not the conversation: the
+    /// cancellation deadline is still reached and settles the message, and the write's eventual
+    /// failure settles nothing a second time.
+    #[test]
+    fn a_blocked_input_write_does_not_block_the_cancellation_deadline() {
+        struct Blocked {
+            started: Option<Sender<()>>,
+            release: Receiver<()>,
+        }
+        impl Write for Blocked {
+            fn write(&mut self, _buf: &[u8]) -> std::io::Result<usize> {
+                if let Some(started) = self.started.take() {
+                    let _ = started.send(());
+                }
+                let _ = self.release.recv();
+                Err(std::io::Error::new(std::io::ErrorKind::BrokenPipe, "closed"))
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+
+        let mcp = McpCommand { command: "craft-anything-cli".into(), args: vec!["mcp".into()], notes: None };
+        let mut c = AcpConversation::new("Scripted ACP", "gemini-cli", "unused".into(), Vec::new(), std::env::temp_dir(), mcp, None);
+        let mut core = prompting();
+        core.cancel_deadline = Some(Instant::now());
+        let (input, lines) = std::sync::mpsc::sync_channel(1);
+        *c.lock() = Some(Shared { core, input: Some(input.clone()), stderr: VecDeque::new(), approver: None, broken: false, generation: 1 });
+        c.busy.store(true, Ordering::SeqCst);
+
+        let (started_tx, started_rx) = std::sync::mpsc::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+        let writer = {
+            let (shared, tx, busy) = (c.shared.clone(), c.tx.clone(), c.busy.clone());
+            std::thread::spawn(move || write_input(Blocked { started: Some(started_tx), release: release_rx }, lines, shared, tx, busy, 1))
+        };
+        input.send("{}".into()).unwrap();
+        started_rx.recv_timeout(Duration::from_secs(10)).expect("the write is under way and blocked");
+
+        let events = c.poll();
+        assert_eq!(events.iter().filter(|e| matches!(e, AgentEvent::TurnDone { .. })).count(), 1, "{events:?}");
+        assert!(events.iter().any(|e| matches!(e, AgentEvent::Status { text } if text.starts_with("Stopped."))), "{events:?}");
+        assert!(!c.is_busy());
+
+        let _ = release_tx.send(());
+        writer.join().unwrap();
+        let late = c.poll();
+        assert!(!late.iter().any(|e| matches!(e, AgentEvent::TurnDone { .. } | AgentEvent::Error { .. })), "settled twice: {late:?}");
+    }
+
+    /// A stand-in agent whose first process never answers the stopped prompt or its cancellation.
+    /// The stop settles that message once and ends the process; the next message starts a fresh one.
+    #[cfg(unix)]
+    #[test]
+    fn a_stopped_agent_that_never_answers_is_ended_and_the_next_message_starts_fresh() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let program = dir.path().join("acp-agent");
+        let script = r#"#!/bin/sh
+d=$(dirname "$0")
+if [ ! -f "$d/started" ]; then
+    : > "$d/started"
+    IFS= read -r init
+    echo '{"jsonrpc":"2.0","id":1,"result":{}}'
+    IFS= read -r new
+    echo '{"jsonrpc":"2.0","id":2,"result":{"sessionId":"stuck"}}'
+    IFS= read -r prompt
+    # The stopped prompt and the cancellation are never answered.
+    while IFS= read -r line; do :; done
+    exit 0
+fi
+IFS= read -r init
+echo '{"jsonrpc":"2.0","id":1,"result":{}}'
+IFS= read -r new
+echo '{"jsonrpc":"2.0","id":2,"result":{"sessionId":"fresh"}}'
+IFS= read -r prompt
+printf '%s\n' "$prompt" > "$d/next-prompt"
+echo '{"jsonrpc":"2.0","id":3,"result":{"stopReason":"end_turn"}}'
+"#;
+        std::fs::write(&program, script).unwrap();
+        std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let mcp = McpCommand { command: "craft-anything-cli".into(), args: vec!["mcp".into()], notes: None };
+        let mut c = AcpConversation::new("Scripted ACP", "gemini-cli", program.display().to_string(), Vec::new(), dir.path().into(), mcp, None)
+            .with_preamble("P:".into());
+        let until_done = |c: &mut AcpConversation| {
+            let deadline = Instant::now() + Duration::from_secs(10);
+            let mut all = Vec::new();
+            while !all.iter().any(|e| matches!(e, AgentEvent::TurnDone { .. })) {
+                assert!(Instant::now() < deadline, "no TurnDone: {all:?}");
+                all.extend(c.poll());
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            all
+        };
+
+        c.send("Stop me.");
+        // The stopped prompt has to be with the agent before there is something to cancel.
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while !c.lock().as_ref().is_some_and(|s| s.core.pending.values().any(|p| *p == Pending::Prompt)) {
+            assert!(Instant::now() < deadline, "the prompt never went out");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        c.stop();
+        // The grace period is taken as already over, rather than waited out.
+        if let Some(s) = c.lock().as_mut() {
+            s.core.cancel_deadline = Some(Instant::now());
+        }
+        let events = until_done(&mut c);
+        assert_eq!(events.iter().filter(|e| matches!(e, AgentEvent::TurnDone { .. })).count(), 1, "{events:?}");
+        assert!(events.iter().any(|e| matches!(e, AgentEvent::Status { text } if text.starts_with("Stopped."))), "{events:?}");
+        assert!(!events.iter().any(|e| matches!(e, AgentEvent::Error { .. })), "{events:?}");
+        assert!(!c.is_busy() && c.proc.is_none(), "the stopped agent's process is ended");
+        for _ in 0..20 {
+            let late = c.poll();
+            assert!(!late.iter().any(|e| matches!(e, AgentEvent::TurnDone { .. })), "settled twice: {late:?}");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+
+        c.send("Again.");
+        let again = until_done(&mut c);
+        assert!(!again.iter().any(|e| matches!(e, AgentEvent::Error { .. })), "{again:?}");
+        let next: Value = serde_json::from_str(&std::fs::read_to_string(dir.path().join("next-prompt")).unwrap()).unwrap();
+        assert_eq!(next["params"]["prompt"][0]["text"], "P:Again.");
     }
 }

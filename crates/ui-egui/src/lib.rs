@@ -1452,7 +1452,10 @@ impl CraftApp {
                 self.open_url = url;
             }
             ("project_play", Ok(v)) if v["already_running"].as_bool() == Some(true) => self.toast(tr("It's already open."), false),
-            ("project_play", Ok(v)) if !v["closed_at_once"].is_null() => self.toast(pins::quit_at_once(&v), true),
+            ("project_play", Ok(v)) if !v["closed_at_once"].is_null() => {
+                let (text, is_error) = pins::quit_at_once(&v);
+                self.toast(text, is_error);
+            }
             ("project_play", Ok(_)) => self.toast(tr("Starting… it opens in its own window."), false),
             ("project_play", Err(e)) => self.toast(format!("{} {}", tr("Couldn't start it."), e.for_people()), true),
             (

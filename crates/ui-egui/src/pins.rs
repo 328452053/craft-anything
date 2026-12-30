@@ -149,7 +149,8 @@ impl CraftApp {
                         self.toast(tr("It's already open. Right-click it to open another copy."), false);
                     }
                 } else if !v["closed_at_once"].is_null() {
-                    self.toast(quit_at_once(&v), true);
+                    let (text, is_error) = quit_at_once(&v);
+                    self.toast(text, is_error);
                 } else {
                     self.toast(tr("Starting… it opens in its own window."), false);
                 }
@@ -170,10 +171,17 @@ impl CraftApp {
     }
 }
 
-/// What to say when a program closed straight away without an error code: its last output, if any.
-pub(crate) fn quit_at_once(v: &Value) -> String {
+/// What to say when a program closed straight away, with its last output if it printed any, and
+/// whether that is an error. Exit code 0 means it ran and finished, which is not an error; a
+/// non-zero or missing code keeps the "closed straight away" wording and is one.
+pub(crate) fn quit_at_once(v: &Value) -> (String, bool) {
     let said = v["last_output"].as_str().and_then(|s| s.lines().rev().find(|l| !l.trim().is_empty())).unwrap_or_default();
-    if said.is_empty() { tr("It closed straight away.") } else { format!("{} {said}", tr("It closed straight away. It said:")) }
+    match v["closed_at_once"]["code"].as_i64() {
+        Some(0) if said.is_empty() => (tr("It ran and finished."), false),
+        Some(0) => (format!("{} {said}", tr("It ran and finished. It said:")), false),
+        _ if said.is_empty() => (tr("It closed straight away."), true),
+        _ => (format!("{} {said}", tr("It closed straight away. It said:")), true),
+    }
 }
 
 /// The sidebar's Pinned section: nothing until something is pinned.
@@ -415,6 +423,42 @@ mod tests {
 
     fn app() -> CraftApp {
         crate::demo::app(crate::demo::engine(craft_anything_engine::Mode::Beginner, true))
+    }
+
+    fn closed(code: Option<i64>, last_output: Option<&str>) -> Value {
+        json!({"closed_at_once": {"code": code, "after_ms": 40}, "last_output": last_output})
+    }
+
+    #[test]
+    fn a_zero_exit_that_printed_is_a_finished_run_quoting_its_last_line() {
+        let (text, is_error) = quit_at_once(&closed(Some(0), Some("first\n\nlast line\n")));
+        assert!(!is_error);
+        assert!(text.starts_with("It ran and finished.") && text.ends_with("last line"), "{text}");
+        assert!(!text.contains("first"), "only the last line is quoted: {text}");
+    }
+
+    #[test]
+    fn a_zero_exit_without_output_is_a_finished_run_with_no_quote() {
+        let (text, is_error) = quit_at_once(&closed(Some(0), Some("  \n")));
+        assert!(!is_error);
+        assert_eq!(text, "It ran and finished.");
+    }
+
+    #[test]
+    fn a_non_zero_exit_is_an_error_that_keeps_the_closed_wording() {
+        let (text, is_error) = quit_at_once(&closed(Some(2), Some("bad flag")));
+        assert!(is_error);
+        assert!(text.starts_with("It closed straight away.") && text.ends_with("bad flag"), "{text}");
+        let (quiet, quiet_error) = quit_at_once(&closed(Some(1), None));
+        assert!(quiet_error);
+        assert_eq!(quiet, "It closed straight away.");
+    }
+
+    #[test]
+    fn a_missing_exit_code_is_an_error_even_with_output() {
+        let (text, is_error) = quit_at_once(&closed(None, Some("something")));
+        assert!(is_error);
+        assert!(text.starts_with("It closed straight away."), "{text}");
     }
 
     #[test]
