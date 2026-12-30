@@ -107,12 +107,12 @@ pub fn destination_of(entry: &BackendEntry) -> String {
 }
 
 /// The destination a backend's key is saved and handed out for. For every kind but a local coding
-/// agent it is [`destination_of`]. A local agent's destination names the executable that will run
-/// for it (see `cli_agents::key_program`), so the empty program, the usual name and the full path of
-/// the same file are one destination, and a different file, or a symlink pointing somewhere else, is
-/// another. `None` when that executable isn't on this computer: nothing is saved for it and a saved
-/// key is never handed out. An SSH agent keeps its configured program text, since its program can't
-/// be resolved here.
+/// agent it is [`destination_of`]. A local agent's destination names the files that will run for
+/// it (see `cli_agents::key_program`), so the empty program, the usual name and the full path of
+/// the same file are one destination, and a different file, a symlink pointing somewhere else, or
+/// a Windows shim retargeted at another script or executable is another. `None` when those files
+/// aren't on this computer: nothing is saved for it and a saved key is never handed out. An SSH
+/// agent keeps its configured program text, since its program can't be resolved here.
 pub fn key_destination(entry: &BackendEntry) -> Option<String> {
     key_destination_with(entry, craft_anything_platform::which::search_path())
 }
@@ -546,13 +546,22 @@ impl KeyStore {
     }
 
     fn write(&self, backend: &str, saved: &Saved) -> Result<&'static str, ToolError> {
+        self.write_with(backend, saved, |backend, text| self.use_keychain && keychain::set(backend, text))
+    }
+
+    /// [`Self::write`] with the keychain write passed in, so tests can stand in for the keychain.
+    fn write_with(&self, backend: &str, saved: &Saved, set_keychain: impl FnOnce(&str, &str) -> bool) -> Result<&'static str, ToolError> {
         if saved.key.trim().is_empty() {
             return Err(ToolError::invalid("The key is empty."));
         }
-        if self.use_keychain && keychain::set(backend, &keychain_text(saved)) {
-            // Don't leave a stale copy in the fallback file (the keychain's copy is read first). A file
-            // that can't be read is an error rather than a copy left behind: the caller puts the
-            // earlier record back.
+        // The fallback file is read before the keychain is touched, as in `delete`: a file that
+        // can't be read fails here with both copies untouched. Read only after a keychain write, it
+        // would fail a change whose keychain copy had already been replaced, and the put-back of
+        // the earlier record would fail the same way after restoring the keychain, so it would be
+        // reported as failed when the earlier key was in fact back in use.
+        self.read_file_to_change()?;
+        if set_keychain(backend, &keychain_text(saved)) {
+            // Don't leave a stale copy in the fallback file (the keychain's copy is read first).
             let _file = FILE_LOCK.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
             let mut t = self.read_file_to_change()?;
             if t.remove(backend).is_some() {
@@ -568,6 +577,17 @@ impl KeyStore {
     }
 
     pub fn delete(&self, backend: &str) -> Result<(), ToolError> {
+        self.delete_with(backend, |backend| if self.use_keychain { keychain::delete(backend) } else { KeychainDelete::Confirmed }, keychain::get_result)
+    }
+
+    /// [`Self::delete`] with the keychain delete and read-back passed in, so tests can stand in
+    /// for the keychain.
+    fn delete_with(
+        &self,
+        backend: &str,
+        delete_keychain: impl FnOnce(&str) -> KeychainDelete,
+        read_back_keychain: impl FnOnce(&str) -> KeychainGet,
+    ) -> Result<(), ToolError> {
         // The fallback file is read before the keychain is touched. A file that can't be read fails
         // here with both copies untouched; read after a keychain delete, it would leave the key in
         // the file while the keychain had already lost its copy.
@@ -575,27 +595,24 @@ impl KeyStore {
         // A delete that couldn't be confirmed must not read as success: the key would still be
         // used. A keychain that couldn't be reached is settled by reading the key back (a computer
         // with no keychain finds nothing); a locked, denied or timed-out one fails closed here.
-        let result = if self.use_keychain { keychain::delete(backend) } else { KeychainDelete::Confirmed };
-        let read_back = if result == KeychainDelete::Unreachable { keychain::get_result(backend) } else { KeychainGet::Missing };
-        let keychain_done = keychain_delete_confirmed(result, read_back);
-        // A known keychain failure leaves both copies untouched for a retry.
-        if result == KeychainDelete::Unconfirmed {
-            return Err(ToolError::new(ErrorCode::NoPermission, "The system keychain still has this key, so it wasn't removed.")
+        let result = delete_keychain(backend);
+        let read_back = if result == KeychainDelete::Unreachable { read_back_keychain(backend) } else { KeychainGet::Missing };
+        if !keychain_delete_confirmed(result, read_back) {
+            // Both copies are left untouched for a retry: clearing the fallback file while the
+            // keychain copy may or may not be gone would destroy the copy a put-back could still
+            // rely on, and a delete reported as failed must not have removed the key in part.
+            let message = if result == KeychainDelete::Unconfirmed {
+                "The system keychain still has this key, so it wasn't removed."
+            } else {
+                "The system keychain couldn't confirm this key was removed, so it wasn't removed."
+            };
+            return Err(ToolError::new(ErrorCode::NoPermission, message)
                 .with_remediation("Unlock the keychain and try again, or delete this AI's entry in your keychain app."));
         }
-        {
-            let _file = FILE_LOCK.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-            let mut t = self.read_file_to_change()?;
-            if t.remove(backend).is_some() {
-                self.write_file(&t)?;
-            }
-        }
-        if !keychain_done {
-            return Err(ToolError::new(
-                ErrorCode::NoPermission,
-                "The saved key file was cleared, but the system keychain couldn't confirm this key was removed.",
-            )
-            .with_remediation("Unlock the keychain and try again, or delete this AI's entry in your keychain app."));
+        let _file = FILE_LOCK.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut t = self.read_file_to_change()?;
+        if t.remove(backend).is_some() {
+            self.write_file(&t)?;
         }
         Ok(())
     }
@@ -774,6 +791,49 @@ mod tests {
         assert!(!keychain_delete_confirmed(KeychainDelete::Unreachable, Found("still here".into())), "the keychain still has it");
         assert!(!keychain_delete_confirmed(KeychainDelete::Unreachable, Unavailable), "a read error or timeout can't confirm the delete");
         assert!(!keychain_delete_confirmed(KeychainDelete::Unconfirmed, Missing), "a locked or timed-out delete fails closed");
+    }
+
+    /// A key write reads the fallback file before it touches the keychain: with a file that can't
+    /// be read, the keychain copy is never replaced, so there is nothing for a put-back to undo
+    /// and the earlier key stays in use. The key is synthetic.
+    #[test]
+    fn a_key_write_reads_the_file_before_touching_the_keychain() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("keys.toml");
+        std::fs::write(&file, "not = [valid toml").unwrap();
+        let store = KeyStore::file_only(file.clone());
+        let saved = Saved { key: "sk-test-new".into(), destination: Some("openai|https://api.openai.com/v1|".into()) };
+        let keychain_touched = std::cell::Cell::new(false);
+        let e = store
+            .write_with("OpenAI", &saved, |_, _| {
+                keychain_touched.set(true);
+                true
+            })
+            .unwrap_err();
+        assert!(e.message.contains("Couldn't read the key file"), "{e:?}");
+        assert!(!keychain_touched.get(), "the keychain was written before the file was read");
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), "not = [valid toml", "the file was left alone");
+    }
+
+    /// A delete the keychain can't confirm leaves the fallback copy in place: the delete is
+    /// reported as failed, so it must not have removed the key in part, and the copy a put-back
+    /// relies on is still there. A read-back that finds nothing confirms it, and then the file
+    /// copy is cleared. The key is synthetic.
+    #[test]
+    fn an_unconfirmed_keychain_delete_keeps_the_fallback_copy() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = KeyStore::file_only(dir.path().join("keys.toml"));
+        store.set("OpenAI", "sk-test-kept").unwrap();
+        for read_back in [KeychainGet::Found("sk-test-kept".into()), KeychainGet::Unavailable] {
+            let e = store.delete_with("OpenAI", |_| KeychainDelete::Unreachable, |_| read_back.clone()).unwrap_err();
+            assert!(e.message.contains("wasn't removed"), "{e:?}");
+            assert_eq!(store.get("OpenAI").as_deref(), Some("sk-test-kept"), "the fallback copy was cleared on an unconfirmed delete");
+        }
+        let e = store.delete_with("OpenAI", |_| KeychainDelete::Unconfirmed, |_| KeychainGet::Missing).unwrap_err();
+        assert!(e.message.contains("still has this key"), "{e:?}");
+        assert_eq!(store.get("OpenAI").as_deref(), Some("sk-test-kept"), "a locked keychain leaves both copies");
+        store.delete_with("OpenAI", |_| KeychainDelete::Unreachable, |_| KeychainGet::Missing).unwrap();
+        assert_eq!(store.get("OpenAI"), None, "a confirmed delete clears the fallback copy");
     }
 
     /// Saves for different backends share one fallback file: a read-modify-write from one must not

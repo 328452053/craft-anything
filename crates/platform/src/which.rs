@@ -109,19 +109,39 @@ pub(crate) fn launch_target(program: &std::ffi::OsStr) -> (OsString, Vec<OsStrin
     // Started by the path it was found at, not by name: a child with a cleared environment, or a
     // lookup that differs from ours, would say "not found" for a program that is there (#152).
     let Some(found) = which_in(&program.to_string_lossy(), path.clone()).into_iter().next() else { return (program.to_owned(), Vec::new()) };
-    match read_shim(&found) {
-        Some((dir, None, target)) if is_executable(&dir.join(&target)) => (dir.join(target).into_os_string(), Vec::new()),
-        Some((dir, Some(interpreter), target)) if dir.join(&target).is_file() => match find_interpreter(&dir, &interpreter, path) {
-            Some(i) => (i.into_os_string(), vec![dir.join(target).into_os_string()]),
-            None => (found.into_os_string(), Vec::new()),
-        },
-        _ => (found.into_os_string(), Vec::new()),
-    }
+    let mut files = launch_files(&found, path).into_iter();
+    let first = files.next().unwrap_or(found);
+    (first.into_os_string(), files.map(PathBuf::into_os_string).collect())
 }
 
 #[cfg(not(windows))]
 pub(crate) fn launch_target(program: &std::ffi::OsStr) -> (OsString, Vec<OsString>) {
     (program.to_owned(), Vec::new())
+}
+
+/// The files that actually run when the program found at `found` is started, in the order
+/// [`launch_target`] starts them: the program itself, except that a Windows npm shim runs its
+/// target instead — the target `.exe` alone, or its interpreter with the target script as its
+/// first argument. A caller naming the executable a credential is bound to must name these, not
+/// the shim: a shim edited to run another target is another program, though its own path is the
+/// same. `search` is the search path the shim's interpreter is looked up on.
+#[cfg(windows)]
+pub fn launch_files(found: &Path, search: Option<OsString>) -> Vec<PathBuf> {
+    match read_shim(found) {
+        Some((dir, None, target)) if is_executable(&dir.join(&target)) => vec![dir.join(target)],
+        Some((dir, Some(interpreter), target)) if dir.join(&target).is_file() => match find_interpreter(&dir, &interpreter, search) {
+            Some(i) => vec![i, dir.join(target)],
+            None => vec![found.to_path_buf()],
+        },
+        _ => vec![found.to_path_buf()],
+    }
+}
+
+/// The files that actually run when the program found at `found` is started: the program itself.
+/// (On Windows an npm shim runs its target instead; see that version.)
+#[cfg(not(windows))]
+pub fn launch_files(found: &Path, _search: Option<OsString>) -> Vec<PathBuf> {
+    vec![found.to_path_buf()]
 }
 
 /// The interpreter (`node`) an npm shim needs when it can't be found: then [`launch_target`] can
@@ -951,6 +971,27 @@ mod tests {
         assert_eq!(launch_target(dir.path().join("gemini").as_os_str()), (dir.path().join("node.exe").into_os_string(), vec![script.into_os_string()]));
         // An .exe is started by the path it was found at.
         assert_eq!(launch_target(dir.path().join("node").as_os_str()), (dir.path().join("node.exe").into_os_string(), Vec::new()));
+    }
+
+    /// What a credential is bound to is what runs, not the shim: a shim's launch files are its
+    /// interpreter and its target script, so retargeting the shim at another script names other
+    /// files though the shim's own path is unchanged.
+    #[cfg(windows)]
+    #[test]
+    fn a_shims_launch_files_are_its_interpreter_and_target() {
+        let dir = tempfile::tempdir().unwrap();
+        let shim = dir.path().join("gemini.cmd");
+        std::fs::write(&shim, NPM_SHIM).unwrap();
+        let script = dir.path().join(r"node_modules\@google\gemini-cli\dist\index.js");
+        std::fs::create_dir_all(script.parent().unwrap()).unwrap();
+        std::fs::write(&script, "").unwrap();
+        std::fs::write(dir.path().join("node.exe"), "").unwrap();
+        assert_eq!(launch_files(&shim, None), [dir.path().join("node.exe"), script.clone()], "the interpreter and the script it runs");
+        // A plain executable's launch files are itself, and a shim whose script is missing runs
+        // as the batch file it is.
+        assert_eq!(launch_files(&dir.path().join("node.exe"), None), [dir.path().join("node.exe")]);
+        std::fs::remove_file(&script).unwrap();
+        assert_eq!(launch_files(&shim, None), [shim.clone()], "no script: the batch file itself");
     }
 
     /// nvm for Windows keeps each version's `node.exe` in `v<version>` beside its own files.

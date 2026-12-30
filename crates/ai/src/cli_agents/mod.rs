@@ -83,12 +83,15 @@ pub fn replaced_program(options: &BackendOptions, program: &str) -> Option<Strin
     (path.parent().is_some_and(|p| !p.as_os_str().is_empty()) && !path.exists()).then(|| saved.to_string())
 }
 
-/// The executable a local coding agent's key is bound to: the file that starts for this backend
-/// (see [`program_of`]), as a canonical absolute path, so the usual program, its bare name, its full
-/// path and a symlink to the same file all name one key, and another file names another. `None` when
-/// that file isn't on this computer, and for a relative program path (`bin/devin`, `./devin`,
-/// `~/devin`): the agent starts in the project folder, so such a path names another file in each
-/// project. `search` is the search path the name is looked up on.
+/// The executable a local coding agent's key is bound to: the files that start for this backend
+/// (see [`program_of`] and `which::launch_files`), each as a canonical absolute path, so the usual
+/// program, its bare name, its full path and a symlink to the same file all name one key, and
+/// another file names another. A Windows npm shim is not itself what runs, so its target (and the
+/// interpreter that runs it) is named instead: a shim edited to run another target is another
+/// destination, though the shim's own path is unchanged. `None` when those files aren't on this
+/// computer, and for a relative program path (`bin/devin`, `./devin`, `~/devin`): the agent starts
+/// in the project folder, so such a path names another file in each project. `search` is the
+/// search path the name is looked up on.
 pub(crate) fn key_program(config: &BackendConfig, options: &BackendOptions, search: Option<std::ffi::OsString>) -> Option<String> {
     let configured = options.command.as_deref().map(str::trim).unwrap_or_default();
     let configured_path = Path::new(configured);
@@ -97,8 +100,18 @@ pub(crate) fn key_program(config: &BackendConfig, options: &BackendOptions, sear
         return None;
     }
     let program = program_in_with_desktop(config, options, search.clone(), desktop_candidate).ok()?;
-    let found = craft_anything_platform::which::which_in(&program, search).into_iter().next()?;
-    std::fs::canonicalize(found).ok()?.into_os_string().into_string().ok()
+    let found = craft_anything_platform::which::which_in(&program, search.clone()).into_iter().next()?;
+    let files = craft_anything_platform::which::launch_files(&found, search);
+    let mut named = Vec::with_capacity(files.len());
+    for file in files {
+        named.push(std::fs::canonicalize(file).ok()?.into_os_string().into_string().ok()?);
+    }
+    // One file is named as it always was, so a key saved for a plain executable keeps working.
+    // Several are length-prefixed, so no pair of paths can spell another set of files.
+    Some(match named.as_slice() {
+        [only] => only.clone(),
+        _ => named.iter().map(|path| format!("{}:{path}", path.len())).collect::<Vec<_>>().join("|"),
+    })
 }
 
 /// Resolve saved commands locally through the shared lookup, but leave SSH commands untouched.

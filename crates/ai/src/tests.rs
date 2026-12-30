@@ -2423,12 +2423,23 @@ fn a_held_back_saved_key_asks_for_reentry_instead_of_failing_as_rejected() {
 fn an_unreadable_prior_key_refuses_destructive_changes() {
     let (h, d) = hub_without_env();
     add(&h, "Mine", BackendKind::Openai, "https://api.openai.com/v1", Some("sk-test-mine"));
+    // An agent backend with a key bound to its program, for the program-change refusal below.
+    let (devin, other_program) = (program_file(&d, "devin"), program_file(&d, "other-program"));
+    h.add_backend_with(
+        BackendEntry {
+            config: BackendConfig { name: "Agent".into(), kind: BackendKind::AgentCli, model: "devin".into(), base_url: None, ssh_host: None, enabled: true },
+            options: BackendOptions { command: Some(devin.clone()), ..Default::default() },
+        },
+        Some("sk-test-agent".into()),
+    )
+    .unwrap();
     let key_file = d.path().join("ai-keys.toml");
     let broken = "not = [valid toml";
     std::fs::write(&key_file, broken).unwrap();
     assert_eq!(h.backend_key_state("Mine").unwrap(), BackendKeyState::Unreadable);
     // Replacing the backend for another address would forget the key; removing it would delete
-    // it; entering a new key would replace it. All refuse, and nothing changes.
+    // it; entering a new key would replace it; changing an agent's program would forget its key.
+    // All refuse, and nothing changes.
     let elsewhere = BackendConfig {
         name: "Mine".into(),
         kind: BackendKind::Openai,
@@ -2437,13 +2448,20 @@ fn an_unreadable_prior_key_refuses_destructive_changes() {
         ssh_host: None,
         enabled: true,
     };
-    for e in [h.add_backend(elsewhere, None).unwrap_err(), h.remove_backend("Mine").unwrap_err(), h.set_backend_key("Mine", "sk-test-new").unwrap_err()] {
+    for e in [
+        h.add_backend(elsewhere.clone(), None).unwrap_err(),
+        h.add_backend(elsewhere, Some("sk-test-new".into())).unwrap_err(),
+        h.remove_backend("Mine").unwrap_err(),
+        h.set_backend_key("Mine", "sk-test-new").unwrap_err(),
+        h.set_command("Agent", Some(other_program.as_str())).unwrap_err(),
+    ] {
         assert!(e.message.contains("couldn't be read") && e.message.contains("nothing was changed"), "{e:?}");
         assert!(e.remediation.as_deref().is_some_and(|r| r.contains("try again")), "{e:?}");
     }
     assert_eq!(std::fs::read_to_string(&key_file).unwrap(), broken, "the key file was left alone");
     let kept = h.config().get("Mine").unwrap().clone();
     assert_eq!(kept.config.base_url.as_deref(), Some("https://api.openai.com/v1"), "the backend kept its address");
+    assert_eq!(h.config().get("Agent").unwrap().options.command.as_deref(), Some(devin.as_str()), "the agent kept its program");
     // A request with no other key says the saved key couldn't be read, not that it was rejected.
     let e = h.key_for(&kept, None, true).unwrap_err();
     assert!(e.message.contains("couldn't be read") && e.message.contains("no saved key was sent"), "{e:?}");
