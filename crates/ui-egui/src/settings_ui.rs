@@ -16,8 +16,19 @@ const FRAME: f32 = 18.0;
 
 /// Draws the Settings modal and the content for its selected tab.
 pub fn show(app: &mut CraftApp, ctx: &egui::Context) {
+    // Reopening Settings re-reads the saved-key state: a keychain unlocked since the last
+    // look must not keep showing the unreadable warning it left behind.
+    let was_open = ctx.data_mut(|d| {
+        let id = egui::Id::unique("settings-was-open");
+        let was = d.get_temp::<bool>(id).unwrap_or(false);
+        d.insert_temp(id, app.state.settings_open);
+        was
+    });
     if !app.state.settings_open {
         return;
+    }
+    if !was_open {
+        app.check_backend_keys();
     }
     let t = Tokens::get(ctx);
     let mut open = true;

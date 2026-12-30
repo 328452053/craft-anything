@@ -159,17 +159,16 @@ fn known_values(known: &[String]) -> impl Iterator<Item = &[u8]> {
     known.iter().map(|k| k.trim().as_bytes()).filter(|k| !k.is_empty())
 }
 
-/// `start` with the known values hidden where they are whole in it, and where a prefix of one runs
-/// on into the cut. Both are found in the bytes as they were, then each run of hidden bytes is
-/// replaced once, so a whole value that sits just before the cut is not left showing.
+/// `start` with a known value's prefix hidden where it runs on into the cut. Whole values are
+/// left for [`scrubbed`], which hides them together with what is secret by its form: replacing
+/// a whole value here first would break that check (`password=<known>.extra` would become
+/// `password=[hidden].extra`, and the suffix would survive). A prefix at the cut is replaced
+/// before the form check, which then hides the whole value it labels.
 fn hide_cut_start(start: &[u8], known: &[String]) -> Vec<u8> {
     let mut mask = vec![false; start.len()];
     for k in known_values(known) {
-        for at in occurrences(start, k) {
-            mask[at..at + k.len()].fill(true);
-        }
         // A prefix of the value that ends the head is the start of an occurrence cut off by it.
-        for n in 1..=k.len() {
+        for n in 1..k.len() {
             if start.ends_with(&k[..n]) {
                 mask[start.len() - n..].fill(true);
             }
@@ -178,27 +177,19 @@ fn hide_cut_start(start: &[u8], known: &[String]) -> Vec<u8> {
     replace_masked_bytes(start, &mask)
 }
 
-/// `end` with the known values hidden where they are whole in it, and where a suffix of one runs
-/// back into the cut. As in [`hide_cut_start`], the masks are combined before anything is replaced.
+/// `end` with a known value's suffix hidden where it runs back into the cut. As in
+/// [`hide_cut_start`], whole values are left for [`scrubbed`].
 fn hide_cut_end(end: &[u8], known: &[String]) -> Vec<u8> {
     let mut mask = vec![false; end.len()];
     for k in known_values(known) {
-        for at in occurrences(end, k) {
-            mask[at..at + k.len()].fill(true);
-        }
         // A suffix of the value at the start of the tail is the end of an occurrence the cut split.
-        for n in 1..=k.len() {
+        for n in 1..k.len() {
             if end.starts_with(&k[k.len() - n..]) {
                 mask[..n].fill(true);
             }
         }
     }
     replace_masked_bytes(end, &mask)
-}
-
-/// The start of each occurrence of `needle` in `haystack`, overlapping ones included.
-fn occurrences(haystack: &[u8], needle: &[u8]) -> Vec<usize> {
-    haystack.windows(needle.len()).enumerate().filter(|(_, w)| *w == needle).map(|(at, _)| at).collect()
 }
 
 /// `bytes` with each run of masked bytes replaced by one [`HIDDEN`].
@@ -304,6 +295,21 @@ fn prune(dir: &Path, keep: usize) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_known_value_inside_a_labelled_word_hides_the_whole_value_in_kept_output() {
+        // Replacing the known value before the form check would leave `.EXTRA-SECRET`
+        // showing; both masks are found on the original text instead.
+        let known = vec!["SYNTH-KNOWN-VALUE-7".to_string()];
+        let (head, tail) = scrubbed_parts(b"password=SYNTH-KNOWN-VALUE-7.EXTRA-SECRET done", b"tail", &known);
+        let head = String::from_utf8(head).unwrap();
+        assert!(!head.contains("EXTRA-SECRET") && !head.contains("SYNTH"), "{head}");
+        assert_eq!(tail, b"tail");
+        // A value split by the cut is hidden at both ends.
+        let (head, tail) = scrubbed_parts(b"password=SYNTH-KNOWN", b"-VALUE-7.EXTRA done", &known);
+        let (head, tail) = (String::from_utf8(head).unwrap(), String::from_utf8(tail).unwrap());
+        assert!(!head.contains("SYNTH") && !tail.contains("VALUE-7"), "{head} / {tail}");
+    }
 
     #[test]
     fn a_log_holds_what_is_known_and_is_private() {

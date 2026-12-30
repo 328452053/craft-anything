@@ -116,7 +116,19 @@ pub(crate) fn launch_target(program: &std::ffi::OsStr) -> (OsString, Vec<OsStrin
 
 #[cfg(not(windows))]
 pub(crate) fn launch_target(program: &std::ffi::OsStr) -> (OsString, Vec<OsString>) {
-    (program.to_owned(), Vec::new())
+    launch_target_in(program, search_path())
+}
+
+/// [`launch_target`] looking the name up on `path`, so tests can choose the search path. A bare
+/// name starts by the absolute path it was found at, not by name: the child's working folder is
+/// the project, and a name looked up again there (an empty or relative `PATH` entry) could run a
+/// project-local program instead of the one this lookup found.
+#[cfg(not(windows))]
+fn launch_target_in(program: &std::ffi::OsStr, path: Option<OsString>) -> (OsString, Vec<OsString>) {
+    match which_in(&program.to_string_lossy(), path).into_iter().next() {
+        Some(found) if found.is_absolute() => (found.into_os_string(), Vec::new()),
+        _ => (program.to_owned(), Vec::new()),
+    }
 }
 
 /// The files that actually run when the program found at `found` is started, in the order
@@ -352,7 +364,11 @@ fn find_in(name: &str, path: Option<OsString>, mut index: Option<&mut DirIndex>)
     }
     let Some(path) = path else { return out };
     for dir in std::env::split_paths(&path) {
-        if dir.as_os_str().is_empty() {
+        // An empty or relative entry names a folder under whatever working folder the lookup
+        // happens in, which differs between this process and a child started in a project: a
+        // project-local program could then run where the one found here was approved. Only
+        // absolute folders are searched, so a name resolves to the same file everywhere.
+        if !dir.is_absolute() {
             continue;
         }
         for c in candidates(&dir.join(name)) {
@@ -619,6 +635,24 @@ fn is_executable(p: &Path) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// An empty or relative `PATH` entry resolves under the working folder, which differs
+    /// between the lookup and a child started in a project: it is never searched, and a bare
+    /// name launches by the absolute path found.
+    #[cfg(unix)]
+    #[test]
+    fn relative_path_entries_are_not_searched_and_launch_is_absolute() {
+        let dir = tempfile::tempdir().unwrap();
+        let program = dir.path().join("agentx");
+        std::fs::write(&program, b"#!/bin/sh\n").unwrap();
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let relative = std::env::join_paths([PathBuf::from(""), PathBuf::from("."), PathBuf::from("bin")]).unwrap();
+        assert!(which_in("agentx", Some(relative)).is_empty(), "relative entries name no fixed folder");
+        let absolute = std::env::join_paths([PathBuf::from("."), dir.path().to_path_buf()]).unwrap();
+        assert_eq!(which_in("agentx", Some(absolute.clone())), std::slice::from_ref(&program));
+        assert_eq!(launch_target_in(std::ffi::OsStr::new("agentx"), Some(absolute)), (program.into_os_string(), Vec::new()));
+    }
 
     /// Rust 1.100's Cargo runs a test binary from target/<profile>/build/<package>/<hash>/out, so
     /// the CLI one level up wasn't there any more and every test that starts the helper failed.

@@ -1084,7 +1084,7 @@ impl Worker {
             (!session.clean_room(), session.config_dir(), session.shared_targets(), session.settings.build.command_limit_for(&ws.manifest))
         };
         refuse_deep_session_reuse_in_clean_room(ws, &entry.config.model, &entry.options.args, deep)?;
-        let (key, key_notice) = crate::cli_agents::acp::key_lookup(&self.keys, entry);
+        let (key, key_notice, key_destination) = crate::cli_agents::acp::key_lookup(&self.keys, entry);
         Ok(CliSpec {
             builder: Some(Builder { investigation: Some(ws.investigation_dir()), inbox: ws.inbox_dir() }),
             deep,
@@ -1092,6 +1092,7 @@ impl Worker {
             logs: Some(crate::failure_log::dir_in(&config_dir)),
             key,
             key_notice,
+            key_destination,
             cost_totals: Some(crate::cli_agents::claude_cost::path_in(&config_dir)),
             resume: ws.manifest.agent_session_for_mode(&entry.config.model, deep).map(str::to_string),
             preamble: Some(

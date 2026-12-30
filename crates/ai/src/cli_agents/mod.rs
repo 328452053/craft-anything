@@ -1042,6 +1042,9 @@ pub struct CliSpec {
     /// Why a saved agent key is held back (see `acp::key_lookup`), shown if the agent refuses
     /// for want of a key.
     pub key_notice: Option<String>,
+    /// The destination `key` was checked against (see `acp::key_lookup`), rechecked at every
+    /// ACP process start.
+    pub key_destination: Option<String>,
     /// Where Claude Code's session costs are kept, so a resumed turn's cost is what it added
     /// ([`claude_cost`]). None: a resumed turn has no cost.
     pub cost_totals: Option<PathBuf>,
@@ -1105,6 +1108,7 @@ impl CliSpec {
             question: false,
             key: None,
             key_notice: None,
+            key_destination: None,
             command_limit: craft_anything_engine::settings::BuildSettings::default().command_limit(),
             spending_cap: None,
         }
@@ -1173,6 +1177,11 @@ fn acp_for(spec: &CliSpec) -> Option<AcpConversation> {
             .with_logs(spec.logs.clone())
             .with_auth(auth)
             .with_key_notice(spec.key_notice.clone())
+            .with_key_destination(
+                spec.key_destination
+                    .clone()
+                    .map(|destination| (crate::BackendEntry { config: spec.config.clone(), options: spec.options.clone() }, destination)),
+            )
             .with_deep(spec.deep),
     )
 }

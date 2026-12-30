@@ -757,6 +757,11 @@ impl AiHub {
         };
         let engine = self.engine.for_a_run(busy);
         engine.session().deep_for_run = Some(deep);
+        // The run's own key store, for tools that rebuild a hub from the session (the asset-key
+        // tools): the session's config folder alone doesn't say whether its keys are the
+        // person's (keychain included) or an isolated session's file, and guessing file-only
+        // would hide and fail to remove keychain keys.
+        engine.session().ext.insert(Arc::new(self.keys.clone()));
         AiHub { engine, settings_path: self.settings_path.clone(), keys: self.keys.clone(), backend_edits: Mutex::new(()) }
     }
 

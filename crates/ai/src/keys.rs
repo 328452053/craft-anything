@@ -689,8 +689,7 @@ mod keychain {
         bounded(move || match keyring::Entry::new(SERVICE, &b) {
             Ok(entry) => Some(match entry.get_password() {
                 Ok(key) => KeychainGet::Found(key),
-                Err(keyring::Error::NoEntry) => KeychainGet::Missing,
-                Err(_) => KeychainGet::Unavailable,
+                Err(err) => get_error_result(err),
             }),
             Err(_) => Some(KeychainGet::NoKeychain),
         })
@@ -718,11 +717,31 @@ mod keychain {
         .unwrap_or(KeychainDelete::Unconfirmed)
     }
 
+    /// Whether this platform failure is a computer with no keychain at all. On Linux the
+    /// Secret Service backend reports a missing session bus or provider this way (its
+    /// `Unavailable` error), while a locked or denied store is `NoStorageAccess`: the first
+    /// holds no key and the fallback file serves, the second may hold one and fails closed.
+    fn no_keychain(err: &keyring::Error) -> bool {
+        matches!(err, keyring::Error::PlatformFailure(inner) if inner.to_string() == "no secret service provider or dbus session found")
+    }
+
+    /// A read that found no entry, a computer with no keychain, or a keychain that couldn't
+    /// answer (locked, denied, or failing some other way).
+    fn get_error_result(err: keyring::Error) -> KeychainGet {
+        match err {
+            keyring::Error::NoEntry => KeychainGet::Missing,
+            err if no_keychain(&err) => KeychainGet::NoKeychain,
+            _ => KeychainGet::Unavailable,
+        }
+    }
+
     /// A delete is confirmed only when the entry was removed or was already gone. A platform
-    /// failure is the maybe-no-keychain case (the caller reads back); a locked store is not.
+    /// failure is the maybe-no-keychain case (the caller reads back), settled at once when it
+    /// is the no-keychain failure itself; a locked store is not confirmed.
     fn delete_result(result: Result<(), keyring::Error>) -> KeychainDelete {
         match result {
             Ok(()) | Err(keyring::Error::NoEntry) => KeychainDelete::Confirmed,
+            Err(err) if no_keychain(&err) => KeychainDelete::NoKeychain,
             Err(keyring::Error::PlatformFailure(_)) => KeychainDelete::Unreachable,
             Err(_) => KeychainDelete::Unconfirmed,
         }
@@ -730,8 +749,9 @@ mod keychain {
 
     #[cfg(test)]
     mod tests {
-        use super::delete_result;
-        use crate::keys::KeychainDelete::{Confirmed, Unconfirmed, Unreachable};
+        use super::{delete_result, get_error_result};
+        use crate::keys::KeychainDelete::{Confirmed, NoKeychain, Unconfirmed, Unreachable};
+        use crate::keys::KeychainGet;
 
         #[test]
         fn only_a_missing_or_removed_entry_is_confirmed() {
@@ -739,6 +759,20 @@ mod keychain {
             assert_eq!(delete_result(Err(keyring::Error::NoEntry)), Confirmed);
             assert_eq!(delete_result(Err(keyring::Error::PlatformFailure(Box::new(std::io::Error::other("present but failing"))))), Unreachable);
             assert_eq!(delete_result(Err(keyring::Error::NoStorageAccess(Box::new(std::io::Error::other("locked"))))), Unconfirmed);
+        }
+
+        #[test]
+        fn no_secret_service_is_no_keychain_not_an_unreadable_one() {
+            // The Linux backend's report when there is no session bus or provider: the fallback
+            // file serves, so a first save and a keyless backend are not refused. A locked store
+            // still fails closed.
+            let absent = || keyring::Error::PlatformFailure(Box::new(std::io::Error::other("no secret service provider or dbus session found")));
+            assert_eq!(get_error_result(absent()), KeychainGet::NoKeychain);
+            assert_eq!(delete_result(Err(absent())), NoKeychain);
+            let locked = || keyring::Error::NoStorageAccess(Box::new(std::io::Error::other("locked")));
+            assert_eq!(get_error_result(locked()), KeychainGet::Unavailable);
+            assert_eq!(delete_result(Err(locked())), Unconfirmed);
+            assert_eq!(get_error_result(keyring::Error::NoEntry), KeychainGet::Missing);
         }
     }
 }

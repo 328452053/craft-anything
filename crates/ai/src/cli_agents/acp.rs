@@ -61,27 +61,45 @@ pub fn key_for(store: &crate::KeyStore, entry: &crate::BackendEntry) -> Option<S
     key_lookup(store, entry).0
 }
 
-/// [`key_for`], with why a saved key is being held back when one is: the re-entry message to
-/// show if the agent then refuses for want of a key, so that refusal is never reported as the
-/// saved key being rejected. The agent still runs, since its own sign-in may serve.
-pub fn key_lookup(store: &crate::KeyStore, entry: &crate::BackendEntry) -> (Option<String>, Option<String>) {
+/// The re-entry message for a held-back key, to show if the agent then refuses for want of a
+/// key, so that refusal is never reported as the saved key being rejected.
+fn held_notice(name: &str, held: crate::keys::HeldKey) -> String {
+    let err = crate::keys::held_key_error(name, held, true);
+    match err.remediation {
+        Some(fix) => format!("{} {fix}", err.message),
+        None => err.message,
+    }
+}
+
+/// [`key_for`], with why a saved key is being held back when one is (see [`held_notice`]; the
+/// agent still runs, since its own sign-in may serve), and the destination a usable key was
+/// checked against, so a later process start can check it again before sending the key.
+pub fn key_lookup(store: &crate::KeyStore, entry: &crate::BackendEntry) -> (Option<String>, Option<String>, Option<String>) {
     if key_auth_method(&entry.config.model).is_none() {
-        return (None, None);
+        return (None, None, None);
     }
     let destination = crate::keys::key_destination(entry);
     match store.lookup_for(&entry.config.name, destination.as_deref()) {
-        crate::keys::KeyLookup::Usable(key) => (Some(key), None),
-        crate::keys::KeyLookup::Held(held) => {
-            let err = crate::keys::held_key_error(&entry.config.name, held, true);
-            (
-                None,
-                Some(match err.remediation {
-                    Some(fix) => format!("{} {fix}", err.message),
-                    None => err.message,
-                }),
-            )
-        }
-        crate::keys::KeyLookup::Absent => (None, None),
+        crate::keys::KeyLookup::Usable(key) => (Some(key), None, destination),
+        crate::keys::KeyLookup::Held(held) => (None, Some(held_notice(&entry.config.name, held)), None),
+        crate::keys::KeyLookup::Absent => (None, None, None),
+    }
+}
+
+/// The auth a process start may use: the cached key only while the program that will run is
+/// still the destination it was checked against. A symlink or shim retargeted since the lookup
+/// is another program, so the key is withheld and the re-entry notice takes its place.
+fn auth_for_spawn(
+    auth: Option<(String, String)>,
+    notice: Option<String>,
+    backend: &str,
+    checked: Option<&str>,
+    current: Option<&str>,
+) -> (Option<(String, String)>, Option<String>) {
+    if auth.is_some() && checked.is_some() && checked != current {
+        (None, Some(held_notice(backend, crate::keys::HeldKey::OtherDestination)))
+    } else {
+        (auth, notice)
     }
 }
 /// The arguments after `agent`'s ACP ones that pick `model`; none when its ACP mode isn't known
@@ -941,6 +959,10 @@ pub struct AcpConversation {
     auth: Option<(String, String)>,
     /// Why a saved key was held back (see [`key_lookup`]).
     key_notice: Option<String>,
+    /// The backend and the destination its key was checked against, rechecked at every process
+    /// start (see [`auth_for_spawn`]): a conversation outlives its process, and the program a
+    /// name or shim resolves to can change between starts.
+    key_destination: Option<(crate::BackendEntry, String)>,
     /// The run is in Deep mode; otherwise our CLI the agent runs stays in Clean room.
     deep: bool,
     /// The generation the next spawned process gets ([`Shared::generation`]).
@@ -1056,6 +1078,12 @@ impl AcpConversation {
         self
     }
 
+    /// The backend and destination the auth key was checked against (see [`key_lookup`]).
+    pub fn with_key_destination(mut self, destination: Option<(crate::BackendEntry, String)>) -> Self {
+        self.key_destination = destination;
+        self
+    }
+
     /// Text put before each message, as the CLI runs do (who it works for, how to use our tools).
     pub fn with_preamble(mut self, preamble: String) -> Self {
         self.preamble = preamble;
@@ -1102,6 +1130,7 @@ impl AcpConversation {
             session_config: Vec::new(),
             auth: None,
             key_notice: None,
+            key_destination: None,
             deep: false,
             next_generation: 0,
         }
@@ -1124,9 +1153,14 @@ impl AcpConversation {
         }
         let name = display_for(&self.agent);
         let resume = self.lock().as_ref().and_then(|s| s.core.session_id()).or_else(|| self.resume.clone());
-        let mut core = AcpCore::new(&self.backend, &self.agent, &name, self.cwd.clone(), self.mcp.clone(), resume)
-            .with_auth(self.auth.clone())
-            .with_key_notice(self.key_notice.clone());
+        let (auth, notice) = match &self.key_destination {
+            Some((entry, checked)) => {
+                let current = crate::keys::key_destination(entry);
+                auth_for_spawn(self.auth.clone(), self.key_notice.clone(), &self.backend, Some(checked), current.as_deref())
+            }
+            None => (self.auth.clone(), self.key_notice.clone()),
+        };
+        let mut core = AcpCore::new(&self.backend, &self.agent, &name, self.cwd.clone(), self.mcp.clone(), resume).with_auth(auth).with_key_notice(notice);
         core.question = self.question;
         core.sign_in_fix = self.adapter.sign_in_fix();
         core.typed_mcp = self.adapter.acp_mcp_stdio_type();
@@ -1595,7 +1629,7 @@ mod tests {
             options: crate::BackendOptions { command: Some(std::env::current_exe().unwrap().display().to_string()), ..Default::default() },
         };
         store.set("Devin", "sk-test-legacy").unwrap();
-        let (key, notice) = key_lookup(&store, &devin);
+        let (key, notice, _) = key_lookup(&store, &devin);
         assert_eq!(key, None, "the legacy key isn't handed out");
         let notice = notice.expect("the re-entry notice");
         assert!(notice.contains("needs re-entry for this destination") && notice.contains("wasn't sent"), "{notice}");
@@ -1610,6 +1644,19 @@ mod tests {
             matches!(ev.first(), Some(AgentEvent::Error { remediation: Some(r), .. }) if r.contains("needs re-entry") && !r.contains("refused the key")),
             "{ev:?}"
         );
+    }
+
+    #[test]
+    fn a_restart_withholds_the_key_when_the_program_moved() {
+        let auth = Some(("devin-browser".to_string(), "sk-test".to_string()));
+        let (kept, notice) = auth_for_spawn(auth.clone(), None, "Devin", Some("dest-a"), Some("dest-a"));
+        assert_eq!(kept, auth, "the same destination keeps the key");
+        assert_eq!(notice, None);
+        for current in [Some("dest-b"), None] {
+            let (kept, notice) = auth_for_spawn(auth.clone(), None, "Devin", Some("dest-a"), current);
+            assert_eq!(kept, None, "a retargeted or vanished program gets no key: {current:?}");
+            assert!(notice.is_some_and(|n| n.contains("needs re-entry")), "the refusal reads as re-entry, not rejection");
+        }
     }
 
     #[test]
