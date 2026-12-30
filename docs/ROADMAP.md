@@ -87,6 +87,7 @@ Issues are ranked by people affected and how badly, after leaving out what's alr
 | 3 | R2.9 Everyday use, R2.10 Pinned builds | — | Open to anyone at any time; most lines stand alone |
 | 3 | R2.11 Project goals, R2.12 More asset providers | R2.9's build lock (R2.11); R5.3's spending decision (R2.12's limits) | Goals from two wide PRs (#416, #503), taken on a line at a time |
 | 3 | R2.13 Projects in git, R2.14 The project page, redesigned | R2.14's "go back to this version" waits for R2.13 | R2.14 goes in its listed order, feed first; R2.13 starts with its decision |
+| 3 | R2.15 The app's controls come from Craft UI | R2.14 on `main` | Porting during the redesign would mean redoing reviewed work |
 | 3 | R1.5 | — | Small leftovers |
 | Any | M3: R3.3, R3.9, R3.11 | — | Open lane |
 | Later | R4.1 macOS CLI | **decision** | Not before M5 |
@@ -3245,6 +3246,35 @@ branch and merged into that one after review and green checks.
 - [ ] Queue a follow-up while a build runs, shown in the docked region
 - [ ] Advanced mode: links from the builder's prose to the workbench item it is about; the
       outline of messages, filters and pinning
+
+### R2.15 The app's controls come from Craft UI
+Owner: maintainers · Status: blocked (R2.14 reaches `main` first)
+The desktop app builds every control with egui directly. From `craft-ui` (storytold/craft-libs)
+it uses only the fonts, though the pinned `rev` already carries the shared buttons, fields,
+menus, pickers, tabs, popovers and panels. The other Craft apps are moving to those controls
+(storytold/anicraft #1006), so that a fix to focus, contrast or a control's name for a screen
+reader reaches every app at once (AGENTS.md rule 9). This item ports `crates/ui-egui` after the
+redesign (R2.14) is on `main`. A line per PR; a PR that moves controls changes no behaviour
+(rule 8) and shows its renders in both themes, in Simple and Advanced mode, with the
+accessibility tree read before and after. Layout, windows, the feed and the workbench's drawn
+surfaces stay in the app, as do edits that depend on per-event focus.
+- [ ] Move every storytold/craft-libs crate to one newer `rev` that has the controls the port
+      needs, with the storytold/egui and storytold/winit `rev`s that match it, as its own PR
+      (rule 10)
+- [ ] Install the Craft UI runtime and map the app's theme tokens, sizes, fonts and the Reduce
+      motion setting onto it. Nothing looks different yet, and a test holds the mapping in
+      both themes
+- [ ] Buttons, icon buttons, checkboxes, choices and menu items
+- [ ] Single-line, multi-line and numeric fields, pickers and drop-down lists
+- [ ] Captions, labels, dividers, notices and tooltips
+- [ ] Tabs, popovers, dialogs, the command palette and Settings
+- [ ] The sidebar and the side panel on Craft UI's panels, or a written reason they stay the
+      app's own
+- [ ] What the redesign built that Craft UI lacks (the scroll bar with its rail, the selection
+      column, the "needs you" region, the one motion helper) is offered to storytold/craft-libs,
+      each as its own PR there, instead of staying an app copy
+- [ ] A check that fails when non-test code in `crates/ui-egui` calls an egui control that
+      Craft UI replaces, with a short list of the allowed exceptions
 
 ## M3 Engine depth
 
