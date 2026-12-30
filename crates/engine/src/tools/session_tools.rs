@@ -1061,7 +1061,10 @@ mod tests {
         std::fs::write(&path, bundle(json!([bundle_record(1).1]), json!([question("Where is the key?")])).to_string()).unwrap();
         let err = import(&e, &path).unwrap_err();
         assert_eq!(err.code, craft_anything_evidence::ErrorCode::EvidenceHashMismatch);
-        { let s = e.session(); assert_eq!((s.unknowns().count(), s.ledger_len()), (0, 0)); }
+        {
+            let s = e.session();
+            assert_eq!((s.unknowns().count(), s.ledger_len()), (0, 0));
+        }
         assert!(Project::open(&root).unwrap().load_unknowns().unwrap().is_empty(), "nothing is written to the project");
     }
 
@@ -1086,7 +1089,10 @@ mod tests {
             std::fs::write(&path, case.to_string()).unwrap();
             let err = import(&e, &path).unwrap_err();
             assert_eq!(err.code, craft_anything_evidence::ErrorCode::BadInput, "case {i}: {}", err.message);
-            { let s = e.session(); assert_eq!((s.unknowns().count(), s.ledger_len()), (0, 0), "case {i}"); }
+            {
+                let s = e.session();
+                assert_eq!((s.unknowns().count(), s.ledger_len()), (0, 0), "case {i}");
+            }
         }
         let project = Project::open(&root).unwrap();
         assert!(project.load_unknowns().unwrap().is_empty());
