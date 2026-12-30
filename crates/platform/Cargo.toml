@@ -50,7 +50,7 @@ objc2-app-kit = { version = "0.3", default-features = false, features = ["std", 
 objc2 = { version = "0.6", default-features = false, features = ["std"] }
 
 [target.'cfg(unix)'.dependencies]
-nix = { version = "0.31", default-features = false, features = ["signal", "process"] }
+nix = { version = "0.31", default-features = false, features = ["signal", "process", "fs"] }
 
 [target.'cfg(windows)'.dependencies]
 # The creation-flags type process-wrap takes (already in the tree through it), and the handle
