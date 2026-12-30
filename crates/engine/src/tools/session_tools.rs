@@ -523,43 +523,97 @@ fn core_evidence_import(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOutput, 
     if v.get("format").and_then(Value::as_str) != Some(BUNDLE_FORMAT) {
         return Err(ToolError::invalid("not a Craft Anything evidence bundle"));
     }
+    // Everything the bundle says is checked before anything is stored, so a bundle that is refused
+    // leaves the project as it was. The exporter always writes both arrays, `complete` and `record_count`.
+    let records = bundle_array(&v, "records")?;
+    let unknown_entries = bundle_array(&v, "unknowns")?;
     // A bundle from before completeness was recorded says nothing about it: keep that as not
-    // recorded (`null`), not as recorded incomplete.
-    let complete = v.get("complete").and_then(Value::as_bool);
-    let declared = v.get("record_count").and_then(Value::as_u64);
-    let mut imported = 0usize;
-    let mut rejected = Vec::new();
-    for r in v.get("records").and_then(Value::as_array).into_iter().flatten() {
-        match serde_json::from_value::<Evidence>(r.clone()) {
-            Ok(e) if e.verify() => {
-                ctx.session.record(e)?;
-                imported += 1;
+    // recorded (`null`), not as recorded incomplete. When it is recorded, it must be a bool.
+    let complete = match v.get("complete") {
+        None => None,
+        Some(c) => Some(c.as_bool().ok_or_else(|| ToolError::invalid("not a valid bundle: \"complete\" must be true or false"))?),
+    };
+    let declared = match v.get("record_count") {
+        None => None,
+        Some(c) => {
+            let n = c.as_u64().ok_or_else(|| ToolError::invalid("not a valid bundle: \"record_count\" must be a whole number"))?;
+            if n != records.len() as u64 {
+                return Err(ToolError::invalid(format!("not a valid bundle: record_count is {n}, but it holds {} records", records.len())));
             }
+            Some(n)
+        }
+    };
+    let mut valid = Vec::new();
+    let mut rejected = Vec::new();
+    for r in records {
+        match serde_json::from_value::<Evidence>(r.clone()) {
+            Ok(e) if e.verify() => valid.push(e),
             Ok(e) => rejected.push(e.id),
             Err(_) => rejected.push("unparseable".into()),
         }
     }
-    let mut unknowns_added = 0usize;
-    for u in v.get("unknowns").and_then(Value::as_array).into_iter().flatten() {
-        if let Ok(u) = serde_json::from_value::<Unknown>(u.clone())
-            && ctx.session.unknown(&u.id).is_none()
-        {
-            ctx.session.put_unknown(u)?;
-            unknowns_added += 1;
-        }
-    }
-    if !rejected.is_empty() && imported == 0 {
+    if !rejected.is_empty() && valid.is_empty() {
         return Err(ToolError::new(ErrorCode::EvidenceHashMismatch, format!("{} records failed their integrity check", rejected.len()))
             .with_details(json!({"rejected": rejected})));
+    }
+    let mut unknowns = Vec::new();
+    let mut unknowns_rejected = 0usize;
+    for u in unknown_entries {
+        match serde_json::from_value::<Unknown>(u.clone()) {
+            Ok(u) => unknowns.push(u),
+            Err(_) => unknowns_rejected += 1,
+        }
+    }
+    // Storing can still fail. Then what was stored before stays (nothing is rolled back), and the error says so.
+    let (mut imported, mut unknowns_added) = (0usize, 0usize);
+    for e in valid {
+        if let Err(error) = ctx.session.record(e) {
+            return Err(partial_import_error(error, imported, unknowns_added, &rejected));
+        }
+        imported += 1;
+    }
+    for u in unknowns {
+        if ctx.session.unknown(&u.id).is_some() {
+            continue;
+        }
+        if let Err(error) = ctx.session.put_unknown(u) {
+            return Err(partial_import_error(error, imported, unknowns_added, &rejected));
+        }
+        unknowns_added += 1;
     }
     Ok(ToolOutput::Value(json!({
         "imported": imported,
         "rejected": rejected,
         "unknowns_added": unknowns_added,
+        "unknowns_rejected": unknowns_rejected,
         "total": ctx.session.ledger_len(),
         "bundle_complete": complete,
         "bundle_record_count": declared,
     })))
+}
+
+/// The array `key` of a bundle. Absent or of another type is an invalid bundle, not an empty one.
+fn bundle_array<'a>(v: &'a Value, key: &str) -> Result<&'a Vec<Value>, ToolError> {
+    v.get(key).and_then(Value::as_array).ok_or_else(|| ToolError::invalid(format!("not a valid bundle: \"{key}\" must be a list")))
+}
+
+/// The error for a storage failure part way through an import. It names what was already stored,
+/// which is kept: the import is partial, not rolled back.
+fn partial_import_error(error: ToolError, imported: usize, unknowns_added: usize, rejected: &[String]) -> ToolError {
+    let partly = imported + unknowns_added > 0;
+    let mut error = error.with_details(json!({
+        "partially_applied": partly,
+        "imported": imported,
+        "unknowns_added": unknowns_added,
+        "rejected": rejected,
+    }));
+    if partly {
+        error.message = format!(
+            "{} The import partly applied: {imported} record(s) and {unknowns_added} open question(s) were stored before this and are kept; the rest of the bundle was not imported.",
+            error.message
+        );
+    }
+    error
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
@@ -952,5 +1006,136 @@ mod tests {
         let r = e.call("core_evidence_import", json!({"path": path}), CallOptions::new(Caller::Cli)).unwrap().to_json();
         assert!(r["result"]["bundle_complete"].is_null(), "{}", r["result"]);
         assert!(r["result"]["bundle_record_count"].is_null(), "{}", r["result"]);
+    }
+
+    /// A stored record, as a bundle entry, and the same entry changed after it was made (so it fails its check).
+    fn bundle_record(n: i64) -> (Value, Value) {
+        let ev = craft_anything_evidence::EvidenceBuilder::new(
+            "x",
+            craft_anything_evidence::Subject::default(),
+            craft_anything_evidence::Environment::builtin(true),
+        )
+        .result(json!(n))
+        .build()
+        .unwrap();
+        let good = serde_json::to_value(&ev).unwrap();
+        let mut bad = good.clone();
+        bad["result"] = json!(n + 100);
+        (good, bad)
+    }
+
+    fn question(text: &str) -> Value {
+        serde_json::to_value(craft_anything_evidence::Unknown::new(text, "native", craft_anything_evidence::Severity::High)).unwrap()
+    }
+
+    fn bundle(records: Value, unknowns: Value) -> Value {
+        let count = records.as_array().map_or(0, Vec::len);
+        json!({"format": super::BUNDLE_FORMAT, "version": 1, "complete": true, "record_count": count, "records": records, "unknowns": unknowns})
+    }
+
+    fn edited(base: &Value, edit: impl FnOnce(&mut Value)) -> Value {
+        let mut b = base.clone();
+        edit(&mut b);
+        b
+    }
+
+    fn project_session(dir: &std::path::Path) -> (std::path::PathBuf, Engine) {
+        let root = dir.join("p.cany");
+        let project = Project::create(&root, "p", Purpose::Education).unwrap();
+        let mut s = crate::testing::session();
+        s.open_project(project).unwrap();
+        (root, Engine::new(s))
+    }
+
+    fn import(e: &Engine, path: &std::path::Path) -> Result<Value, craft_anything_evidence::ToolError> {
+        e.call("core_evidence_import", json!({"path": path}), CallOptions::new(Caller::Cli)).map(|o| o.to_json())
+    }
+
+    /// A bundle whose records all fail their integrity check is refused before anything is stored, so
+    /// the valid open question in it is neither in the project nor in the session.
+    #[test]
+    fn a_bundle_of_only_refused_records_changes_nothing() {
+        let dir = tempfile::tempdir().unwrap();
+        let (root, e) = project_session(dir.path());
+        let path = dir.path().join("b.json");
+        std::fs::write(&path, bundle(json!([bundle_record(1).1]), json!([question("Where is the key?")])).to_string()).unwrap();
+        let err = import(&e, &path).unwrap_err();
+        assert_eq!(err.code, craft_anything_evidence::ErrorCode::EvidenceHashMismatch);
+        {
+            let s = e.session();
+            assert_eq!((s.unknowns().count(), s.ledger_len()), (0, 0));
+        }
+        assert!(Project::open(&root).unwrap().load_unknowns().unwrap().is_empty(), "nothing is written to the project");
+    }
+
+    /// Records or unknowns that are missing or of the wrong type, a record count that doesn't match, and a
+    /// `complete` that isn't a bool are invalid bundles: refused before anything is stored.
+    #[test]
+    fn a_malformed_bundle_is_refused_before_anything_is_stored() {
+        let dir = tempfile::tempdir().unwrap();
+        let (root, e) = project_session(dir.path());
+        let base = bundle(json!([bundle_record(2).0]), json!([question("Where is the loop?")]));
+        let cases = [
+            edited(&base, |b| drop(b.as_object_mut().unwrap().remove("records"))),
+            edited(&base, |b| b["records"] = json!({})),
+            edited(&base, |b| drop(b.as_object_mut().unwrap().remove("unknowns"))),
+            edited(&base, |b| b["unknowns"] = json!("none")),
+            edited(&base, |b| b["record_count"] = json!(2)),
+            edited(&base, |b| b["record_count"] = json!(-1)),
+            edited(&base, |b| b["complete"] = json!("yes")),
+        ];
+        let path = dir.path().join("b.json");
+        for (i, case) in cases.iter().enumerate() {
+            std::fs::write(&path, case.to_string()).unwrap();
+            let err = import(&e, &path).unwrap_err();
+            assert_eq!(err.code, craft_anything_evidence::ErrorCode::BadInput, "case {i}: {}", err.message);
+            {
+                let s = e.session();
+                assert_eq!((s.unknowns().count(), s.ledger_len()), (0, 0), "case {i}");
+            }
+        }
+        let project = Project::open(&root).unwrap();
+        assert!(project.load_unknowns().unwrap().is_empty());
+        assert!(project.load_evidence(base["records"][0]["id"].as_str().unwrap()).is_err(), "no record is stored");
+    }
+
+    /// A bundle with some refused entries still imports the valid ones and lists the refused ones; an
+    /// open question that can't be read is counted, not skipped silently.
+    #[test]
+    fn a_mixed_bundle_imports_what_is_valid_and_lists_what_is_not() {
+        let dir = tempfile::tempdir().unwrap();
+        let (_, e) = project_session(dir.path());
+        let path = dir.path().join("b.json");
+        let b = bundle(json!([bundle_record(3).0, bundle_record(4).1, {"garbage": 1}]), json!([question("Where?"), {"garbage": true}]));
+        std::fs::write(&path, b.to_string()).unwrap();
+        let r = import(&e, &path).unwrap();
+        assert_eq!(r["result"]["imported"], 1);
+        assert_eq!(r["result"]["rejected"].as_array().map(Vec::len), Some(2), "{r}");
+        assert_eq!(r["result"]["unknowns_added"], 1);
+        assert_eq!(r["result"]["unknowns_rejected"], 1);
+        assert_eq!(r["result"]["total"], 1);
+    }
+
+    /// A storage failure part way through: the open question can't be written (a folder is in its
+    /// place). The record stored before it is kept, and the error says so.
+    #[test]
+    fn a_storage_failure_part_way_through_an_import_says_what_was_kept() {
+        let dir = tempfile::tempdir().unwrap();
+        let (root, e) = project_session(dir.path());
+        let q = question("Where is the key?");
+        std::fs::create_dir(root.join("unknowns").join(format!("{}.json", q["id"].as_str().unwrap()))).unwrap();
+        let (good, _) = bundle_record(5);
+        let path = dir.path().join("b.json");
+        std::fs::write(&path, bundle(json!([good]), json!([q])).to_string()).unwrap();
+        let err = import(&e, &path).unwrap_err();
+        let details = err.details.clone().expect("the error says what was stored");
+        assert_eq!(
+            (details["partially_applied"].clone(), details["imported"].clone(), details["unknowns_added"].clone()),
+            (json!(true), json!(1), json!(0)),
+            "{details}"
+        );
+        assert!(err.message.contains("partly applied"), "{}", err.message);
+        assert_eq!(e.session().ledger_len(), 1);
+        assert!(Project::open(&root).unwrap().load_evidence(good["id"].as_str().unwrap()).is_ok(), "the stored record is kept");
     }
 }
