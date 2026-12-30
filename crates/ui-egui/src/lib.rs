@@ -424,6 +424,8 @@ pub struct TargetInfo {
     pub path: PathBuf,
     pub sha256: String,
     pub bytes: Arc<[u8]>,
+    /// Whether the built-in decoder can read this target's code (native kinds only).
+    pub decoder: bool,
 }
 
 /// Cached choices and editable values for one backend/model. Changes save immediately; controls
@@ -1214,6 +1216,7 @@ impl CraftApp {
             return;
         }
         let Some(s) = self.engine.try_session() else { return };
+        let previous = &self.view.targets;
         let targets = s
             .targets()
             .map(|t| TargetInfo {
@@ -1223,6 +1226,12 @@ impl CraftApp {
                 path: t.target.path.clone(),
                 sha256: t.target.sha256.clone(),
                 bytes: t.target.bytes.clone(),
+                // Parsing the image to learn this is done once per file, not per refresh.
+                decoder: previous
+                    .iter()
+                    .find(|p| p.sha256 == t.target.sha256)
+                    .map(|p| p.decoder)
+                    .unwrap_or_else(|| craft_anything_engine::tools::native_common::decoder_supported(&t.target)),
             })
             .collect();
         let project_root = s.project.as_ref().map(|p| p.root.clone());

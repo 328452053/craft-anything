@@ -124,13 +124,18 @@ const NATIVE_LOCAL: [(&str, &str); 3] = [
     ("How is it laid out in sections?", "native_sections_list"),
 ];
 
+/// Without a decoder for its architecture the strings and names tools refuse the image, so only
+/// the sections question, which just parses it, is offered.
+const NATIVE_LOCAL_NO_DECODER: [(&str, &str); 1] = [("How is it laid out in sections?", "native_sections_list")];
+
 /// The questions a target card offers without an AI, each with the tool that answers it. Other
 /// kinds have none yet: a tool is added here only once it's checked to exist, take `{}` and answer
 /// its question, and until then a kind gets no suggestion rather than a first-look repeat.
-pub fn local_suggestions(kind: TargetKind) -> &'static [(&'static str, &'static str)] {
+pub fn local_suggestions(kind: TargetKind, decoder: bool) -> &'static [(&'static str, &'static str)] {
     use TargetKind::*;
     match kind {
-        Elf | Pe | MachO | MachOFat | DosCom | RawBinary => &NATIVE_LOCAL,
+        Elf | Pe | MachO | MachOFat | DosCom | RawBinary if decoder => &NATIVE_LOCAL,
+        Elf | Pe | MachO | MachOFat | DosCom | RawBinary => &NATIVE_LOCAL_NO_DECODER,
         _ => &[],
     }
 }
@@ -145,13 +150,13 @@ pub fn is_local_tool(tool: &str) -> bool {
 /// means the question goes to the AI, or is the general list with no target open. With no AI and a
 /// target open, only local questions are offered, and none in Clean room, whose listing tools are
 /// Deep-only (clean_room::TOOLS), so they would only bounce off the Deep-mode modal.
-pub fn suggestions(kind: Option<TargetKind>, ai_set_up: bool, clean_room: bool) -> Vec<(&'static str, Option<&'static str>)> {
+pub fn suggestions(kind: Option<TargetKind>, ai_set_up: bool, clean_room: bool, decoder: bool) -> Vec<(&'static str, Option<&'static str>)> {
     match kind {
         Some(k) if !ai_set_up => {
             if clean_room {
                 Vec::new()
             } else {
-                local_suggestions(k).iter().map(|&(q, tool)| (q, Some(tool))).collect()
+                local_suggestions(k, decoder).iter().map(|&(q, tool)| (q, Some(tool))).collect()
             }
         }
         _ => suggestions_for_kind(kind).into_iter().map(|q| (q, None)).collect(),
@@ -240,11 +245,12 @@ fn target_card(app: &mut CraftApp, ui: &mut Ui) {
         widgets::caption(ui, "Try asking");
         ui.add_space(theme::space::XS);
         let kind = app.view.active_target().map(|t| t.kind);
+        let decoder = app.view.active_target().is_some_and(|t| t.decoder);
         let ai_set_up = app.state.backend.is_some();
         let clean_room = app.view.clean_room;
         ui.spacing_mut().item_spacing.y = theme::space::SM;
         ui.with_layout(egui::Layout::top_down_justified(egui::Align::Min), |ui| {
-            for (q, tool) in suggestions(kind, ai_set_up, clean_room) {
+            for (q, tool) in suggestions(kind, ai_set_up, clean_room, decoder) {
                 if widgets::suggestion(ui, q).clicked() {
                     match tool {
                         Some(tool) => app.ask_local(&tr(q), tool),
@@ -255,7 +261,7 @@ fn target_card(app: &mut CraftApp, ui: &mut Ui) {
         });
         // Without an AI, a target with no local questions (Clean room, or a kind the built-in
         // engines can't answer for yet) has none to offer: say why instead of an empty card.
-        if kind.is_some() && !ai_set_up && suggestions(kind, ai_set_up, clean_room).is_empty() {
+        if kind.is_some() && !ai_set_up && suggestions(kind, ai_set_up, clean_room, decoder).is_empty() {
             let why = if clean_room {
                 tr("Clean room: nothing inside the original is read. We work from what you can see: pictures, the page as a visitor sees it, and watching it run.")
             } else {
@@ -915,17 +921,17 @@ mod tests {
     #[test]
     fn every_kind_has_ai_suggestions() {
         for k in [TargetKind::Elf, TargetKind::Apk, TargetKind::Asar, TargetKind::Text, TargetKind::Unknown, TargetKind::Directory] {
-            assert!(suggestions(Some(k), true, false).len() >= 2, "{k:?}");
-            assert!(suggestions(Some(k), true, true).len() >= 2, "{k:?} in Clean room");
+            assert!(suggestions(Some(k), true, false, true).len() >= 2, "{k:?}");
+            assert!(suggestions(Some(k), true, true, true).len() >= 2, "{k:?} in Clean room");
         }
-        assert!(!suggestions(None, true, false).is_empty());
+        assert!(!suggestions(None, true, false, true).is_empty());
         assert!(describe_value(&serde_json::json!({"a_b": 1})).contains("a b"));
     }
 
     /// With no AI and no target, the general questions stay as they were.
     #[test]
     fn no_target_without_an_ai_keeps_the_general_questions() {
-        let general = suggestions(None, false, false);
+        let general = suggestions(None, false, false, true);
         assert!(general.iter().any(|(q, _)| *q == "What can Craft Anything do?"), "{general:?}");
         assert!(general.iter().all(|(_, tool)| tool.is_none()), "general questions go to the AI path: {general:?}");
     }
@@ -933,20 +939,33 @@ mod tests {
     /// The AI's list is unchanged, network question included, and Clean room doesn't alter it.
     #[test]
     fn with_an_ai_the_program_questions_are_unchanged() {
-        let ai = suggestions(Some(TargetKind::Elf), true, false);
+        let ai = suggestions(Some(TargetKind::Elf), true, false, true);
         assert!(ai.contains(&("What does it send over the internet?", None)), "{ai:?}");
         assert!(ai.contains(&("Is it safe to run?", None)), "{ai:?}");
-        assert_eq!(suggestions(Some(TargetKind::Elf), true, true), ai);
+        assert_eq!(suggestions(Some(TargetKind::Elf), true, true, true), ai);
     }
 
     /// Without an AI, a native program is offered exactly its local questions, each with its tool.
     #[test]
     fn without_an_ai_a_native_program_gets_only_the_local_answers() {
         for k in [TargetKind::Elf, TargetKind::Pe, TargetKind::MachO, TargetKind::MachOFat, TargetKind::DosCom, TargetKind::RawBinary] {
-            let offered = suggestions(Some(k), false, false);
-            let local: Vec<_> = local_suggestions(k).iter().map(|&(q, tool)| (q, Some(tool))).collect();
+            let offered = suggestions(Some(k), false, false, true);
+            let local: Vec<_> = local_suggestions(k, true).iter().map(|&(q, tool)| (q, Some(tool))).collect();
             assert_eq!(offered, local, "{k:?}");
             assert_eq!(offered.len(), 3, "{k:?}");
+        }
+    }
+
+    /// Without a decoder for its architecture, only the sections question is offered: the
+    /// strings and names tools would refuse the image instead of answering.
+    #[test]
+    fn without_a_decoder_only_the_sections_question_is_offered() {
+        for k in [TargetKind::Elf, TargetKind::Pe, TargetKind::MachO, TargetKind::MachOFat, TargetKind::DosCom, TargetKind::RawBinary] {
+            assert_eq!(
+                suggestions(Some(k), false, false, false),
+                vec![("How is it laid out in sections?", Some("native_sections_list"))],
+                "{k:?}"
+            );
         }
     }
 
@@ -955,7 +974,7 @@ mod tests {
     fn local_tools_are_distinct_and_none_repeats_the_first_look() {
         const FIRST_LOOK: [&str; 4] = ["core_target_triage", "core_overview_show", "native_overview", "core_session_show"];
         let registry = craft_anything_engine::Registry::with_all_tools();
-        let local = local_suggestions(TargetKind::Elf);
+        let local = local_suggestions(TargetKind::Elf, true);
         let mut tools: Vec<&str> = local.iter().map(|&(_, tool)| tool).collect();
         for &tool in &tools {
             assert!(!FIRST_LOOK.contains(&tool), "{tool} repeats the first look");
@@ -973,7 +992,7 @@ mod tests {
     fn local_questions_claim_nothing_the_tools_cannot_show() {
         const CLAIMS: [&str; 8] = ["safe", "internet", "server", "website", "send", "file", "track", "permission"];
         for k in [TargetKind::Elf, TargetKind::Pe, TargetKind::MachO, TargetKind::MachOFat, TargetKind::DosCom, TargetKind::RawBinary] {
-            for (q, _) in local_suggestions(k) {
+            for (q, _) in local_suggestions(k, true) {
                 let lower = q.to_lowercase();
                 assert!(CLAIMS.iter().all(|c| !lower.contains(c)), "{q:?} promises more than its tool shows");
             }
@@ -1001,8 +1020,8 @@ mod tests {
             TargetKind::Text,
             TargetKind::Unknown,
         ] {
-            assert!(local_suggestions(k).is_empty(), "{k:?}");
-            assert!(suggestions(Some(k), false, false).is_empty(), "{k:?} would repeat the first look");
+            assert!(local_suggestions(k, true).is_empty(), "{k:?}");
+            assert!(suggestions(Some(k), false, false, true).is_empty(), "{k:?} would repeat the first look");
         }
     }
 
@@ -1010,9 +1029,9 @@ mod tests {
     #[test]
     fn clean_room_without_an_ai_offers_no_target_questions() {
         for k in [TargetKind::Elf, TargetKind::Pe, TargetKind::Apk, TargetKind::Text] {
-            assert!(suggestions(Some(k), false, true).is_empty(), "{k:?}");
+            assert!(suggestions(Some(k), false, true, true).is_empty(), "{k:?}");
         }
-        for &(_, tool) in local_suggestions(TargetKind::Elf) {
+        for &(_, tool) in local_suggestions(TargetKind::Elf, true) {
             assert!(!craft_anything_engine::clean_room::allows(tool), "{tool} runs in Clean room, so it needn't be Deep-only here");
         }
     }
