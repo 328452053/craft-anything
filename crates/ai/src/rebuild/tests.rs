@@ -3449,8 +3449,13 @@ mod picking_up_a_build {
     #[test]
     fn a_paused_new_api_conversation_is_carried_on() {
         let call = json!({"tool_calls": [{"index": 0, "id": "list-1", "type": "function", "function": {"name": "build_files_list", "arguments": "{}"}}]});
-        let (b, ws, _) = asked_of_an_api_builder(vec![api_says(call, "tool_calls")]);
+        let (b, mut ws, _) = asked_of_an_api_builder(vec![api_says(call, "tool_calls")]);
+        // The previous build finished and was awaiting its check when the fresh message arrived:
+        // this turn clears that in memory, and recording the new conversation must not restore it.
+        ws.manifest.awaiting_check = true;
+        ws.save().unwrap();
         assert_eq!(run_api_builder(&b, &ws, true), (false, true));
+        assert!(!Workspace::open(&ws.root).unwrap().manifest.awaiting_check, "a paused builder turn is not awaiting check");
         let kept = transcript_of(&ws);
         assert!(kept.contains("list-1") && !kept.contains("THE OLD TALK"), "the new conversation is kept: {kept}");
         assert!(!Workspace::open(&ws.root).unwrap().manifest.fresh_conversation, "it has started, so the next run doesn't start another");
@@ -5266,6 +5271,29 @@ fn decompiling_once_is_remembered_by_the_project() {
     assert!(ws.manifest.decompiled, "the decompile is seen by its MCP name");
     ws.save().unwrap();
     assert!(Workspace::open(&ws.root).unwrap().manifest.decompiled, "a later run reads it from craft.json");
+}
+
+/// A spending raise allowed mid-turn reloads the saved manifest: a decompile this turn did
+/// (in memory only until a save) and the awaiting-check flag it cleared survive the reload,
+/// in memory and on disk, beside the raised limit.
+#[test]
+fn a_mid_turn_spending_raise_keeps_the_decompile_and_cleared_check_flag() {
+    let d = tempfile::tempdir().unwrap();
+    let mut ws = Workspace::create(d.path(), "Sim", "Recreate this game", TargetRef::None).unwrap();
+    ws.set_person(|m| m.build_budget_usd = Some(10.0)).unwrap();
+    ws.manifest.awaiting_check = true;
+    ws.save().unwrap();
+    // This turn cleared the flag before the builder started and decompiled during it;
+    // neither is saved yet when the held request is allowed and the limit raised.
+    ws.manifest.awaiting_check = false;
+    ws.manifest.decompiled = true;
+    Worker::raise_limit(&mut ws, 10.0, 20.0).unwrap();
+    assert!(ws.manifest.decompiled, "the decompile survives in memory");
+    assert!(!ws.manifest.awaiting_check, "the cleared flag is not restored");
+    let saved = Workspace::open(&ws.root).unwrap().manifest;
+    assert_eq!(saved.build_budget_usd, Some(20.0), "the raise is saved");
+    assert!(saved.decompiled, "the decompile is saved with the raise");
+    assert!(!saved.awaiting_check, "the cleared flag is saved with the raise");
 }
 
 /// A builder on an API model that asks for consent: a Build tool, then a plugin's tool.

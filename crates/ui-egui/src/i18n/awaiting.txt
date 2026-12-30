@@ -263,4 +263,5 @@ Saved key needs re-entry
 Saved key couldn't be read
 A key is saved for this AI, but not for this address, so it isn't sent. Enter it again above to use it here, or forget it if this server needs no key.
 Whether a key is saved for this AI couldn't be read, so no saved key is sent. Unlock the system keychain, then reopen Settings.
+It ran and finished.
 Built by: {choice}
