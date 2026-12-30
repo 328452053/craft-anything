@@ -1885,6 +1885,12 @@ impl Worker {
     /// Raise the spending limit from `limit` to `to`, as the person allowed on the card; a limit they
     /// changed while the card waited is theirs, and is kept (the caller checks again).
     fn raise_limit(ws: &mut Workspace, limit: f64, to: f64) -> Result<(), ToolError> {
+        // A raise can land mid-turn, when a decompile this turn did and the awaiting-check flag
+        // it cleared are only in memory: `try_set_person` reloads the saved manifest, so both
+        // go in the closure or the reload drops the decompile (and the finished turn is sent
+        // back for one it already did) and restores a check-only next run.
+        let decompiled = ws.manifest.decompiled;
+        let awaiting_check = ws.manifest.awaiting_check;
         let mut changed = false;
         ws.try_set_person(|m| {
             changed = !spending::raise_still_applies(limit, m.build_budget());
@@ -1892,6 +1898,8 @@ impl Worker {
                 return Err(ToolError::invalid("the limit changed while the card waited"));
             }
             m.build_budget_usd = Some(to);
+            m.decompiled |= decompiled;
+            m.awaiting_check = awaiting_check;
             Ok(())
         })
         .or_else(|e| if changed { Ok(()) } else { Err(e) })

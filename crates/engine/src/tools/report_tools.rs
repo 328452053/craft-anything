@@ -209,7 +209,17 @@ fn core_report_write(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOutput, Too
     // count is said plainly rather than calling the appendix complete (export evidence for everything).
     // Only stored records count as stored: a session-only record listed in the appendix does not
     // make a stored one any less omitted.
-    let stored_ids: std::collections::BTreeSet<String> = ctx.session.stored_evidence_ids().into_iter().collect();
+    // An unreadable store is an error, not an empty one: the report must not state a stored
+    // count it could not read, and nothing is written when it can't.
+    let stored_ids: std::collections::BTreeSet<String> = ctx
+        .session
+        .stored_evidence_ids()
+        .map_err(|e| {
+            ToolError::new(e.code, format!("The project's evidence store can't be read ({}), so the report can't say how much evidence is stored.", e.message))
+                .with_remediation("Nothing was written. Put the evidence folder right, or restore it from a copy, then try again.")
+        })?
+        .into_iter()
+        .collect();
     let stored = stored_ids.len();
     let listed_stored = records.iter().filter(|e| stored_ids.contains(&e.id)).count();
 
@@ -1019,5 +1029,29 @@ mod tests {
         let html = call(&e, "core_report_write", json!({"format": "html"})).unwrap()["result"]["report"].as_str().unwrap().to_string();
         assert!(html.contains("Evidence ledger (0 of 3 stored records)"), "{html}");
         assert!(html.contains("3 older evidence record(s) are stored in the project but are not listed here"), "{html}");
+    }
+
+    /// An evidence store that can't be read is an error, never an empty store: the report does
+    /// not state a stored count it could not read, and a report to a file writes nothing.
+    #[test]
+    fn a_report_refuses_when_the_evidence_store_cannot_be_read() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("unreadable.cany");
+        let mut s = crate::testing::session();
+        s.open_project(Project::create(&root, "unreadable", Purpose::Education).unwrap()).unwrap();
+        let e = Engine::new(s);
+        let ev = EvidenceBuilder::new("core_overview_show", Subject::default(), Environment::builtin(true)).result(json!({"tag": "stored"})).build().unwrap();
+        e.session().record(ev).unwrap();
+        e.session().clear_ledger();
+        // A shard that is a file, not a folder, so its contents can't be listed.
+        std::fs::write(root.join("evidence").join("zz"), b"not a folder").unwrap();
+
+        let err = call(&e, "core_report_write", json!({})).unwrap_err();
+        assert!(err.message.contains("evidence store can't be read"), "{}", err.message);
+        let out = dir.path().join("report.md");
+        assert!(call(&e, "core_report_write", json!({"path": out})).is_err());
+        assert!(!out.exists(), "nothing written");
+        // Leaving the appendix out does not help: the result still states the stored count.
+        assert!(call(&e, "core_report_write", json!({"include_evidence": false})).is_err());
     }
 }

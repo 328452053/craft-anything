@@ -5273,6 +5273,29 @@ fn decompiling_once_is_remembered_by_the_project() {
     assert!(Workspace::open(&ws.root).unwrap().manifest.decompiled, "a later run reads it from craft.json");
 }
 
+/// A spending raise allowed mid-turn reloads the saved manifest: a decompile this turn did
+/// (in memory only until a save) and the awaiting-check flag it cleared survive the reload,
+/// in memory and on disk, beside the raised limit.
+#[test]
+fn a_mid_turn_spending_raise_keeps_the_decompile_and_cleared_check_flag() {
+    let d = tempfile::tempdir().unwrap();
+    let mut ws = Workspace::create(d.path(), "Sim", "Recreate this game", TargetRef::None).unwrap();
+    ws.manifest.build_budget_usd = Some(10.0);
+    ws.manifest.awaiting_check = true;
+    ws.save().unwrap();
+    // This turn cleared the flag before the builder started and decompiled during it;
+    // neither is saved yet when the held request is allowed and the limit raised.
+    ws.manifest.awaiting_check = false;
+    ws.manifest.decompiled = true;
+    Worker::raise_limit(&mut ws, 10.0, 20.0).unwrap();
+    assert!(ws.manifest.decompiled, "the decompile survives in memory");
+    assert!(!ws.manifest.awaiting_check, "the cleared flag is not restored");
+    let saved = Workspace::open(&ws.root).unwrap().manifest;
+    assert_eq!(saved.build_budget_usd, Some(20.0), "the raise is saved");
+    assert!(saved.decompiled, "the decompile is saved with the raise");
+    assert!(!saved.awaiting_check, "the cleared flag is saved with the raise");
+}
+
 /// A builder on an API model that asks for consent: a Build tool, then a plugin's tool.
 #[derive(Default)]
 struct AsksConsent {

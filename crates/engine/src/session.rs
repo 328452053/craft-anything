@@ -519,11 +519,12 @@ impl Session {
 
     /// The ids of the evidence records the project stores (the ones this session holds in memory
     /// or not). Without a project, none are stored: records in memory are session-only. A store
-    /// folder that can't be read is left out, as in [`Project::evidence_ids`].
-    pub fn stored_evidence_ids(&self) -> Vec<String> {
+    /// folder that can't be read is an error, never a shorter list: a caller stating how much
+    /// evidence is stored must not present an unreadable store as a smaller or empty one.
+    pub fn stored_evidence_ids(&self) -> Result<Vec<String>, ToolError> {
         match &self.project {
-            Some(project) => project.evidence_ids(),
-            None => Vec::new(),
+            Some(project) => project.evidence_ids_checked(),
+            None => Ok(Vec::new()),
         }
     }
 
