@@ -245,15 +245,24 @@ fn write_impl(path: &Path, bytes: &[u8], private: bool) -> Result<(), ToolError>
     };
     std::fs::create_dir_all(&dir).map_err(|e| ToolError::io(dir.display(), e))?;
     let existing_perms = std::fs::metadata(path).ok().map(|m| m.permissions());
-    let (tmp, mut f) = create_temp(&dir, path, private, &COUNTER)?;
+    // A new file's final permissions are the folder's default, noted from an empty probe file
+    // before the temporary file exists: the temporary file itself is private from its first open,
+    // so its own creation says nothing about the default, and chmodding it after a default-mode
+    // creation would leave a window in which another process could open it and keep a readable
+    // descriptor. The final permissions are applied only once the contents are complete.
+    let final_perms = match (private, existing_perms) {
+        (true, _) => None,
+        (false, Some(perms)) => Some(perms),
+        (false, None) => Some(default_permissions(&dir, path)?),
+    };
+    let (tmp, mut f) = create_temp(&dir, path, true, &COUNTER)?;
     let result = (|| {
-        if private {
-            set_private(&tmp)?;
-        } else if let Some(p) = existing_perms {
-            std::fs::set_permissions(&tmp, p).map_err(|e| ToolError::io(tmp.display(), e))?;
-        }
         f.write_all(bytes).map_err(|e| ToolError::io(tmp.display(), e))?;
         f.sync_all().map_err(|e| ToolError::io(tmp.display(), e))?;
+        match &final_perms {
+            Some(perms) => std::fs::set_permissions(&tmp, perms.clone()).map_err(|e| ToolError::io(tmp.display(), e))?,
+            None => set_private(&tmp)?,
+        }
         drop(f);
         rename_retrying(&tmp, path).map_err(|e| ToolError::io(path.display(), e))
     })();
@@ -261,6 +270,18 @@ fn write_impl(path: &Path, bytes: &[u8], private: bool) -> Result<(), ToolError>
         let _ = std::fs::remove_file(&tmp);
     }
     result
+}
+
+/// The permissions a new file in `dir` gets by default, read from an empty probe file created
+/// there and removed again. Nothing is ever written to the probe, so its default permissions
+/// expose nothing; it exists only because the temporary files that carry contents are created
+/// private (mode 0600 on Unix) from their first open and so cannot report the default.
+fn default_permissions(dir: &Path, destination: &Path) -> Result<std::fs::Permissions, ToolError> {
+    let (probe, file) = create_temp(dir, destination, false, &COUNTER)?;
+    let permissions = file.metadata().map(|m| m.permissions()).map_err(|e| ToolError::io(probe.display(), e));
+    drop(file);
+    let removed = remove_retrying(&probe).map_err(|e| ToolError::io(probe.display(), e));
+    permissions.and_then(|permissions| removed.map(|()| permissions))
 }
 
 /// Write `bytes` to a new file at `path` without ever replacing one that exists. Equivalent to
@@ -280,8 +301,9 @@ pub struct AtomicFile {
     dest: PathBuf,
     tmp: PathBuf,
     file: Option<std::fs::File>,
-    /// The permissions a new file here gets by default, noted before the temporary file is made
-    /// private while it is written; restored at commit when there is no existing file to keep.
+    /// The permissions a new file here gets by default, noted from an empty probe file before
+    /// the temporary file is created private; restored at commit when there is no existing file
+    /// whose permissions are kept.
     default_permissions: std::fs::Permissions,
     /// True until the temporary name has gone (renamed or removed); only then may Drop remove it.
     tmp_present: bool,
@@ -296,24 +318,14 @@ impl AtomicFile {
             None => return Err(ToolError::invalid(format!("{} has no parent folder", dest.display()))),
         };
         std::fs::create_dir_all(&dir).map_err(|e| ToolError::io(dir.display(), e))?;
-        let (tmp, file) = create_temp(&dir, dest, false, &COUNTER)?;
         // The contents are private while they are written, whatever the destination's permissions
         // will be: replacing a mode-0600 file must not expose the new contents in between. The
-        // temporary file is still empty here, so nothing is exposed by noting its default
-        // permissions first.
-        let default_permissions = match std::fs::metadata(&tmp).map(|m| m.permissions()) {
-            Ok(permissions) => permissions,
-            Err(e) => {
-                drop(file);
-                let _ = std::fs::remove_file(&tmp);
-                return Err(ToolError::io(tmp.display(), e));
-            }
-        };
-        if let Err(e) = set_private(&tmp) {
-            drop(file);
-            let _ = std::fs::remove_file(&tmp);
-            return Err(e);
-        }
+        // temporary file is therefore created private in its first open (mode 0600 on Unix);
+        // creating it with default permissions and chmodding it afterwards, even while empty,
+        // would let another process open it in between and keep a readable descriptor. The
+        // default permissions a new file would get are noted from an empty probe file instead.
+        let default_permissions = default_permissions(&dir, dest)?;
+        let (tmp, file) = create_temp(&dir, dest, true, &COUNTER)?;
         Ok(AtomicFile { dest: dest.to_path_buf(), tmp, file: Some(file), default_permissions, tmp_present: true })
     }
 
@@ -321,6 +333,16 @@ impl AtomicFile {
     /// there is renamed over (keeping its permissions). Without it the file is hard-linked into place,
     /// which fails with "already exists" when the destination exists, a dangling symbolic link
     /// included; nothing is replaced in that case. The temporary name is removed either way.
+    ///
+    /// Known limitation, accepted deliberately: a filesystem without hard links (FAT and exFAT
+    /// volumes are the common case) cannot take a no-replace commit at all, so such a save fails
+    /// with the operating system's error and the workaround in [`hard_link_error`]. The portable
+    /// atomic no-replace renames (`renameat2` with `RENAME_NOREPLACE`, `renamex_np` with
+    /// `RENAME_EXCL`, `MoveFileEx` without the replace flag) have no safe wrapper in the APIs
+    /// this crate allows itself (`unsafe_code` is denied outside the one named Windows module,
+    /// and no current dependency exposes one), and falling back to checking existence and then
+    /// renaming would reopen the overwrite race the no-replace commit exists to close. A safe
+    /// platform wrapper belongs in its own change, with its own review.
     pub fn commit(mut self, replace: bool) -> Result<(), ToolError> {
         let Some(file) = self.file.take() else {
             return Err(ToolError::internal("an atomic file was committed twice"));
@@ -343,11 +365,7 @@ impl AtomicFile {
             }
             match std::fs::hard_link(&self.tmp, &self.dest) {
                 Ok(()) => Ok(()),
-                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
-                    Err(ToolError::invalid(format!("{} already exists, and was not replaced.", self.dest.display()))
-                        .with_remediation("Choose another file name, or replace it with overwrite=true."))
-                }
-                Err(e) => Err(ToolError::io(self.dest.display(), e)),
+                Err(e) => Err(hard_link_error(&self.dest, e)),
             }
         })();
         self.remove_temp();
@@ -359,6 +377,24 @@ impl AtomicFile {
             self.tmp_present = false;
             let _ = std::fs::remove_file(&self.tmp);
         }
+    }
+}
+
+/// The error for a failed no-replace commit: the destination was already there, or the folder's
+/// filesystem may not support hard links at all (see the limitation on [`AtomicFile::commit`]),
+/// in which case the workaround is named rather than leaving the bare operating-system error.
+fn hard_link_error(dest: &Path, error: std::io::Error) -> ToolError {
+    use std::io::ErrorKind;
+    match error.kind() {
+        ErrorKind::AlreadyExists => ToolError::invalid(format!("{} already exists, and was not replaced.", dest.display()))
+            .with_remediation("Choose another file name, or replace it with overwrite=true."),
+        ErrorKind::Unsupported | ErrorKind::PermissionDenied | ErrorKind::InvalidInput => ToolError::io(dest.display(), error).with_remediation(
+            "If this folder is on a filesystem without hard links (a FAT or exFAT volume, for example), \
+             a save that must not replace an existing file cannot be committed there. Save in a folder \
+             on a filesystem that supports hard links, or use overwrite=true if replacing a file that \
+             appears there in the meantime is acceptable.",
+        ),
+        _ => ToolError::io(dest.display(), error),
     }
 }
 
@@ -386,7 +422,12 @@ impl Drop for AtomicFile {
 }
 
 /// Reserve a short, new temporary file before entering the cleanup scope. A collision belongs to
-/// another write, so it must never be truncated or removed by this call.
+/// another write, so it must never be truncated or removed by this call. With `private` the file
+/// is owner-only from its first open (mode 0600 on Unix, before the umask is applied); every
+/// temporary file that will carry contents is created that way, and only the empty probe in
+/// [`default_permissions`] is not. Windows has no equivalent in the safe APIs this crate allows
+/// itself (no security descriptor can be passed through `OpenOptions`), so there the file takes
+/// the folder's access control list, which under the user's profile is already private to them.
 fn create_temp(dir: &Path, destination: &Path, private: bool, counter: &AtomicU64) -> Result<(std::path::PathBuf, std::fs::File), ToolError> {
     let mut options = std::fs::OpenOptions::new();
     options.write(true).create_new(true);
@@ -416,6 +457,20 @@ fn create_temp(dir: &Path, destination: &Path, private: bool, counter: &AtomicU6
     }
     let error = std::io::Error::new(std::io::ErrorKind::AlreadyExists, "could not reserve an unused temporary file");
     Err(ToolError::io(dir.display(), error))
+}
+
+/// The same brief retry as [`rename_retrying`], for removing the empty probe file.
+fn remove_retrying(path: &Path) -> std::io::Result<()> {
+    let mut tries = 0;
+    loop {
+        match std::fs::remove_file(path) {
+            Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied && tries < 20 => {
+                tries += 1;
+                std::thread::sleep(std::time::Duration::from_millis(100));
+            }
+            r => return r,
+        }
+    }
 }
 
 /// On Windows a file another program has open for a moment (an antivirus scan, the search
@@ -452,7 +507,16 @@ pub fn backup_once(from: &Path, to: &Path) -> Result<bool, ToolError> {
         return Ok(false);
     }
     let bytes = std::fs::read(from).map_err(|e| ToolError::io(from.display(), e))?;
-    let mut f = match std::fs::OpenOptions::new().write(true).create_new(true).open(to) {
+    // Private from the first open, like the atomic temporary files: a default-permission
+    // creation chmodded afterwards would let another process keep a readable descriptor.
+    let mut options = std::fs::OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        options.mode(0o600);
+    }
+    let mut f = match options.open(to) {
         Ok(f) => f,
         Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => return Ok(false),
         Err(e) => return Err(ToolError::io(to.display(), e)),
@@ -700,6 +764,8 @@ mod tests {
             std::fs::write(&dest, b"old").unwrap();
             std::fs::set_permissions(&dest, std::fs::Permissions::from_mode(0o600)).unwrap();
             let mut file = AtomicFile::create(&dest).unwrap();
+            assert_eq!(mode(&file.tmp), 0o600, "the temporary file is private from its first open, before anything is written");
+            assert_eq!(names_in(dir.path()).len(), 2, "only the destination and the temporary file are there; the empty probe is gone");
             std::io::Write::write_all(&mut file, b"secret").unwrap();
             assert_eq!(mode(&file.tmp), 0o600, "the contents are private while they are written");
             file.commit(true).unwrap();
@@ -712,6 +778,46 @@ mod tests {
             write_new_atomic(&fresh, b"hi").unwrap();
             assert_eq!(mode(&fresh), mode(&plain), "a new file gets the default permissions");
         }
+    }
+
+    /// The plain atomic write carries its contents in a private temporary file too, so its final
+    /// permissions come from the file it replaces or, for a new file, the folder's default noted
+    /// from the empty probe; no probe or temporary file is left behind either way.
+    #[cfg(unix)]
+    #[test]
+    fn a_plain_atomic_write_takes_its_final_permissions_at_the_rename() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let dir = tempfile::tempdir().unwrap();
+        let mode = |path: &Path| std::fs::metadata(path).unwrap().permissions().mode() & 0o777;
+
+        let plain = dir.path().join("plain.txt");
+        std::fs::write(&plain, b"x").unwrap();
+        let fresh = dir.path().join("fresh.txt");
+        write_atomic(&fresh, b"hi").unwrap();
+        assert_eq!(mode(&fresh), mode(&plain), "a new file gets the default permissions");
+
+        std::fs::set_permissions(&fresh, std::fs::Permissions::from_mode(0o640)).unwrap();
+        write_atomic(&fresh, b"again").unwrap();
+        assert_eq!(mode(&fresh), 0o640, "a replaced file keeps its permissions");
+        assert_eq!(std::fs::read(&fresh).unwrap(), b"again");
+        assert_eq!(names_in(dir.path()), vec!["fresh.txt".to_string(), "plain.txt".to_string()], "no probe or temporary file is left");
+    }
+
+    /// A no-replace commit that fails because the filesystem may have no hard links names the
+    /// workaround; an existing destination and other failures keep their own explanations.
+    #[test]
+    fn a_failed_no_replace_commit_names_the_hard_link_workaround() {
+        let dest = Path::new("report.md");
+        let unsupported = hard_link_error(dest, std::io::Error::from(std::io::ErrorKind::Unsupported));
+        let remediation = unsupported.remediation.expect("the workaround is named");
+        assert!(remediation.contains("hard links"), "{remediation}");
+        assert!(remediation.contains("overwrite=true"), "{remediation}");
+
+        let exists = hard_link_error(dest, std::io::Error::from(std::io::ErrorKind::AlreadyExists));
+        assert!(exists.message.contains("already exists"), "{}", exists.message);
+
+        let other = hard_link_error(dest, std::io::Error::from(std::io::ErrorKind::NotFound));
+        assert!(other.remediation.is_none(), "an unrelated failure gets no hard-link advice");
     }
 
     #[test]
@@ -942,6 +1048,11 @@ mod tests {
         let b = dir.path().join("a.bak");
         std::fs::write(&a, "first").unwrap();
         assert!(backup_once(&a, &b).unwrap());
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            assert_eq!(std::fs::metadata(&b).unwrap().permissions().mode() & 0o777, 0o600, "the backup is private");
+        }
         std::fs::write(&a, "second").unwrap();
         assert!(!backup_once(&a, &b).unwrap());
         assert_eq!(std::fs::read_to_string(&b).unwrap(), "first");
