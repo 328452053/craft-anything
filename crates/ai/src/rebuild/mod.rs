@@ -1761,11 +1761,31 @@ impl Worker {
     /// project keeps one session with the mode it ran in, so clearing both forgets it in either
     /// mode, and a mode left over without a session can't outlive the request.
     fn fresh_conversation_started(&self, ws: &mut Workspace, agent: &dyn Conversation) {
-        if agent.session_id().is_none() {
+        let forget_session = agent.session_id().is_none();
+        // `set_person` starts from the project file as saved now, so the clearing goes in its
+        // closure to be written. The copy in memory is cleared too, as before, for when the
+        // save fails and this run goes on with its own copy.
+        if forget_session {
             ws.manifest.agent_session = None;
             ws.manifest.agent_session_deep = None;
         }
-        if let Err(e) = ws.set_person(|m| m.fresh_conversation = false) {
+        // This turn cleared `awaiting_check` before the builder started, in memory only. Recording
+        // the fresh conversation reloads the saved manifest, so the cleared flag goes in the
+        // closure too: a cancelled turn must not restore it and make the next run check-only.
+        ws.manifest.awaiting_check = false;
+        // Likewise a decompile this turn did is only in memory until a save: keep it through the
+        // reload, or the finished turn is sent back for a decompile it already did.
+        let decompiled = ws.manifest.decompiled;
+        let set = ws.set_person(|m| {
+            if forget_session {
+                m.agent_session = None;
+                m.agent_session_deep = None;
+            }
+            m.fresh_conversation = false;
+            m.awaiting_check = false;
+            m.decompiled |= decompiled;
+        });
+        if let Err(e) = set {
             let text = format!("Couldn't record that the new builder conversation has started ({}), so the next build starts another one.", e.message);
             self.emit(RunEvent::Agent(AgentEvent::Status { text }));
         }
@@ -1865,6 +1885,12 @@ impl Worker {
     /// Raise the spending limit from `limit` to `to`, as the person allowed on the card; a limit they
     /// changed while the card waited is theirs, and is kept (the caller checks again).
     fn raise_limit(ws: &mut Workspace, limit: f64, to: f64) -> Result<(), ToolError> {
+        // A raise can land mid-turn, when a decompile this turn did and the awaiting-check flag
+        // it cleared are only in memory: `try_set_person` reloads the saved manifest, so both
+        // go in the closure or the reload drops the decompile (and the finished turn is sent
+        // back for one it already did) and restores a check-only next run.
+        let decompiled = ws.manifest.decompiled;
+        let awaiting_check = ws.manifest.awaiting_check;
         let mut changed = false;
         ws.try_set_person(|m| {
             changed = !spending::raise_still_applies(limit, m.build_budget());
@@ -1872,6 +1898,8 @@ impl Worker {
                 return Err(ToolError::invalid("the limit changed while the card waited"));
             }
             m.build_budget_usd = Some(to);
+            m.decompiled |= decompiled;
+            m.awaiting_check = awaiting_check;
             Ok(())
         })
         .or_else(|e| if changed { Ok(()) } else { Err(e) })

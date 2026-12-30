@@ -40,6 +40,7 @@ pub mod raw_view;
 pub mod report;
 mod requests_ui;
 pub mod schema_form;
+pub mod settings_save;
 pub mod settings_ui;
 pub mod sidebar;
 pub mod slash;
@@ -517,6 +518,8 @@ pub struct Prefs {
 
 pub const PREFS_KEY: &str = "craft-anything-ui";
 const LEDGER_VIEW_CAP: usize = 300;
+/// How long a failed settings write waits before it is tried again (its error stays on screen meanwhile).
+const SETTINGS_RETRY: Duration = Duration::from_secs(5);
 
 /// Frames that must have been shown before [`CraftApp::after_first_frames`] runs its callback.
 const FIRST_FRAMES: u32 = 2;
@@ -724,9 +727,8 @@ pub struct CraftApp {
     /// Distinguish repeated error occurrences without changing the persisted toast representation.
     pub(crate) toast_error_revision: u64,
     settings_dirty: bool,
-    /// When to write the settings to disk: a moment after the last change, so typing a path
-    /// saves once, not once per letter.
-    save_due: Option<Instant>,
+    /// What is still to be written to config.toml, and when (see [`settings_save::SettingsSaves`]).
+    saves: settings_save::SettingsSaves,
     /// The save being written (one at a time; a change meanwhile saves again after it).
     saving: Option<u64>,
     /// A new project being made (Start waits for it).
@@ -907,7 +909,7 @@ impl CraftApp {
             background_done: false,
             toast_error_revision: 0,
             settings_dirty: false,
-            save_due: None,
+            saves: settings_save::SettingsSaves::default(),
             saving: None,
             creating: None,
             signing_in: None,
@@ -1118,6 +1120,7 @@ impl CraftApp {
     /// Mark settings changed: they are pushed into the session and saved on a worker.
     pub fn settings_changed(&mut self) {
         self.settings_dirty = true;
+        self.saves.change();
     }
 
     /// Set app zoom from a Settings control or keyboard shortcut, not from the native device scale.
@@ -1150,19 +1153,19 @@ impl CraftApp {
             self.settings_dirty = false;
             self.view_dirty = true;
             if self.persist {
-                self.save_due = Some(Instant::now() + QUIET);
+                self.saves.schedule(Instant::now() + QUIET);
             }
         }
-        let Some(due) = self.save_due.filter(|_| self.saving.is_none()) else { return };
+        let Some(due) = self.saves.due().filter(|_| self.saving.is_none()) else { return };
         let wait = due.saturating_duration_since(Instant::now());
         if !wait.is_zero() {
             ctx.request_repaint_after(wait);
             return;
         }
-        self.save_due = None;
+        let covers = self.saves.take_due();
         let engine = self.engine.clone();
         // What's in the session when it runs, so the newest settings are the ones written.
-        self.saving = Some(self.jobs.spawn("Save settings", false, move |_| {
+        let job = self.jobs.spawn("Save settings", false, move |_| {
             // The session is let go before saving: the save may wait (a bounded time) for another
             // process's save of config.toml. An older snapshot can't undo a later model selection:
             // a save writes only the fields this copy changed since it was last saved.
@@ -1174,7 +1177,9 @@ impl CraftApp {
             snapshot.save().map_err(|e| settings_ui::settings_not_saved(&e))?;
             engine.session().settings.saved_by(&before, &snapshot);
             Ok(Done::Nothing)
-        }));
+        });
+        self.saves.started(job, covers);
+        self.saving = Some(job);
     }
 
     pub fn set_mode(&mut self, mode: Mode) {
@@ -1458,7 +1463,7 @@ impl CraftApp {
             ("project_play", Ok(v)) if v["already_running"].as_bool() == Some(true) => self.toast(tr("It's already open."), false),
             ("project_play", Ok(v)) if !v["closed_at_once"].is_null() => {
                 let (text, is_error) = pins::quit_at_once(&v);
-                self.toast(text, is_error)
+                self.toast(text, is_error);
             }
             ("project_play", Ok(_)) => self.toast(tr("Starting… it opens in its own window."), false),
             ("project_play", Err(e)) => self.toast(format!("{} {}", tr("Couldn't start it."), e.for_people()), true),
@@ -2149,8 +2154,10 @@ impl CraftApp {
             );
             let Some(h) = picked else { return Ok(Done::Wrote { what: "report".into(), path: None }) };
             let path = h.path().to_path_buf();
-            // Written by the core_report_save tool, as any other client would.
-            let params = json!({"path": path.display().to_string(), "text": md});
+            // Written by the core_report_save tool, as any other client would. The person picked this
+            // file in the save dialog, so it may replace an existing one; the tool still refuses an open
+            // target or a file in the project folder, and that refusal comes back here as the job's error.
+            let params = json!({"path": path.display().to_string(), "text": md, "overwrite": true});
             engine.call("core_report_save", params, CallOptions::new(Caller::Ui)).map_err(|e| e.message)?;
             Ok(Done::Wrote { what: "report".into(), path: Some(path) })
         });
@@ -2229,6 +2236,8 @@ impl CraftApp {
         }
         if self.saving == Some(job) {
             self.saving = None;
+            // A failed write stays pending and is retried; a write that worked clears only the changes it covered.
+            self.saves.finished(job, done.result.is_ok(), Instant::now() + SETTINGS_RETRY);
         }
         if self.creating == Some(job) {
             self.creating = None;
@@ -2795,7 +2804,7 @@ impl CraftApp {
             && self.ending.is_empty()
             && !self.conversation.as_ref().is_some_and(|c| c.is_busy())
             && !self.settings_dirty
-            && self.save_due.is_none()
+            && self.saves.due().is_none()
             && self.saving.is_none()
             && self.signing_in.is_none()
             && self.creating.is_none()
@@ -3153,7 +3162,7 @@ impl eframe::App for CraftApp {
         }
         craft_anything_engine::tools::deep::stop_analyses(std::time::Duration::from_secs(12));
         // A change not written yet (or one being written as the window closed) is written now.
-        if self.persist && (self.settings_dirty || self.save_due.is_some() || self.saving.is_some()) {
+        if self.persist && (self.settings_dirty || self.saves.pending()) {
             let snapshot = self.engine.try_session().map(|mut session| {
                 session.label("Save settings on exit");
                 // AI changes belong to the session; keep the app's other pending edits.

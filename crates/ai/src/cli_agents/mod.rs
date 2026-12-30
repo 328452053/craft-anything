@@ -1627,16 +1627,29 @@ fn run_cli(spec: &CliSpec, text: &str, retry: bool, tx: &Sender<AgentEvent>, sto
     // genuine protocol failure (`p.failure`, handled above) and a deadline hit before any result
     // was parsed still are: this never excuses a turn that didn't finish.
     let ended_after_result = p.saw_result && matches!(result.as_ref().err().map(|e| e.code), Some(ErrorCode::Cancelled) | Some(ErrorCode::TimedOut));
+    // An adapter whose stream ends in a terminal result exited cleanly without one: the agent
+    // stopped before its turn was done, so the clean exit isn't taken as completion. Not when the
+    // person stopped it, or an error or a missing session already said why the turn ended.
+    let cut_short = result.as_ref().is_ok_and(|out| out.success)
+        && adapter.expects_terminal_result()
+        && !p.saw_result
+        && !p.said_error
+        && !p.session_missing
+        && p.failure.is_none()
+        && !failed_tools.load(Ordering::SeqCst)
+        && !stop.is_stopped();
     if p.failure.is_none() {
         let failed = match &result {
             Ok(out) if !out.success => Some(TurnFailure::process_exit(out.code)),
+            // Unexplained, and a clean exit, so it's kept as `process_exit(Some(0))` is: not retried.
+            Ok(_) if cut_short => Some(TurnFailure::new(FailureKind::Unknown)),
             Err(e) if e.code != ErrorCode::Cancelled && !ended_after_result => Some(TurnFailure::from_process(e)),
             _ => None,
         };
         *failure.lock().unwrap_or_else(PoisonError::into_inner) = failed;
     }
     let unfinished = match &result {
-        Ok(out) => !out.success,
+        Ok(out) => !out.success || cut_short,
         Err(_) => true,
     };
     // #2431: the agent ended the turn cleanly, but its own count says it read and wrote nothing,
@@ -1655,6 +1668,7 @@ fn run_cli(spec: &CliSpec, text: &str, retry: bool, tx: &Sender<AgentEvent>, sto
         && !p.session_missing
         && p.failure.is_none()
         && !failed_tools.load(Ordering::SeqCst)
+        && !cut_short
         && !stop.is_stopped();
     empty.store(did_nothing, Ordering::SeqCst);
     match result {
@@ -1694,6 +1708,19 @@ fn run_cli(spec: &CliSpec, text: &str, retry: bool, tx: &Sender<AgentEvent>, sto
             };
             let why = "The turn ended at once: the agent's own count was 0 tokens in and 0 out, with no text, tool call or error.";
             let (path, unsaved) = shown.save(&agent, Some(&kept), Some(why));
+            if let Some(text) = path.map(|path| format!("The details are in {}", path.display())).or(unsaved) {
+                let _ = tx.send(AgentEvent::Status { text });
+            }
+        }
+        // Its stream ended before the terminal result, with a clean exit: the turn didn't finish.
+        Ok(out) if cut_short => {
+            let _ = tx.send(AgentEvent::Error {
+                message: format!("{name} stopped without finishing the turn."),
+                remediation: Some("Try again. If it keeps happening, check the agent in a terminal first.".into()),
+                log: None,
+            });
+            let why = "The agent exited cleanly before the final result of its stream, so its turn didn't finish.";
+            let (path, unsaved) = shown.save(&agent, Some(&out), Some(why));
             if let Some(text) = path.map(|path| format!("The details are in {}", path.display())).or(unsaved) {
                 let _ = tx.send(AgentEvent::Status { text });
             }
@@ -3712,7 +3739,8 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let program = dir.path().join("claude");
         let reply = r#"{"type":"assistant","message":{"content":[{"type":"text","text":"read %s bytes"}]}}\n"#;
-        std::fs::write(&program, format!("#!/bin/sh\nn=$(wc -c)\nprintf '{reply}' $n\n")).unwrap();
+        let result = r#"{"type":"result","subtype":"success","is_error":false,"num_turns":1}"#;
+        std::fs::write(&program, format!("#!/bin/sh\nn=$(wc -c)\nprintf '{reply}' $n\necho '{result}'\n")).unwrap();
         std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o755)).unwrap();
         let config =
             BackendConfig { name: "Claude".into(), kind: BackendKind::AgentCli, model: "claude-code".into(), base_url: None, ssh_host: None, enabled: true };
@@ -4163,6 +4191,103 @@ echo '{"type":"turn.completed","usage":{"input_tokens":1,"output_tokens":1}}'
             }
             assert!(!events.iter().any(|e| matches!(e, AgentEvent::Error { .. })), "round {round}: {events:?}");
         }
+    }
+
+    /// A stand-in agent that reads its message and prints `lines` (one echo each), then exits.
+    #[cfg(unix)]
+    fn printing_agent(dir: &std::path::Path, tail: &str, lines: &[&str]) -> PathBuf {
+        use std::os::unix::fs::PermissionsExt;
+        let program = dir.join("agent");
+        let body: String = lines.iter().map(|line| format!("echo '{line}'\n")).collect();
+        std::fs::write(&program, format!("#!/bin/sh\ncat >/dev/null\n{body}{tail}")).unwrap();
+        std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o755)).unwrap();
+        program
+    }
+
+    /// One turn of a stand-in agent named `model` (the adapter it gets): its events and the typed failure.
+    #[cfg(unix)]
+    fn one_agent_turn(model: &str, program: &std::path::Path, text: &str) -> (Vec<AgentEvent>, Option<TurnFailure>) {
+        let config = BackendConfig { name: "Agent".into(), kind: BackendKind::AgentCli, model: model.into(), base_url: None, ssh_host: None, enabled: true };
+        let options = BackendOptions { command: Some(program.display().to_string()), ..Default::default() };
+        let mut spec = CliSpec::new(config, options, false, None);
+        spec.preamble = Some("P:".into());
+        let mut c = CliConversation::new(spec);
+        let events = one_turn(&mut c, text);
+        (events, c.last_failure())
+    }
+
+    #[cfg(unix)]
+    const CLAUDE_TEXT: &str = r#"{"type":"assistant","message":{"content":[{"type":"text","text":"Half"}]}}"#;
+    #[cfg(unix)]
+    const CLAUDE_RESULT: &str = r#"{"type":"result","subtype":"success","is_error":false,"num_turns":1}"#;
+
+    /// A stream that ends before its terminal result, with a clean exit, didn't finish the turn: the
+    /// text it had said stays, and the turn fails without a retry (its ending is unexplained).
+    #[cfg(unix)]
+    #[test]
+    fn a_stream_that_exits_cleanly_before_its_result_fails_the_turn() {
+        let dir = tempfile::tempdir().unwrap();
+        let program = printing_agent(dir.path(), "", &[CLAUDE_TEXT]);
+        let (events, failure) = one_agent_turn("claude-code", &program, "go");
+        assert!(events.iter().any(|e| matches!(e, AgentEvent::TextDelta { text } if text == "Half")), "{events:?}");
+        assert!(events.iter().any(|e| matches!(e, AgentEvent::Error { message, .. } if message.contains("without finishing the turn"))), "{events:?}");
+        assert!(events.iter().any(|e| matches!(e, AgentEvent::TurnDone { .. })), "{events:?}");
+        assert_eq!(failure, Some(TurnFailure::new(FailureKind::Unknown)));
+    }
+
+    /// The same stream with its terminal result is a finished turn: no error, no failure.
+    #[cfg(unix)]
+    #[test]
+    fn a_stream_with_its_terminal_result_completes_quietly() {
+        let dir = tempfile::tempdir().unwrap();
+        let program = printing_agent(dir.path(), "", &[CLAUDE_TEXT, CLAUDE_RESULT]);
+        let (events, failure) = one_agent_turn("claude-code", &program, "go");
+        assert!(!events.iter().any(|e| matches!(e, AgentEvent::Error { .. })), "{events:?}");
+        assert!(events.iter().any(|e| matches!(e, AgentEvent::TurnDone { .. })), "{events:?}");
+        assert_eq!(failure, None);
+    }
+
+    /// Plain-text agents have no terminal event: a clean exit is their completion.
+    #[cfg(unix)]
+    #[test]
+    fn a_plain_text_agent_that_exits_cleanly_completes_quietly() {
+        let dir = tempfile::tempdir().unwrap();
+        let program = printing_agent(dir.path(), "", &["Done."]);
+        let (events, failure) = one_agent_turn("plain-stand-in", &program, "go");
+        assert!(events.iter().any(|e| matches!(e, AgentEvent::TextDelta { text } if text.contains("Done."))), "{events:?}");
+        assert!(!events.iter().any(|e| matches!(e, AgentEvent::Error { .. })), "{events:?}");
+        assert_eq!(failure, None);
+    }
+
+    /// A turn the person stopped mid-stream ends as stopped, not as one that didn't finish.
+    #[cfg(unix)]
+    #[test]
+    fn a_turn_the_person_stopped_gains_no_didnt_finish_error() {
+        let dir = tempfile::tempdir().unwrap();
+        let program = printing_agent(dir.path(), "exec sleep 20\n", &[CLAUDE_TEXT]);
+        let config =
+            BackendConfig { name: "Agent".into(), kind: BackendKind::AgentCli, model: "claude-code".into(), base_url: None, ssh_host: None, enabled: true };
+        let options = BackendOptions { command: Some(program.display().to_string()), ..Default::default() };
+        let mut spec = CliSpec::new(config, options, false, None);
+        spec.preamble = Some("P:".into());
+        let mut c = CliConversation::new(spec);
+        c.send("go");
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        let mut events = Vec::new();
+        while !events.iter().any(|e| matches!(e, AgentEvent::TextDelta { .. })) {
+            assert!(std::time::Instant::now() < deadline, "no text: {events:?}");
+            events.extend(c.poll());
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        c.stop();
+        while !events.iter().any(|e| matches!(e, AgentEvent::TurnDone { .. })) {
+            assert!(std::time::Instant::now() < deadline, "no TurnDone: {events:?}");
+            events.extend(c.poll());
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(events.iter().any(|e| matches!(e, AgentEvent::Status { text } if text == "Stopped.")), "{events:?}");
+        assert!(!events.iter().any(|e| matches!(e, AgentEvent::Error { .. })), "{events:?}");
+        assert_eq!(c.last_failure(), None);
     }
 
     /// A fake `claude` that prints the turn's `result` line, then hangs well past it (standing in

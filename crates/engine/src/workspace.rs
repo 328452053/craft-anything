@@ -1664,18 +1664,20 @@ impl Workspace {
     }
 
     /// Change the fields the person owns (the asset budget, whether assets are generated, the
-    /// actions always allowed): start from what's on disk, apply `f` and save. This is the only
-    /// way they change. The read, `f` and the write happen under [`MANIFEST_LOCK`], so what `f`
-    /// decides on is still what's saved when another process is saving too. `f` must not save the
-    /// manifest itself: the lock is already held.
+    /// actions always allowed): start from the complete manifest as saved now, apply `f` and save
+    /// that. This is the only way they change. Only what `f` changes is new: a build that saved
+    /// newer checks, status or session meanwhile keeps them, even through a copy read long before.
+    /// The read, `f` and the write happen under [`MANIFEST_LOCK`], so what `f` decides on is still
+    /// what's saved when another process is saving too. `f` must not save the manifest itself: the
+    /// lock is already held.
     pub fn set_person(&mut self, f: impl FnOnce(&mut Manifest)) -> Result<(), ToolError> {
         self.refuse_read_only()?;
         let _lock = lock_manifest(&self.root)?;
-        if let Some(disk) = self.saved_now()? {
-            self.manifest.take_person_fields(&disk);
-        }
-        f(&mut self.manifest);
-        self.write_manifest_locked(&self.manifest)
+        let mut current = self.saved_now()?.unwrap_or_else(|| self.manifest.clone());
+        f(&mut current);
+        self.write_manifest_locked(&current)?;
+        self.manifest = current;
+        Ok(())
     }
 
     /// Have the builder's next turn start a new conversation instead of continuing the saved one
@@ -1706,10 +1708,12 @@ impl Workspace {
     pub fn try_set_person(&mut self, f: impl FnOnce(&mut Manifest) -> Result<(), ToolError>) -> Result<(), ToolError> {
         self.refuse_read_only()?;
         let _lock = lock_manifest(&self.root)?;
-        let disk = Workspace::open(&self.root)?;
-        self.manifest.take_person_fields(&disk.manifest);
-        f(&mut self.manifest)?;
-        self.write_manifest_locked(&self.manifest)
+        // The complete manifest as saved now, as in `set_person`: nothing but what `f` changes is written.
+        let mut current = Workspace::open(&self.root)?.manifest;
+        f(&mut current)?;
+        self.write_manifest_locked(&current)?;
+        self.manifest = current;
+        Ok(())
     }
 
     /// The project file as saved now, the caller holding [`MANIFEST_LOCK`]; none when there is no
@@ -4123,5 +4127,36 @@ mod tests {
     fn normalized_resolves_dot_and_parent_components() {
         let root = std::env::current_dir().unwrap();
         assert_eq!(normalized(&root.join("a/../b/./c")), root.join("b/c"));
+    }
+
+    /// A preference saved through a handle read before a build saved newer state keeps that state:
+    /// the build's status and note, and the session it kept, are on disk after the preference save,
+    /// and the preference is there too. Both the plain and the checked save are covered.
+    #[test]
+    fn a_preference_saved_from_a_stale_handle_keeps_a_newer_build_state() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut stale = Workspace::create(dir.path(), "notes", "A notes app", TargetRef::None).unwrap();
+        let root = stale.root.clone();
+
+        // The build records newer state through its own handle.
+        let mut build = Workspace::open(&root).unwrap();
+        build.manifest.agent_session = Some("session-from-the-build".into());
+        build.set_status(Status::Ready, "Built the notes app").unwrap();
+
+        // The stale handle, read before the build, changes only a person's preference.
+        stale.set_person(|m| m.asset_budget_usd = 42.0).unwrap();
+        stale
+            .try_set_person(|m| {
+                m.allowed_actions.push("web_fetch".into());
+                Ok(())
+            })
+            .unwrap();
+
+        let reopened = Workspace::open(&root).unwrap();
+        assert_eq!(reopened.manifest.status, Status::Ready, "the build's status survives");
+        assert_eq!(reopened.manifest.note, "Built the notes app", "the build's note survives");
+        assert_eq!(reopened.manifest.agent_session.as_deref(), Some("session-from-the-build"), "the build's session survives");
+        assert_eq!(reopened.manifest.asset_budget_usd, 42.0, "the preference is saved");
+        assert!(reopened.manifest.allowed_actions.iter().any(|a| a == "web_fetch"), "the approval is saved");
     }
 }
