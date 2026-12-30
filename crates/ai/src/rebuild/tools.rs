@@ -284,7 +284,7 @@ fn engine(ctx: &Ctx<'_>) -> Option<Arc<Engine>> {
 fn refresh(ctx: &Ctx<'_>, set: &mut RunSet) {
     set.set_limit(ctx.session.settings.build.parallel);
     if let Some(engine) = engine(ctx) {
-        let hub = AiHub::for_session(engine, &ctx.session);
+        let hub = AiHub::for_session(engine, ctx.session);
         let _ = set.poll(&hub);
     }
 }
@@ -324,7 +324,7 @@ fn rebuild_question_ask(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOutput, 
     let mut settings = ctx.session.settings.clone();
     settings.deep_mode = !ctx.session.clean_room();
     let answered = super::question::ask(
-        &AiHub::for_session(engine, &ctx.session),
+        &AiHub::for_session(engine, ctx.session),
         &settings,
         Some(crate::failure_log::dir_in(&ctx.session.config_dir())),
         &ws,
@@ -500,7 +500,7 @@ fn rebuild_start(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOutput, ToolErr
     };
     // A tool runs with the session locked, so the hub reads the saved file: use this session's
     // config file (the person's own in the app), not the machine's default one.
-    let hub = AiHub::for_session(engine, &ctx.session);
+    let hub = AiHub::for_session(engine, ctx.session);
     let mut out = match set.start(&hub, ws, opts)? {
         Started::Running => json!({"project": root.display().to_string(), "started": true}),
         Started::Queued { position } => {
