@@ -96,20 +96,51 @@ enum KeychainGet {
 
 /// The destination a backend's key is sent to: its provider, the address it goes to (normalized, so
 /// one place always gives one text) and the SSH host it is reached through. A coding agent's key
-/// goes to a program, not an address, so its destination also names the agent (`model`) and the
-/// program run for it (`command`, empty for the usual one): a key entered for one agent is never
-/// handed to another agent, or to a different program under the same agent's name. A saved key is
-/// recorded with the destination it was entered for, and only that destination ever gets it.
+/// goes to a program, not an address, so its destination also names the agent (`model`), the program
+/// (`command`, empty for the usual one) and its extra arguments. For an agent this names the
+/// configured program text; a key is saved and handed out for [`key_destination`], which names the
+/// executable that runs. A saved key is recorded with the destination it was entered for, and only
+/// that destination ever gets it.
 pub fn destination_of(entry: &BackendEntry) -> String {
+    let program = entry.options.command.as_deref().map(str::trim).unwrap_or_default();
+    destination_with_program(entry, program)
+}
+
+/// The destination a backend's key is saved and handed out for. For every kind but a local coding
+/// agent it is [`destination_of`]. A local agent's destination names the executable that will run
+/// for it (see `cli_agents::key_program`), so the empty program, the usual name and the full path of
+/// the same file are one destination, and a different file, or a symlink pointing somewhere else, is
+/// another. `None` when that executable isn't on this computer: nothing is saved for it and a saved
+/// key is never handed out. An SSH agent keeps its configured program text, since its program can't
+/// be resolved here.
+pub fn key_destination(entry: &BackendEntry) -> Option<String> {
+    key_destination_with(entry, craft_anything_platform::which::search_path())
+}
+
+/// [`key_destination`] looking the agent's program up on `search`, so tests can choose the search path.
+fn key_destination_with(entry: &BackendEntry, search: Option<std::ffi::OsString>) -> Option<String> {
+    let config = &entry.config;
+    let local = config.ssh_host.as_deref().is_none_or(|h| h.trim().is_empty());
+    if config.kind != BackendKind::AgentCli || !local {
+        return Some(destination_of(entry));
+    }
+    let program = crate::cli_agents::key_program(config, &entry.options, search)?;
+    Some(destination_with_program(entry, &program))
+}
+
+/// [`destination_of`] with a coding agent's program named as `program`, the text its key is bound to.
+/// An API backend's destination doesn't depend on `program`.
+fn destination_with_program(entry: &BackendEntry, program: &str) -> String {
     let config = &entry.config;
     let base = config.base_url.as_deref().map(str::trim).filter(|b| !b.is_empty()).unwrap_or_else(|| default_address(config.kind));
     let host = config.ssh_host.as_deref().map(str::trim).unwrap_or_default().to_ascii_lowercase();
     let mut destination = format!("{}|{}|{host}", kind_name(config.kind), normalize_address(base));
     if config.kind == BackendKind::AgentCli {
-        // Length-prefixed, so a name or program containing the separator can't spell another pair.
+        // Length-prefixed, so a name, program or argument containing the separator can't spell
+        // another destination. The arguments are their JSON list, which can't spell one either.
         let agent = config.model.trim();
-        let program = entry.options.command.as_deref().map(str::trim).unwrap_or_default();
-        destination.push_str(&format!("|{}:{agent}|{}:{program}", agent.len(), program.len()));
+        let args = serde_json::to_string(&entry.options.args).unwrap_or_default();
+        destination.push_str(&format!("|{}:{agent}|{}:{program}|{}:{args}", agent.len(), program.len(), args.len()));
     }
     destination
 }
@@ -221,6 +252,18 @@ fn prior_from(keychain: KeychainGet, file: Result<toml::Table, ToolError>, backe
     }
 }
 
+/// The record saved under a backend, from the keychain's read and the fallback file's entry. A
+/// keychain that didn't answer gives none, and its fallback copy is not used: the key may be in the
+/// keychain, and the copy may be the stale one a rotation left behind (see [`prior_from`]). Only a
+/// missing keychain entry, or no keychain, leaves the fallback file as the record.
+fn record_from(keychain: KeychainGet, file: Option<Saved>) -> Option<Saved> {
+    match keychain {
+        KeychainGet::Found(text) => Some(from_keychain_text(&text)),
+        KeychainGet::Unavailable => None,
+        KeychainGet::Missing | KeychainGet::NoKeychain => file,
+    }
+}
+
 /// The keychain's text for a destination-bound key. A key with no destination stays the bare key.
 #[derive(Serialize, Deserialize)]
 struct KeychainEnvelope {
@@ -327,12 +370,8 @@ impl KeyStore {
 
     /// What is saved under `backend` (keychain, then fallback file), whatever it was saved for.
     pub fn record(&self, backend: &str) -> Option<Saved> {
-        if self.use_keychain
-            && let Some(text) = keychain::get(backend)
-        {
-            return Some(from_keychain_text(&text));
-        }
-        self.read_file().get(backend).and_then(from_toml)
+        let chain = if self.use_keychain { keychain::get_result(backend) } else { KeychainGet::Missing };
+        record_from(chain, self.read_file().get(backend).and_then(from_toml))
     }
 
     /// The key saved under `backend`, whatever it was saved for. Only for keys with no provider
@@ -359,7 +398,8 @@ impl KeyStore {
     pub fn resolve_for_with(&self, backend: &str, entry: &BackendEntry, env: impl Fn(&str) -> Option<String>) -> Option<String> {
         let config = &entry.config;
         let from_env = if self.use_env { crate::kind_env_key_with(config.kind, config.base_url.as_deref(), env) } else { None };
-        self.get_for(backend, &destination_of(entry)).or(from_env)
+        let stored = key_destination(entry).and_then(|destination| self.get_for(backend, &destination));
+        stored.or(from_env)
     }
 
     /// Save a key with no destination, for a key nothing sends to a provider (asset keys). Returns
@@ -395,6 +435,17 @@ impl KeyStore {
         }
     }
 
+    /// Put back `previous` after a save or delete that failed part way: one copy may have changed
+    /// before the other failed. Nothing is written when the record already is `previous`, so a
+    /// failure that changed nothing isn't followed by a write. An earlier record that couldn't be read
+    /// is never restored: [`Self::restore`] reports that as its error.
+    pub fn put_back(&self, backend: &str, previous: Prior) -> Result<(), ToolError> {
+        if previous != Prior::Unknown && self.prior(backend) == previous {
+            return Ok(());
+        }
+        self.restore(backend, previous)
+    }
+
     /// The record that is in use for `backend` right now, as a put-back has to see it (see
     /// [`active_from`]). The keychain is read only when this store uses one.
     fn active(&self, backend: &str) -> Result<Option<Saved>, ToolError> {
@@ -408,11 +459,12 @@ impl KeyStore {
             return Err(ToolError::invalid("The key is empty."));
         }
         if self.use_keychain && keychain::set(backend, &keychain_text(saved)) {
-            // Don't leave a stale copy in the fallback file (the keychain's copy is read first).
+            // Don't leave a stale copy in the fallback file (the keychain's copy is read first). A file
+            // that can't be read is an error rather than a copy left behind: the caller puts the
+            // earlier record back.
             let _file = FILE_LOCK.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-            if let Ok(mut t) = self.read_file_to_change()
-                && t.remove(backend).is_some()
-            {
+            let mut t = self.read_file_to_change()?;
+            if t.remove(backend).is_some() {
                 self.write_file(&t)?;
             }
             return Ok("keychain");
@@ -425,6 +477,10 @@ impl KeyStore {
     }
 
     pub fn delete(&self, backend: &str) -> Result<(), ToolError> {
+        // The fallback file is read before the keychain is touched. A file that can't be read fails
+        // here with both copies untouched; read after a keychain delete, it would leave the key in
+        // the file while the keychain had already lost its copy.
+        self.read_file_to_change()?;
         // A delete that couldn't be confirmed must not read as success: the key would still be
         // used. A keychain that couldn't be reached is settled by reading the key back (a computer
         // with no keychain finds nothing); a locked, denied or timed-out one fails closed here.
@@ -517,13 +573,6 @@ fn bounded<T: Send + 'static>(f: impl FnOnce() -> Option<T> + Send + 'static) ->
 mod keychain {
     use super::{KeychainDelete, KeychainGet, SERVICE, bounded};
 
-    pub fn get(backend: &str) -> Option<String> {
-        match get_result(backend) {
-            KeychainGet::Found(key) => Some(key),
-            KeychainGet::Missing | KeychainGet::NoKeychain | KeychainGet::Unavailable => None,
-        }
-    }
-
     /// Read the entry and say whether it was missing, there is no keychain to hold it, or the
     /// keychain couldn't answer. The last two are not interchangeable: an unavailable read may hide
     /// a key, and a computer with no keychain holds none.
@@ -589,10 +638,6 @@ mod keychain {
 #[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
 mod keychain {
     use super::{KeychainDelete, KeychainGet};
-
-    pub fn get(_: &str) -> Option<String> {
-        None
-    }
 
     pub fn get_result(_: &str) -> KeychainGet {
         KeychainGet::NoKeychain
@@ -975,5 +1020,71 @@ mod tests {
         assert_eq!(from_keychain_text(&keychain_text(&bound)), bound);
         assert_eq!(from_keychain_text("sk-test-bare"), Saved { key: "sk-test-bare".into(), destination: None });
         assert_eq!(from_keychain_text("{not json"), Saved { key: "{not json".into(), destination: None });
+    }
+
+    /// A coding agent's key is bound to the executable that runs: the usual program, its bare name, its
+    /// full path and a symlink to the same file are one destination, while another file, a symlink
+    /// retargeted to one, or other arguments are another. A relative path, or a program that isn't on
+    /// this computer, has none. The agents are temporary files.
+    #[cfg(unix)]
+    #[test]
+    fn key_destination_names_the_executable_that_runs() {
+        use std::os::unix::fs::{PermissionsExt as _, symlink};
+        let dir = tempfile::tempdir().unwrap();
+        let (bin, elsewhere_dir, empty) = (dir.path().join("bin"), dir.path().join("elsewhere"), dir.path().join("empty"));
+        for folder in [&bin, &elsewhere_dir, &empty] {
+            std::fs::create_dir_all(folder).unwrap();
+        }
+        let program = |folder: &std::path::Path| {
+            let p = folder.join("devin");
+            std::fs::write(&p, "#!/bin/sh\n").unwrap();
+            std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o755)).unwrap();
+            p
+        };
+        let (devin, other) = (program(&bin), program(&elsewhere_dir));
+        let link = dir.path().join("devin-link");
+        symlink(&devin, &link).unwrap();
+        let agent = |command: Option<&str>, args: &[&str]| BackendEntry {
+            config: BackendConfig { name: "Devin".into(), kind: BackendKind::AgentCli, model: "devin".into(), base_url: None, ssh_host: None, enabled: true },
+            options: crate::BackendOptions { command: command.map(str::to_string), args: args.iter().map(|a| a.to_string()).collect(), ..Default::default() },
+        };
+        let on_path = Some(bin.clone().into_os_string());
+        let dest = |e: BackendEntry| key_destination_with(&e, on_path.clone());
+        let usual = dest(agent(None, &[])).expect("the usual program is on the search path");
+        assert_eq!(dest(agent(Some("devin"), &[])).as_deref(), Some(usual.as_str()), "its bare name");
+        assert_eq!(dest(agent(Some("  "), &[])).as_deref(), Some(usual.as_str()), "a blank program is the usual one");
+        assert_eq!(dest(agent(Some(devin.to_str().unwrap()), &[])).as_deref(), Some(usual.as_str()), "its full path");
+        assert_eq!(dest(agent(Some(link.to_str().unwrap()), &[])).as_deref(), Some(usual.as_str()), "a symlink to the same file");
+        assert_ne!(dest(agent(Some(other.to_str().unwrap()), &[])).as_deref(), Some(usual.as_str()), "another file");
+        assert_ne!(dest(agent(None, &["--json"])).as_deref(), Some(usual.as_str()), "other arguments");
+        assert_ne!(dest(agent(None, &[])), dest(agent(None, &["--json"])), "the arguments are part of it");
+
+        std::fs::remove_file(&link).unwrap();
+        symlink(&other, &link).unwrap();
+        assert_ne!(dest(agent(Some(link.to_str().unwrap()), &[])).as_deref(), Some(usual.as_str()), "a symlink retargeted to another file");
+
+        assert_eq!(dest(agent(Some("bin/devin"), &[])), None, "a relative path names another file in each project");
+        assert_eq!(dest(agent(Some("./devin"), &[])), None, "a relative path with ./ too");
+        // A saved path that is gone runs the usual program in its place (#721), so the key follows that.
+        let missing = dir.path().join("missing");
+        assert_eq!(dest(agent(Some(missing.to_str().unwrap()), &[])).as_deref(), Some(usual.as_str()), "a path that's gone runs the usual program");
+        assert_eq!(key_destination_with(&agent(Some(missing.to_str().unwrap()), &[]), Some(empty.clone().into_os_string())), None, "no program is here");
+        assert_eq!(key_destination_with(&agent(None, &[]), Some(empty.into_os_string())), None, "the usual program isn't on the search path");
+        let mut remote = agent(Some("/remote/devin"), &[]);
+        remote.config.ssh_host = Some("studio".into());
+        assert_eq!(key_destination_with(&remote, None), Some(destination_of(&remote)), "over SSH the configured program names it");
+    }
+
+    /// A keychain that didn't answer gives no record, and never the fallback file's copy, which may be
+    /// the stale one a rotation left behind. A missing entry, or no keychain, leaves the file as the
+    /// record. The key is synthetic.
+    #[test]
+    fn an_unanswering_keychain_gives_no_record_from_the_file() {
+        let file = Some(Saved { key: "sk-test-stale".into(), destination: None });
+        assert_eq!(record_from(KeychainGet::Unavailable, file.clone()), None);
+        assert_eq!(record_from(KeychainGet::Missing, file.clone()), file);
+        assert_eq!(record_from(KeychainGet::NoKeychain, file.clone()), file);
+        let keychain = Saved { key: "sk-test-keychain".into(), destination: None };
+        assert_eq!(record_from(KeychainGet::Found("sk-test-keychain".into()), file), Some(keychain));
     }
 }

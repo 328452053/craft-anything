@@ -55,9 +55,13 @@ pub fn key_auth_method(agent: &str) -> Option<&'static str> {
 }
 
 /// The backend's stored key for an agent the host authenticates (`ACP_KEY_AGENTS`); `None` for
-/// every other agent, so the keychain is never asked for a key nobody would use.
+/// every other agent, so the keychain is never asked for a key nobody would use. The key is handed
+/// out only for the executable it was saved for (see [`crate::keys::key_destination`]), so `None`
+/// too when that executable isn't on this computer.
 pub fn key_for(store: &crate::KeyStore, entry: &crate::BackendEntry) -> Option<String> {
-    key_auth_method(&entry.config.model).and_then(|_| store.get_for(&entry.config.name, &crate::keys::destination_of(entry)))
+    key_auth_method(&entry.config.model)
+        .and_then(|_| crate::keys::key_destination(entry))
+        .and_then(|destination| store.get_for(&entry.config.name, &destination))
 }
 /// The arguments after `agent`'s ACP ones that pick `model`; none when its ACP mode isn't known
 /// to take one.
@@ -1255,6 +1259,7 @@ mod tests {
     #[test]
     fn key_for_resolves_only_for_key_auth_agents() {
         let store = crate::KeyStore::file_only(std::env::temp_dir().join(format!("ca-key-for-{}.toml", std::process::id())));
+        // The program is this test binary, a real file, so the key has an executable to bind to.
         let devin = crate::BackendEntry {
             config: crate::BackendConfig {
                 name: "Devin".into(),
@@ -1264,9 +1269,9 @@ mod tests {
                 ssh_host: None,
                 enabled: true,
             },
-            options: Default::default(),
+            options: crate::BackendOptions { command: Some(std::env::current_exe().unwrap().display().to_string()), ..Default::default() },
         };
-        store.set_for("Devin", "sk-dev", &crate::keys::destination_of(&devin)).unwrap();
+        store.set_for("Devin", "sk-dev", &crate::keys::key_destination(&devin).unwrap()).unwrap();
         assert_eq!(key_for(&store, &devin).as_deref(), Some("sk-dev"));
         let mut not_a_key_agent = devin.clone();
         not_a_key_agent.config.model = "gemini-cli".into();

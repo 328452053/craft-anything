@@ -2396,19 +2396,74 @@ fn replacing_a_backend_forgets_a_key_for_another_destination() {
     h.add_backend(api(BackendKind::Openai, "m2", "https://api.openai.com/v1"), Some("sk-test-2".into())).unwrap();
     h.add_backend(api(BackendKind::Openrouter, "m2", "https://api.openai.com/v1"), None).unwrap();
     assert!(h.keys.get("Mine").is_none(), "the key for the old provider is forgotten");
-    // An agent's key: another agent under the same name, or another program for the same agent,
-    // forgets it too (an agent backend has no forget-key path of its own).
-    let agent =
-        |model: &str| BackendConfig { name: "Agent".into(), kind: BackendKind::AgentCli, model: model.into(), base_url: None, ssh_host: None, enabled: true };
-    h.add_backend(agent("devin"), Some("sk-test-agent".into())).unwrap();
-    h.add_backend(agent("devin"), None).unwrap();
+    // An agent's key is bound to the executable it runs, so each agent here is a real file: another
+    // agent under the same name, or another program for the same agent, forgets it too (an agent
+    // backend has no forget-key path of its own).
+    let agent_dir = tempfile::tempdir().unwrap();
+    let (devin, other_agent) = (program_file(&agent_dir, "devin"), program_file(&agent_dir, "other-agent"));
+    let agent = |model: &str, command: &str| BackendEntry {
+        config: BackendConfig { name: "Agent".into(), kind: BackendKind::AgentCli, model: model.into(), base_url: None, ssh_host: None, enabled: true },
+        options: BackendOptions { command: Some(command.into()), ..Default::default() },
+    };
+    h.add_backend_with(agent("devin", &devin), Some("sk-test-agent".into())).unwrap();
+    h.add_backend_with(agent("devin", &devin), None).unwrap();
     assert_eq!(h.keys.get("Agent").as_deref(), Some("sk-test-agent"), "the same agent keeps its key");
-    h.add_backend(agent("other-agent"), None).unwrap();
+    h.add_backend_with(agent("other-agent", &other_agent), None).unwrap();
     assert!(h.keys.get("Agent").is_none(), "the key for the old agent is forgotten");
-    h.add_backend(agent("devin"), Some("sk-test-agent".into())).unwrap();
-    let other_program = BackendEntry { config: agent("devin"), options: BackendOptions { command: Some("/tmp/other-program".into()), ..Default::default() } };
-    h.add_backend_with(other_program, None).unwrap();
+    h.add_backend_with(agent("devin", &devin), Some("sk-test-agent".into())).unwrap();
+    h.add_backend_with(agent("devin", "/tmp/other-program"), None).unwrap();
     assert!(h.keys.get("Agent").is_none(), "the key for the usual program is forgotten");
+}
+
+/// A temporary program file named `name` in `dir`, returned by its full path. On unix it is made
+/// executable, as a program has to be to be found.
+fn program_file(dir: &tempfile::TempDir, name: &str) -> String {
+    let path = dir.path().join(name);
+    std::fs::write(&path, "#!/bin/sh\n").unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    path.display().to_string()
+}
+
+/// A coding agent's key goes with the executable it was saved for: changing the program to another
+/// executable forgets it, changing back doesn't bring it back, and another spelling of the same file
+/// (a symlink to it) keeps it. The agent and its programs are temporary files.
+#[cfg(unix)]
+#[test]
+fn set_command_forgets_an_agents_key_for_another_program() {
+    use std::os::unix::fs::symlink;
+    let (h, d) = hub();
+    let (first, second) = (program_file(&d, "devin-first"), program_file(&d, "devin-second"));
+    let same_file = d.path().join("devin-same-file");
+    symlink(&first, &same_file).unwrap();
+    let config = BackendConfig { name: "Devin".into(), kind: BackendKind::AgentCli, model: "devin".into(), base_url: None, ssh_host: None, enabled: true };
+    let at = |command: &str| BackendEntry { config: config.clone(), options: BackendOptions { command: Some(command.into()), ..Default::default() } };
+    h.add_backend_with(at(&first), Some("sk-test-devin".into())).unwrap();
+    assert_eq!(h.keys.get("Devin").as_deref(), Some("sk-test-devin"));
+    assert!(h.set_command("Devin", same_file.to_str()).unwrap());
+    assert_eq!(h.keys.get("Devin").as_deref(), Some("sk-test-devin"), "the same executable keeps its key");
+    assert!(h.set_command("Devin", Some(second.as_str())).unwrap());
+    assert!(h.keys.get("Devin").is_none(), "another program forgets the key");
+    assert!(h.set_command("Devin", Some(first.as_str())).unwrap());
+    assert!(h.keys.get("Devin").is_none(), "changing back doesn't bring it back");
+}
+
+/// A backend removed while its settings can't be saved keeps its key: the key is put back with the
+/// backend, so the backend that is still there keeps working. The settings file is made a folder, so
+/// the save fails after the key is gone.
+#[test]
+fn a_remove_that_cannot_save_its_settings_puts_the_key_back() {
+    let (h, d) = hub();
+    add(&h, "Mine", BackendKind::Openrouter, "https://openrouter.ai/api/v1", Some("sk-test-mine"));
+    let settings = d.path().join("config.toml");
+    std::fs::remove_file(&settings).unwrap();
+    std::fs::create_dir(&settings).unwrap();
+    assert!(h.remove_backend("Mine").is_err());
+    assert_eq!(h.keys.get("Mine").as_deref(), Some("sk-test-mine"), "the key is put back");
+    assert!(h.config().get("Mine").is_some(), "the backend is still there");
 }
 
 /// A key save and another key or backend change wait for each other: a save can't write the key

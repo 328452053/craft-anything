@@ -249,6 +249,24 @@ fn with_put_back(mut err: ToolError, put_back: Result<(), ToolError>) -> ToolErr
     err
 }
 
+/// The refusal for a key that has no program to be bound to (see [`keys::key_destination`]). Nothing
+/// is saved for it.
+fn no_key_program(name: &str) -> ToolError {
+    ToolError::invalid(format!("The key for {name} can't be saved: its program isn't on this computer, or it's given as a relative path."))
+        .with_remediation("Install the agent, or set its program to the full path of its executable, then add the backend again.")
+}
+
+/// How long a backend key or configuration change waits for another Craft Anything process making
+/// one of its own (see [`AiHub::lock_backend_edits`]).
+const BACKEND_EDIT_WAIT: Duration = Duration::from_secs(30);
+
+/// The locks a backend's key or configuration change holds until it's done: this hub's, then the
+/// lock file shared with other processes. Fields drop in order, so the file lock is released first.
+struct BackendEdit<'a> {
+    _file: craft_anything_platform::fs::HeldLock,
+    _hub: craft_anything_platform::sync::MutexGuard<'a, ()>,
+}
+
 fn yes() -> bool {
     true
 }
@@ -710,6 +728,49 @@ impl AiHub {
         self.settings_path.clone().unwrap_or_else(Settings::path)
     }
 
+    /// The lock file every Craft Anything process holds while it changes this settings file's backend
+    /// keys or configuration: `<settings file name>.backend-edits.lock`, beside the settings file.
+    fn backend_edits_lock_path(&self) -> PathBuf {
+        let path = self.settings_path();
+        let mut name = path.file_name().map(std::ffi::OsStr::to_os_string).unwrap_or_default();
+        name.push(".backend-edits.lock");
+        path.with_file_name(name)
+    }
+
+    /// Takes the locks for one backend key or configuration change, saying `job` to the tracker: this
+    /// hub's mutex, then the lock file shared with other processes (waited for at most
+    /// [`BACKEND_EDIT_WAIT`]). Every change takes them in this order, and nothing called while they
+    /// are held takes them again, since a second handle on the file would wait for the first.
+    fn lock_backend_edits(&self, job: &'static str, cancel: Option<&CancelToken>) -> Result<BackendEdit<'_>, ToolError> {
+        let hub = self.backend_edits.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        hub.label(job);
+        let path = self.backend_edits_lock_path();
+        // A missing folder is made private, as the settings file's is (see `Settings::save_to`).
+        if let Some(dir) = path.parent().filter(|d| !d.as_os_str().is_empty() && !d.exists()) {
+            std::fs::create_dir_all(dir).map_err(|e| ToolError::io(dir.display(), e))?;
+            craft_anything_platform::fs::set_private_dir(dir)?;
+        }
+        let file = craft_anything_platform::fs::lock_exclusive(&path, BACKEND_EDIT_WAIT, cancel)?;
+        Ok(BackendEdit { _file: file, _hub: hub })
+    }
+
+    /// Forgets the key saved under `name` when it isn't for `destination` (`None`: there is no program
+    /// for it to be bound to), or when the backend's destination `moved`. Returns what was saved before
+    /// the forget, which a failed save of the configuration puts back; `None` when nothing was
+    /// forgotten. A key that couldn't be read is left alone unless the destination moved, since it may
+    /// be for the same place.
+    fn forget_stale_key(&self, name: &str, moved: bool, destination: Option<&str>) -> Result<Option<keys::Prior>, ToolError> {
+        let previous = self.keys.prior(name);
+        let orphaned = matches!(&previous, keys::Prior::Saved(saved) if saved.destination.as_deref() != destination);
+        if !moved && !orphaned {
+            return Ok(None);
+        }
+        if let Err(e) = self.keys.delete(name) {
+            return Err(with_put_back(e, self.keys.put_back(name, previous)));
+        }
+        Ok(Some(previous))
+    }
+
     /// Where a failed model turn writes its log: `logs/` beside the settings file, as an agent
     /// CLI's failures do (see [`failure_log`]).
     fn failure_logs(&self) -> Option<PathBuf> {
@@ -944,24 +1005,30 @@ impl AiHub {
         // Held from the read of the config and the earlier key through the save and any rollback, so
         // a concurrent key change (set_backend_key, remove_backend) can't land in between and be
         // overwritten by the rollback. The SSH check above runs before this, so a slow host never
-        // holds up key edits. Nothing called below takes this lock again.
-        let edit = self.backend_edits.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-        edit.label("Adding a backend");
+        // holds up key edits. Nothing called below takes these locks again.
+        let _edit = self.lock_backend_edits("Adding a backend", Some(cancel))?;
         let mut cfg = self.config_to_change()?;
         cancel.check()?;
-        // The key is saved for this backend's destination, and what it replaces is kept so a failed
-        // config save puts it back: the config and the key then still agree.
+        // The key is saved for the executable this backend runs, and what it replaces is kept so a
+        // failed config save puts it back: the config and the key then still agree.
         let name = entry.config.name.clone();
-        let destination = keys::destination_of(&entry);
+        let destination = keys::key_destination(&entry);
         let replaced = match key.filter(|k| !k.trim().is_empty()) {
             Some(k) => {
+                // Nothing is written for a program that isn't here: a key bound to no executable
+                // could never be handed out.
+                let Some(bound) = destination.as_deref() else {
+                    return Err(no_key_program(&name));
+                };
                 let k = k.trim();
                 let previous = self.keys.prior(&name);
-                self.keys.set_for(&name, k, &destination)?;
+                if let Err(e) = self.keys.set_for(&name, k, bound) {
+                    return Err(with_put_back(e, self.keys.put_back(&name, previous)));
+                }
                 // A legacy bare keychain entry can still win over the fallback file, and then the
                 // key saved here is not the one this backend reads. Checked before the config is
                 // saved, so a backend is never added with no usable key.
-                if self.keys.get_for(&name, &destination).as_deref() != Some(k) {
+                if self.keys.get_for(&name, bound).as_deref() != Some(k) {
                     let rollback = match self.keys.restore(&name, previous) {
                         Ok(()) => String::new(),
                         Err(e) => format!(" Putting the earlier key back failed too: {}", e.message),
@@ -982,20 +1049,15 @@ impl AiHub {
                 // bound to this destination stays too. What was there is kept for the rollback
                 // below, as with a new key. A delete that can't be confirmed fails the add before
                 // the config changes, so it can be tried again.
-                // The keychain is read only when the destination moved, or there is no backend
-                // yet and a key left under this name may be for somewhere else.
-                let moved = cfg.get(&name).map(|old| keys::destination_of(old) != destination);
-                if moved == Some(false) {
+                // An API backend's key is read only when its destination moved, or there is no
+                // backend yet and a key left under this name may be for somewhere else. A coding
+                // agent's is always read: its key is bound to an executable, which can move without
+                // the configured text changing (a symlink retargeted, say).
+                let moved = cfg.get(&name).map(|old| keys::key_destination(old) != destination);
+                if moved == Some(false) && entry.config.kind != BackendKind::AgentCli {
                     None
                 } else {
-                    let previous = self.keys.prior(&name);
-                    let orphaned = matches!(&previous, keys::Prior::Saved(saved) if saved.destination.as_deref() != Some(destination.as_str()));
-                    if moved == Some(true) || orphaned {
-                        self.keys.delete(&name)?;
-                        Some(previous)
-                    } else {
-                        None
-                    }
+                    self.forget_stale_key(&name, moved == Some(true), destination.as_deref())?
                 }
             }
         };
@@ -1043,6 +1105,7 @@ impl AiHub {
     /// usual install folders). Returns false when there was no such backend.
     pub fn set_command(&self, name: &str, command: Option<&str>) -> Result<bool, ToolError> {
         let command = command.map(str::trim).filter(|c| !c.is_empty());
+        let _edit = self.lock_backend_edits("Changing an agent's program", None)?;
         let mut cfg = self.config_to_change()?;
         let Some(b) = cfg.backends.iter_mut().find(|b| b.config.name == name) else { return Ok(false) };
         // A folder can't be started, and on a Mac an app is one (#467: the file picker returned
@@ -1055,8 +1118,28 @@ impl AiHub {
             return Err(ToolError::invalid(format!("{c} is a folder, so it can't be the agent's program. On a Mac an app is a folder."))
                 .with_remediation("Pick the agent's command-line program instead, such as `agy`, or clear the program to use the usual one."));
         }
+        let before = b.clone();
         b.options.command = command.map(str::to_string);
-        self.save_config(&cfg)?;
+        let after = b.clone();
+        // A coding agent's key is bound to the executable it runs (see [`keys::key_destination`]), so
+        // a program that is another executable forgets the key, before the config is saved. The
+        // program is the same file when only its spelling changed, and then the key stays. An API
+        // backend has no program, so its key is never read here.
+        let replaced = if after.config.kind == BackendKind::AgentCli {
+            let destination = keys::key_destination(&after);
+            let moved = keys::key_destination(&before) != destination;
+            self.forget_stale_key(name, moved, destination.as_deref())?
+        } else {
+            None
+        };
+        if let Err(e) = self.save_config(&cfg) {
+            // The key is put back with the program it was saved for, so the two still agree.
+            let put_back = match replaced {
+                Some(previous) => self.keys.restore(name, previous),
+                None => Ok(()),
+            };
+            return Err(with_put_back(e, put_back));
+        }
         Ok(true)
     }
 
@@ -1277,18 +1360,22 @@ impl AiHub {
 
     /// Remove a backend and its stored key. Returns false when there was no such backend.
     pub fn remove_backend(&self, name: &str) -> Result<bool, ToolError> {
-        let edit = self.backend_edits.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-        edit.label("Backend key or removal");
+        let _edit = self.lock_backend_edits("Backend key or removal", None)?;
         if self.config_to_change()?.get(name).is_none() {
             return Ok(false);
         }
         // The key first: if it can't be removed the backend stays, so this can be tried again. The
-        // settings are read after it, because the keychain can take seconds and they may change.
-        self.keys.delete(name)?;
-        let mut cfg = self.config_to_change()?;
+        // settings are read after it, because the keychain can take seconds and they may change. What
+        // was saved is kept, so that a failure after the delete puts the key back and the backend
+        // still works with it.
+        let previous = self.keys.prior(name);
+        if let Err(e) = self.keys.delete(name) {
+            return Err(with_put_back(e, self.keys.put_back(name, previous)));
+        }
+        let mut cfg = self.config_to_change().map_err(|e| with_put_back(e, self.keys.put_back(name, previous.clone())))?;
         let removed = cfg.remove(name);
-        if removed {
-            self.save_config(&cfg)?;
+        if removed && let Err(e) = self.save_config(&cfg) {
+            return Err(with_put_back(e, self.keys.put_back(name, previous)));
         }
         Ok(removed)
     }
@@ -1357,8 +1444,7 @@ impl AiHub {
     /// Replace the key saved for an API backend (#1358). The backend and its options stay as they
     /// are; an older key in the system keychain must not keep winning, so the new one is read back.
     pub fn set_backend_key(&self, name: &str, key: &str) -> Result<(), ToolError> {
-        let edit = self.backend_edits.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-        edit.label("Backend key or removal");
+        let _edit = self.lock_backend_edits("Backend key or removal", None)?;
         let entry = self.entry(name)?;
         if entry.config.kind == BackendKind::AgentCli {
             return Err(ToolError::invalid("A coding agent keeps its own sign-in; there is no key to save for it here."));
@@ -1368,9 +1454,11 @@ impl AiHub {
             return Err(ToolError::invalid("The key is empty."));
         }
         let destination = keys::destination_of(&entry);
-        // What it replaces is kept, so a read-back that finds the old key still in use puts it back.
+        // What it replaces is kept, so a save or read-back that leaves the old key in use puts it back.
         let previous = self.keys.prior(name);
-        self.keys.set_for(name, key, &destination)?;
+        if let Err(e) = self.keys.set_for(name, key, &destination) {
+            return Err(with_put_back(e, self.keys.put_back(name, previous)));
+        }
         // A keychain that refused the write can leave the fallback file holding the new key while
         // the keychain still wins with the old one. Reading back makes that a loud failure; trying
         // again after unlocking the keychain is safe.
@@ -1388,8 +1476,7 @@ impl AiHub {
     /// Forget the key saved for an API backend, so the one in the environment is used again. The
     /// backend itself stays.
     pub fn remove_backend_key(&self, name: &str) -> Result<(), ToolError> {
-        let edit = self.backend_edits.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-        edit.label("Backend key or removal");
+        let _edit = self.lock_backend_edits("Backend key or removal", None)?;
         if self.entry(name)?.config.kind == BackendKind::AgentCli {
             return Err(ToolError::invalid("A coding agent keeps its own sign-in; there is no saved key to forget here."));
         }

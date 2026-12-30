@@ -83,6 +83,24 @@ pub fn replaced_program(options: &BackendOptions, program: &str) -> Option<Strin
     (path.parent().is_some_and(|p| !p.as_os_str().is_empty()) && !path.exists()).then(|| saved.to_string())
 }
 
+/// The executable a local coding agent's key is bound to: the file that starts for this backend
+/// (see [`program_of`]), as a canonical absolute path, so the usual program, its bare name, its full
+/// path and a symlink to the same file all name one key, and another file names another. `None` when
+/// that file isn't on this computer, and for a relative program path (`bin/devin`, `./devin`,
+/// `~/devin`): the agent starts in the project folder, so such a path names another file in each
+/// project. `search` is the search path the name is looked up on.
+pub(crate) fn key_program(config: &BackendConfig, options: &BackendOptions, search: Option<std::ffi::OsString>) -> Option<String> {
+    let configured = options.command.as_deref().map(str::trim).unwrap_or_default();
+    let configured_path = Path::new(configured);
+    let relative = configured_path.parent().is_some_and(|p| !p.as_os_str().is_empty()) && !configured_path.is_absolute();
+    if relative {
+        return None;
+    }
+    let program = program_in_with_desktop(config, options, search.clone(), desktop_candidate).ok()?;
+    let found = craft_anything_platform::which::which_in(&program, search).into_iter().next()?;
+    std::fs::canonicalize(found).ok()?.into_os_string().into_string().ok()
+}
+
 /// Resolve saved commands locally through the shared lookup, but leave SSH commands untouched.
 fn program_in(config: &BackendConfig, options: &BackendOptions, search: Option<std::ffi::OsString>) -> Result<String, ToolError> {
     program_in_with_desktop(config, options, search, desktop_candidate)
