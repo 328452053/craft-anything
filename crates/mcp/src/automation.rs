@@ -34,6 +34,11 @@
 //! a decompiler's project, not files); `image` (a web address or a project picture named by the
 //! model); the `resources/read` URIs (`evidence://` is in memory, `investigation://` comes from the
 //! project's own files). Residuals are listed in the pull request.
+//!
+//! Fail-closed inventory: inside a record's `subject` and `result`, and a `source` input (see
+//! [`SEALED_KEYS`]), an absolute-looking string under a key the tables don't settle is refused, not
+//! passed. Every walk counts against one depth and node budget ([`MAX_DEPTH`], [`MAX_NODES`]), and
+//! going past it is a refusal, never a partial check.
 
 use craft_anything_engine::Effects;
 use craft_anything_engine::ToolSpec;
@@ -125,6 +130,12 @@ const STRUCTURED_KEYS: &[&str] = &[
     "input",
     "source",
 ];
+
+/// Keys whose subtree is an evidence record's `subject` or `result`, or a `source` input. Their
+/// strings are inventoried fail-closed (see [`Walk::sealed`]): an absolute-looking string under a
+/// key the tables don't settle is refused, rather than passed, because the key may be a path that
+/// nothing checks.
+const SEALED_KEYS: &[&str] = &["subject", "result", "source"];
 
 /// Keys that name a path, besides those in [`OUTPUT_KEYS`], [`INPUT_KEYS`] and the ones ending in
 /// [`PATH_SUFFIXES`]. `path` is the target or the file a tool takes, whichever way it goes.
@@ -337,6 +348,9 @@ impl Walk<'_> {
                             continue;
                         }
                     }
+                    if SEALED_KEYS.contains(&key.as_str()) {
+                        self.sealed(self.tool.id, key, child, &child_pointer, depth + 1)?;
+                    }
                     if is_path_key(self.tool.id, key) {
                         self.path_value(key, child, &child_pointer, depth + 1)?;
                     } else {
@@ -459,6 +473,9 @@ impl Walk<'_> {
                 let record = evidence_record(map);
                 for (key, child) in map {
                     let child_pointer = format!("{pointer}/{}", escape(key));
+                    if SEALED_KEYS.contains(&key.as_str()) && !(key == "source" && is_inline_script(operation, map)) {
+                        self.sealed(operation, key, child, &child_pointer, depth + 1)?;
+                    }
                     if let Some(inner) = record
                         && key == "params"
                     {
@@ -510,6 +527,36 @@ impl Walk<'_> {
                 Ok(())
             }
             other => self.recorded_value(other, pointer, depth + 1, operation),
+        }
+    }
+
+    /// Fail-closed inventory of a sealed subtree (see [`SEALED_KEYS`]): an absolute-looking string
+    /// under a key the tables don't settle is refused, since the key may name a path nothing else
+    /// checks. A string under a settled key is left to the normal walk, which checks it as a path,
+    /// a reference or a structured value. Every value counts against the same depth and node
+    /// budget as the normal walk.
+    fn sealed(&mut self, tool: &str, key: &str, value: &Value, pointer: &str, depth: usize) -> Result<(), ToolError> {
+        self.tick(depth)?;
+        match value {
+            Value::String(text) => {
+                if is_absolute_text(text) && !is_settled(tool, key) {
+                    return Err(unsettled(pointer));
+                }
+                Ok(())
+            }
+            Value::Array(items) => {
+                for (i, item) in items.iter().enumerate() {
+                    self.sealed(tool, key, item, &format!("{pointer}/{i}"), depth + 1)?;
+                }
+                Ok(())
+            }
+            Value::Object(map) => {
+                for (child_key, child) in map {
+                    self.sealed(tool, child_key, child, &format!("{pointer}/{}", escape(child_key)), depth + 1)?;
+                }
+                Ok(())
+            }
+            _ => Ok(()),
         }
     }
 
@@ -689,6 +736,20 @@ fn is_absolute_text(text: &str) -> bool {
 /// RFC 6901 escaping of one object key, for the pointer in the details.
 fn escape(key: &str) -> String {
     key.replace('~', "~0").replace('/', "~1")
+}
+
+/// Whether `key` under `tool` is settled for the fail-closed inventory: a path key the walk checks,
+/// a key the tables exempt by name (`NOT_PATHS`), an evidence reference, or a structured key whose
+/// values the walk resolves.
+fn is_settled(tool: &str, key: &str) -> bool {
+    is_path_key(tool, key) || NOT_PATHS.contains(&(tool, key)) || is_evidence_ref_key(key) || STRUCTURED_KEYS.contains(&key)
+}
+
+/// The refusal for an absolute-looking string the boundary can't place (see [`Walk::sealed`]).
+fn unsettled(pointer: &str) -> ToolError {
+    ToolError::new(ErrorCode::NoPermission, format!("The value at {pointer} looks like a file path under a name the boundary doesn't check, so it can't be verified against the folders this server may use."))
+        .with_remediation("Give the path under the key the tool takes it by, or remove it.")
+        .with_details(json!({"reason": "unsettled_path_input", "param": pointer}))
 }
 
 fn outside(access: Access, pointer: &str, text: &str) -> ToolError {

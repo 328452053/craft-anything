@@ -1869,3 +1869,85 @@ fn a_device_path_is_only_a_phone_path_in_the_adb_tools() {
     let import = registry.get("core_evidence_import").expect("the tool exists");
     assert!(automation::check_arguments(&roots, Some(import), &args, None).is_err(), "the same key elsewhere is a path");
 }
+
+/// Fail-closed inventory: an absolute-looking string in an evidence record's `subject`, `result`
+/// or `source`, under a key the tables don't settle, is refused rather than passed, since the key
+/// may be a path nothing checks. The same strings under settled keys are still checked as paths.
+#[test]
+fn an_unsettled_absolute_string_in_a_records_subject_or_result_is_refused() {
+    let (_dir, read, write, _outside) = root_layout();
+    let engine = Arc::new(Engine::new(craft_anything_engine::testing::session()));
+    let import = engine.registry().get("core_evidence_import").expect("the tool exists");
+    let roots = AutomationRoots::new(std::slice::from_ref(&read), &write).unwrap();
+    let refused = [
+        json!({"record": {"subject": {"kind": "native", "location": "/etc/shadow"}}}),
+        json!({"record": {"result": {"blob": "/etc/shadow"}}}),
+        json!({"record": {"result": {"nested": [{"deep": "/etc/shadow"}]}}}),
+        json!({"record": {"result": {"blob": "C:\\Windows\\win.ini"}}}),
+        json!({"source": {"blob": "/etc/shadow"}}),
+    ];
+    for args in refused {
+        let err = automation::check_arguments(&roots, Some(import), &args, None).expect_err(&format!("refused: {args}"));
+        assert_eq!(err.details.as_ref().and_then(|d| d["reason"].as_str()), Some("unsettled_path_input"), "{args}");
+    }
+    let inside = read.join("note.bin");
+    let allowed = [
+        json!({"record": {"result": {"count": 3, "label": "relative text", "ok": true}}}),
+        json!({"record": {"subject": {"kind": "native", "sha256": "ab".repeat(32)}, "result": {"path": inside}}}),
+    ];
+    for args in allowed {
+        assert!(automation::check_arguments(&roots, Some(import), &args, None).is_ok(), "{args}");
+    }
+    // A settled path key under a result is still checked as a path: outside the roots, refused by
+    // the read-root check rather than by the unsettled-key refusal.
+    let outside_path = json!({"record": {"result": {"path": "/etc/shadow"}}});
+    let err = automation::check_arguments(&roots, Some(import), &outside_path, None).expect_err("a path outside the roots");
+    assert_eq!(err.details.as_ref().and_then(|d| d["reason"].as_str()), Some("outside_automation_root"));
+}
+
+/// An inline script's text is not a path, so an absolute-looking script under `source` is still
+/// accepted: the fail-closed inventory doesn't refuse what the walk already exempts.
+#[test]
+fn an_inline_script_under_source_is_still_not_a_path() {
+    let (_dir, read, write, _outside) = root_layout();
+    let engine = Arc::new(Engine::new(craft_anything_engine::testing::session()));
+    let frida = engine.registry().get("frida_script_run").expect("the tool exists");
+    let roots = AutomationRoots::new(std::slice::from_ref(&read), &write).unwrap();
+    let args = json!({"source": "/* absolute-looking script text */", "source_kind": "inline"});
+    assert!(automation::check_arguments(&roots, Some(frida), &args, None).is_ok(), "inline script text is not a path");
+}
+
+/// The fail-closed inventory applies to the parameters of a recorded evidence reference too: a
+/// tool that re-reads a record's recorded parameters must not be handed an unsettled absolute path.
+#[test]
+fn an_unsettled_absolute_string_in_a_recorded_result_is_refused() {
+    let (_dir, read, write, _outside) = root_layout();
+    let engine = Arc::new(Engine::new(craft_anything_engine::testing::session()));
+    let show = engine.registry().get("core_evidence_show").expect("the tool exists");
+    let roots = AutomationRoots::new(std::slice::from_ref(&read), &write).unwrap();
+    let id = format!("ev_{}", "6".repeat(64));
+    let recorded = |_: &str| Some(("core_archives_compare".to_string(), json!({"left": read.join("a.bin"), "result": {"blob": "/etc/shadow"}}), Vec::new()));
+    assert!(automation::check_arguments(&roots, Some(show), &json!({"evidence_id": id}), Some(&recorded)).is_err(), "an unsettled path in recorded parameters");
+    let clean = |_: &str| Some(("core_archives_compare".to_string(), json!({"left": read.join("a.bin"), "result": {"count": 2}}), Vec::new()));
+    assert!(automation::check_arguments(&roots, Some(show), &json!({"evidence_id": id}), Some(&clean)).is_ok(), "a clean recorded result");
+}
+
+/// The fail-closed walk stays inside the depth and node budget like the other walkers: a result
+/// nested past the depth limit, or with more values than the node budget, is refused rather than
+/// partly checked, while a shallow, small result with harmless strings is fine.
+#[test]
+fn a_sealed_result_stays_inside_the_budget() {
+    let (_dir, read, write, _outside) = root_layout();
+    let engine = Arc::new(Engine::new(craft_anything_engine::testing::session()));
+    let import = engine.registry().get("core_evidence_import").expect("the tool exists");
+    let roots = AutomationRoots::new(std::slice::from_ref(&read), &write).unwrap();
+    let mut deep = json!("harmless text");
+    for _ in 0..40 {
+        deep = json!({"x": deep});
+    }
+    assert!(automation::check_arguments(&roots, Some(import), &json!({"record": {"result": deep}}), None).is_err(), "a result nested past the depth limit");
+    let wide = json!({"record": {"result": {"strings": vec!["text"; 10_001]}}});
+    assert!(automation::check_arguments(&roots, Some(import), &wide, None).is_err(), "a result with more values than the node budget");
+    let shallow = json!({"record": {"result": {"a": {"b": {"c": ["text", "more text"]}}}}});
+    assert!(automation::check_arguments(&roots, Some(import), &shallow, None).is_ok(), "a shallow result with harmless strings");
+}
