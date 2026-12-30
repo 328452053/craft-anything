@@ -83,6 +83,15 @@ pub struct StoredEvidence {
     pub bytes: u64,
 }
 
+/// `result`, or with `lenient` set, `None` in place of the error (the caller skips what it couldn't read).
+fn or_skip<T>(result: Result<T, ToolError>, lenient: bool) -> Result<Option<T>, ToolError> {
+    match result {
+        Ok(value) => Ok(Some(value)),
+        Err(_) if lenient => Ok(None),
+        Err(error) => Err(error),
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct Project {
     pub root: PathBuf,
@@ -166,32 +175,67 @@ impl Project {
         Ok(ev)
     }
 
-    /// Every stored evidence id.
+    /// Every stored evidence id. A folder that can't be read is left out (see [`Project::evidence_ids_checked`]
+    /// for callers that need the complete set).
     pub fn evidence_ids(&self) -> Vec<String> {
         let mut out: Vec<String> = self.evidence_files().into_iter().map(|f| f.id).collect();
         out.sort();
         out
     }
 
-    /// Every stored evidence record's id, write time and size (unordered, contents not read).
+    /// Every stored evidence id, sorted and without repeats. Unlike [`Project::evidence_ids`], a folder
+    /// or entry that can't be read is an error: the caller never gets a list that is silently shorter
+    /// than the store. A missing `evidence` folder holds no records.
+    pub fn evidence_ids_checked(&self) -> Result<Vec<String>, ToolError> {
+        let mut out: Vec<String> = self.evidence_files_checked()?.into_iter().map(|f| f.id).collect();
+        out.sort();
+        out.dedup();
+        Ok(out)
+    }
+
+    /// Every stored evidence record's id, write time and size (unordered, contents not read). What
+    /// can't be read is left out; see [`Project::evidence_files_checked`].
     pub fn evidence_files(&self) -> Vec<StoredEvidence> {
         let mut out = Vec::new();
-        if let Ok(shards) = std::fs::read_dir(self.root.join("evidence")) {
-            for shard in shards.flatten() {
-                if let Ok(files) = std::fs::read_dir(shard.path()) {
-                    for f in files.flatten() {
-                        if let Some(id) = f.path().file_stem().map(|s| s.to_string_lossy().into_owned())
-                            && is_evidence_id(&id)
-                        {
-                            let meta = f.metadata().ok();
-                            let modified = meta.as_ref().and_then(|m| m.modified().ok());
-                            out.push(StoredEvidence { id, modified, bytes: meta.map(|m| m.len()).unwrap_or(0) });
-                        }
-                    }
+        let _ = self.scan_evidence(&mut out, true);
+        out
+    }
+
+    /// Like [`Project::evidence_files`], but a folder or entry of the store that can't be read is an
+    /// error, so an enumeration that feeds an export can't come up short without anyone noticing.
+    pub fn evidence_files_checked(&self) -> Result<Vec<StoredEvidence>, ToolError> {
+        let mut out = Vec::new();
+        self.scan_evidence(&mut out, false)?;
+        Ok(out)
+    }
+
+    /// Adds every stored record to `out`. A missing `evidence` folder is an empty store. Any other
+    /// failure is returned when `lenient` is false; when it is true the unreadable folder or entry is
+    /// skipped and the rest still listed.
+    fn scan_evidence(&self, out: &mut Vec<StoredEvidence>, lenient: bool) -> Result<(), ToolError> {
+        let root = self.root.join("evidence");
+        let shards = match std::fs::read_dir(&root) {
+            Ok(shards) => shards,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+            Err(_) if lenient => return Ok(()),
+            Err(e) => return Err(ToolError::io(root.display(), e)),
+        };
+        for shard in shards {
+            let Some(shard) = or_skip(shard.map_err(|e| ToolError::io(root.display(), e)), lenient)? else { continue };
+            let shard_path = shard.path();
+            let Some(files) = or_skip(std::fs::read_dir(&shard_path).map_err(|e| ToolError::io(shard_path.display(), e)), lenient)? else { continue };
+            for f in files {
+                let Some(f) = or_skip(f.map_err(|e| ToolError::io(shard_path.display(), e)), lenient)? else { continue };
+                if let Some(id) = f.path().file_stem().map(|s| s.to_string_lossy().into_owned())
+                    && is_evidence_id(&id)
+                {
+                    let meta = f.metadata().ok();
+                    let modified = meta.as_ref().and_then(|m| m.modified().ok());
+                    out.push(StoredEvidence { id, modified, bytes: meta.map(|m| m.len()).unwrap_or(0) });
                 }
             }
         }
-        out
+        Ok(())
     }
 
     pub fn store_unknown(&self, u: &Unknown) -> Result<(), ToolError> {
@@ -233,6 +277,8 @@ impl Project {
         serde_json::from_slice(&bytes).map_err(|e| ToolError::new(ErrorCode::BadSettings, e.to_string()))
     }
 
+    /// Writes one target's annotations. Callers that merge with what is stored hold
+    /// [`annotation_lock`] around their read and this write.
     pub fn save_annotations(&self, sha256: &str, a: &Annotations) -> Result<(), ToolError> {
         let text = serde_json::to_vec_pretty(a).map_err(|e| ToolError::internal(e.to_string()))?;
         write_atomic(&self.annotations_path(sha256), &text)
@@ -245,7 +291,78 @@ impl Project {
 
 /// Write `bytes` to `path` atomically: a temp file of its own, fsync, then rename (retried on
 /// Windows while another program holds the file for a moment).
-pub use craft_anything_platform::fs::write_atomic;
+/// [`write_new_atomic`] does the same but never replaces an existing file; [`AtomicFile`] writes a
+/// file in pieces and moves it into place only once it is complete.
+pub use craft_anything_platform::fs::{AtomicFile, write_atomic, write_new_atomic};
+
+/// Serialises the read-merge-write of annotation files between sessions in this process, so two
+/// sessions saving the same target one after the other each merge with what the other saved. It does
+/// not coordinate separate processes (a second Craft Anything window); there the merge still
+/// narrows the window, but a save that lands in between can be overwritten.
+pub fn annotation_lock() -> craft_anything_platform::sync::MutexGuard<'static, ()> {
+    static LOCK: std::sync::OnceLock<craft_anything_platform::sync::Mutex<()>> = std::sync::OnceLock::new();
+    LOCK.get_or_init(|| craft_anything_platform::sync::Mutex::new(())).lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+/// The real location of `path`: its canonical form when it exists, otherwise its parent's canonical
+/// form with the file name put back. Symlinks in the way are followed, so an alias resolves to its target.
+pub fn resolved_location(path: &Path) -> PathBuf {
+    if let Ok(real) = path.canonicalize() {
+        return real;
+    }
+    match (path.parent(), path.file_name()) {
+        (Some(parent), Some(name)) if !parent.as_os_str().is_empty() => match parent.canonicalize() {
+            Ok(real) => real.join(name),
+            Err(_) => path.to_path_buf(),
+        },
+        _ => path.to_path_buf(),
+    }
+}
+
+/// True when `a` and `b` are the same existing file: the same canonical path, or (on Unix) the same
+/// device and inode, which also catches hard links. Two paths that don't both exist are never the same file.
+pub fn same_file(a: &Path, b: &Path) -> bool {
+    if let (Ok(ca), Ok(cb)) = (a.canonicalize(), b.canonicalize())
+        && ca == cb
+    {
+        return true;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        if let (Ok(ma), Ok(mb)) = (std::fs::metadata(a), std::fs::metadata(b)) {
+            return ma.dev() == mb.dev() && ma.ino() == mb.ino();
+        }
+    }
+    false
+}
+
+#[cfg(test)]
+mod same_file_tests {
+    use super::*;
+
+    #[test]
+    fn symlinks_and_hard_links_are_the_same_file_and_copies_are_not() {
+        let dir = tempfile::tempdir().unwrap();
+        let original = dir.path().join("a.md");
+        std::fs::write(&original, "x").unwrap();
+        let other = dir.path().join("b.md");
+        std::fs::write(&other, "x").unwrap();
+        assert!(same_file(&original, &original));
+        assert!(!same_file(&original, &other), "two files with the same bytes are different files");
+        assert!(!same_file(&original, &dir.path().join("missing.md")));
+        #[cfg(unix)]
+        {
+            let link = dir.path().join("link.md");
+            std::os::unix::fs::symlink(&original, &link).unwrap();
+            assert!(same_file(&original, &link), "a symlink is the same file");
+            let hard = dir.path().join("hard.md");
+            std::fs::hard_link(&original, &hard).unwrap();
+            assert!(same_file(&original, &hard), "a hard link is the same file");
+            assert_eq!(resolved_location(&link), original.canonicalize().unwrap());
+        }
+    }
+}
 
 #[cfg(test)]
 mod tests {
@@ -320,6 +437,25 @@ mod tests {
         let mut t: toml::Table = toml::from_str("name = \"t\"\nformat_version = 1\nallowed = [\"x\"]\n").unwrap();
         assert_eq!(upgrade(&mut t, 1, FIRST_FORMAT, &[rename_tools as Step<toml::Table>]), Ok(2));
         assert_eq!(t.get("allowed_tools").and_then(|v| v.as_array()).map(Vec::len), Some(1));
+    }
+
+    /// The checked enumeration an export relies on fails when a store folder can't be read, where the
+    /// lenient listing skips that folder and keeps the rest. A store with no evidence folder is empty.
+    #[test]
+    fn a_store_folder_that_cannot_be_read_fails_only_the_checked_listing() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = Project::create(&dir.path().join("ids.cany"), "ids", Purpose::Education).unwrap();
+        let ev = EvidenceBuilder::new("x", Subject::default(), Environment::builtin(true)).result(serde_json::json!(7)).build().unwrap();
+        p.store_evidence(&ev).unwrap();
+        assert_eq!(p.evidence_ids_checked().unwrap(), vec![ev.id.clone()]);
+        // A shard that is a file, not a folder, so its contents can't be listed.
+        std::fs::write(p.root.join("evidence").join("zz"), b"not a folder").unwrap();
+        assert!(p.evidence_ids_checked().is_err(), "an unreadable folder is an error for an export");
+        assert_eq!(p.evidence_ids(), vec![ev.id.clone()], "the lenient listing keeps the readable records");
+
+        let bare = Project::create(&dir.path().join("bare.cany"), "bare", Purpose::Education).unwrap();
+        std::fs::remove_dir_all(bare.root.join("evidence")).unwrap();
+        assert_eq!(bare.evidence_ids_checked().unwrap(), Vec::<String>::new());
     }
 
     #[test]
