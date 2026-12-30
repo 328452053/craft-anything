@@ -1329,7 +1329,7 @@ impl CraftApp {
                     && chat
                     && params.get("path").is_none()
                     && params.get("target_id").is_none()
-                    && matches!(id.as_str(), "core_target_triage" | "core_overview_show" | "native_overview")
+                    && (matches!(id.as_str(), "core_target_triage" | "core_overview_show" | "native_overview") || chat::is_local_tool(&id))
             } else {
                 false
             };
@@ -1696,6 +1696,15 @@ impl CraftApp {
         if let Some(tool) = self.first_look_tool() {
             self.run_tool_with(tool, json!({}), Route::Chat { intro: intro.to_string(), cta }, Consent::NotAsked, detach_workspace);
         }
+    }
+
+    /// Without an AI: `question` (shown as the person's message) is answered by the built-in `tool`
+    /// on the active target, as a proof card. It never runs the first look, which it would repeat
+    /// (#3397).
+    pub fn ask_local(&mut self, question: &str, tool: &str) {
+        self.state.chat.push(ChatItem::User(question.to_string()));
+        let intro = tr("There's no AI brain set up yet, so here's what the built-in engines found:");
+        self.run_tool_with(tool, json!({}), Route::Chat { intro, cta: true }, Consent::NotAsked, true);
     }
 
     /// Load the current rail list if it hasn't been.
@@ -3666,6 +3675,31 @@ mod backend_snapshot_tests {
             app.state.chat
         );
         assert!(!app.state.chat.iter().any(|item| matches!(item, ChatItem::Error { .. })));
+
+        // 3c. A no-AI local question (`ask_local`) detaches A too, and gets the same "Open something
+        //     first" guidance as the first look, not an error card, since its target vanished.
+        attach();
+        app.state.chat.clear();
+        engine.session().add_target(craft_anything_engine::Target::from_bytes(file_b.clone(), "other.bin".into(), b"unrelated target B".to_vec()));
+        app.mark_dirty();
+        app.refresh_view();
+        let chat_before = app.chat_jobs.len();
+        app.ask_local("What readable text is inside?", "native_strings_browse");
+        let local_jobs: Vec<u64> = app.chat_jobs[chat_before..].to_vec();
+        assert!(!local_jobs.is_empty(), "ask_local spawned a chat job");
+        drain_jobs(&mut app, &local_jobs);
+        assert!(engine.session().project.is_none(), "ask_local detached build workspace A");
+        assert!(
+            matches!(app.state.chat.first(), Some(ChatItem::User(q)) if q == "What readable text is inside?"),
+            "the question is shown as the person's message: {:?}",
+            app.state.chat
+        );
+        assert!(
+            app.state.chat.iter().any(|item| matches!(item, ChatItem::Assistant { text, .. } if text.contains("Open something first"))),
+            "a detached local question guides the user to open something first: {:?}",
+            app.state.chat
+        );
+        assert!(!app.state.chat.iter().any(|item| matches!(item, ChatItem::Error { .. })), "{:?}", app.state.chat);
 
         // 4. "A game's files": each GameFiles action re-attaches A first, drains its own job(s),
         //    and asserts A was detached and its tool was not journaled into A.
