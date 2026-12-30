@@ -429,6 +429,14 @@ pub struct TargetInfo {
     pub decoder: bool,
 }
 
+/// The decoder answer cached for this exact open target, if the last snapshot has it. The match
+/// is on id, hash and kind together, never the hash alone: the same bytes can be open twice under
+/// different kinds (an unsupported-architecture ELF, and the same file declared raw x86), and
+/// those two have different answers.
+fn cached_decoder(previous: &[TargetInfo], id: &str, sha256: &str, kind: TargetKind) -> Option<bool> {
+    previous.iter().find(|p| p.id == id && p.sha256 == sha256 && p.kind == kind).map(|p| p.decoder)
+}
+
 /// Cached choices and editable values for one backend/model. Changes save immediately; controls
 /// stay in place while discovery or a save is pending, and failures retain a retryable state.
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
@@ -1231,11 +1239,8 @@ impl CraftApp {
                 path: t.target.path.clone(),
                 sha256: t.target.sha256.clone(),
                 bytes: t.target.bytes.clone(),
-                // Parsing the image to learn this is done once per file, not per refresh.
-                decoder: previous
-                    .iter()
-                    .find(|p| p.sha256 == t.target.sha256)
-                    .map(|p| p.decoder)
+                // Parsing the image to learn this is done once per open target, not per refresh.
+                decoder: cached_decoder(previous, &t.target.id, &t.target.sha256, t.target.kind)
                     .unwrap_or_else(|| craft_anything_engine::tools::native_common::decoder_supported(&t.target)),
             })
             .collect();
@@ -4312,5 +4317,26 @@ mod notice_tests {
         }
         assert!(!app.busy(), "nothing else is going on");
         assert!(delay <= Duration::from_secs(1), "{delay:?}");
+    }
+}
+
+#[cfg(test)]
+mod target_info_tests {
+    use super::*;
+
+    fn info(id: &str, kind: TargetKind, decoder: bool) -> TargetInfo {
+        TargetInfo { id: id.into(), name: "app".into(), kind, path: "app".into(), sha256: "same-bytes".into(), bytes: Arc::from([]), decoder }
+    }
+
+    /// The same bytes open as an unsupported ELF and as raw x86 keep their own decoder answers:
+    /// neither inherits the other's from the snapshot cache (#3397).
+    #[test]
+    fn the_decoder_cache_never_crosses_between_kinds_of_the_same_bytes() {
+        let previous = vec![info("t_elf", TargetKind::Elf, false), info("t_raw", TargetKind::RawBinary, true)];
+        assert_eq!(cached_decoder(&previous, "t_elf", "same-bytes", TargetKind::Elf), Some(false));
+        assert_eq!(cached_decoder(&previous, "t_raw", "same-bytes", TargetKind::RawBinary), Some(true));
+        // A reopened target (new id, or same id under another kind) is worked out afresh.
+        assert_eq!(cached_decoder(&previous, "t_new", "same-bytes", TargetKind::Elf), None);
+        assert_eq!(cached_decoder(&previous, "t_elf", "same-bytes", TargetKind::RawBinary), None);
     }
 }
