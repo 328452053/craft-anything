@@ -1383,14 +1383,72 @@ fn exemptions_belong_to_their_own_tools() {
     assert!(automation::check_arguments(&roots, Some(import), &json!({"members": "relative/assembly.dll"}), None).is_err(), "a relative members path");
 }
 
-/// Inventory guard: every tool input property described as an absolute (or full) path, and
-/// every property that names an evidence reference, must be settled by the boundary tables, so
-/// a new path or reference input can't slip past by its name alone.
-#[test]
-fn every_absolute_path_input_is_settled_by_the_tables() {
-    let engine = Arc::new(Engine::new(craft_anything_engine::testing::session()));
-    let registry = engine.registry();
-    fn walk(tool: &str, value: &Value, found: &mut Vec<String>, unsettled: &mut Vec<String>) {
+/// Follows a `$ref` (`#/$defs/...`) against the input schema, a bounded number of times.
+fn resolved<'a>(schema: &'a Value, root: &'a Value) -> &'a Value {
+    let mut at = schema;
+    for _ in 0..8 {
+        match at.get("$ref").and_then(Value::as_str).and_then(|r| root.pointer(r.strip_prefix('#').unwrap_or(r))) {
+            Some(target) => at = target,
+            None => break,
+        }
+    }
+    at
+}
+
+/// Whether a schema can take a string: a string type, a list of types with one, or a branch of
+/// `anyOf`/`oneOf` that can.
+fn can_be_string(schema: &Value, root: &Value) -> bool {
+    let typed = match schema.get("type") {
+        Some(Value::String(kind)) => kind == "string",
+        Some(Value::Array(kinds)) => kinds.iter().any(|kind| kind == "string"),
+        _ => false,
+    };
+    typed
+        || ["anyOf", "oneOf"]
+            .iter()
+            .filter_map(|key| schema.get(*key).and_then(Value::as_array))
+            .flatten()
+            .any(|branch| can_be_string(resolved(branch, root), root))
+}
+
+/// The inventory guard's check of one property that is described as a path or an evidence id (or
+/// named as one): a plain string or list of strings must be settled for the tool by its name. A
+/// container (an object, or a list of objects) is exempt only if every string inside it, reached
+/// through its own properties, is settled by its name or declared free text. A string the
+/// container's walk would miss is refused, not passed over.
+fn settle_described(tool: &str, name: &str, schema: &Value, root: &Value, unsettled: &mut Vec<String>) {
+    let schema = resolved(schema, root);
+    let items = schema.get("items").map(|items| resolved(items, root)).unwrap_or(schema);
+    let container = !can_be_string(schema, root) && items.get("properties").is_some();
+    if !container {
+        if !automation::settled_key(tool, name) {
+            unsettled.push(format!("{tool}.{name}"));
+        }
+        return;
+    }
+    settle_inside(tool, items, root, unsettled, 0);
+}
+
+fn settle_inside(tool: &str, object: &Value, root: &Value, unsettled: &mut Vec<String>, depth: usize) {
+    if depth > 8 {
+        return;
+    }
+    let Some(properties) = object.get("properties").and_then(Value::as_object) else { return };
+    for (name, schema) in properties {
+        let schema = resolved(schema, root);
+        let items = schema.get("items").map(|items| resolved(items, root)).unwrap_or(schema);
+        if items.get("properties").is_some() && !can_be_string(schema, root) {
+            settle_inside(tool, items, root, unsettled, depth + 1);
+        } else if can_be_string(items, root) && !(automation::settled_key(tool, name) || automation::free_text(tool, name)) {
+            unsettled.push(format!("{tool}.{name} (inside a container)"));
+        }
+    }
+}
+
+/// One tool's input schema through the inventory guard: the properties described as an absolute
+/// path, a full path or an evidence id (or named as one), and those the tables don't settle.
+fn inventory(tool: &str, schema: &Value) -> (Vec<String>, Vec<String>) {
+    fn walk(tool: &str, root: &Value, value: &Value, found: &mut Vec<String>, unsettled: &mut Vec<String>) {
         match value {
             Value::Object(map) => {
                 if let Some(properties) = map.get("properties").and_then(Value::as_object) {
@@ -1403,34 +1461,138 @@ fn every_absolute_path_input_is_settled_by_the_tables() {
                             || name.ends_with("_evidence_ids")
                         {
                             found.push(format!("{tool}.{name}"));
-                            // A container (an object, or a list of objects) is settled by the
-                            // reference keys inside it, which the walk reaches on its own.
-                            let container = schema.get("properties").is_some()
-                                || schema.get("$ref").is_some()
-                                || schema.pointer("/items/properties").is_some()
-                                || schema.pointer("/items/$ref").is_some();
-                            if !container && !automation::settled_key(name) {
-                                unsettled.push(format!("{tool}.{name}"));
-                            }
+                            settle_described(tool, name, schema, root, unsettled);
                         }
                     }
                 }
                 for child in map.values() {
-                    walk(tool, child, found, unsettled);
+                    walk(tool, root, child, found, unsettled);
                 }
             }
             Value::Array(items) => {
                 for item in items {
-                    walk(tool, item, found, unsettled);
+                    walk(tool, root, item, found, unsettled);
                 }
             }
             _ => {}
         }
     }
     let (mut found, mut unsettled) = (Vec::new(), Vec::new());
+    walk(tool, schema, schema, &mut found, &mut unsettled);
+    (found, unsettled)
+}
+
+/// Inventory guard: every tool input property described as an absolute (or full) path, and
+/// every property that names an evidence reference, must be settled by the boundary tables, so
+/// a new path or reference input can't slip past by its name alone.
+#[test]
+fn every_absolute_path_input_is_settled_by_the_tables() {
+    let engine = Arc::new(Engine::new(craft_anything_engine::testing::session()));
+    let registry = engine.registry();
+    let (mut found, mut unsettled) = (Vec::new(), Vec::new());
     for spec in registry.all() {
-        walk(spec.id, &registry.input_schema(spec), &mut found, &mut unsettled);
+        let (tool_found, tool_unsettled) = inventory(spec.id, &registry.input_schema(spec));
+        found.extend(tool_found);
+        unsettled.extend(tool_unsettled);
     }
     assert!(!found.is_empty(), "the inventory found no absolute-path inputs, so it checks nothing");
     assert!(unsettled.is_empty(), "path inputs the boundary tables don't settle: {unsettled:?}");
+}
+
+/// The guard refuses a container that exempts a string the walk would miss: here `chain` is a
+/// string inside a mapping list, which nothing settles, so the container isn't exempt for it.
+#[test]
+fn the_inventory_refuses_a_string_hidden_in_an_exempt_container() {
+    let schema = json!({
+        "type": "object",
+        "properties": {"mappings": {"description": "Each mapping names evidence ids.", "type": "array", "items": {"$ref": "#/$defs/Mapping"}}},
+        "$defs": {"Mapping": {"type": "object", "properties": {"static_evidence_id": {"type": "string"}, "chain": {"type": ["string", "null"]}}}}
+    });
+    let (found, unsettled) = inventory("app_runtime_correlate", &schema);
+    assert!(found.contains(&"app_runtime_correlate.mappings".to_string()), "the container is described as evidence ids: {found:?}");
+    assert_eq!(unsettled, ["app_runtime_correlate.chain (inside a container)"], "the id inside is settled by its name");
+}
+
+/// A string that can be a bare id or a path, reached through a `$ref`, is settled by its own name
+/// (not exempted as a container just for being a reference).
+#[test]
+fn a_referenced_string_must_be_settled_by_its_name() {
+    let schema = json!({
+        "type": "object",
+        "properties": {"note": {"$ref": "#/$defs/Where", "description": "Absolute path of the file."}},
+        "$defs": {"Where": {"type": "string"}}
+    });
+    assert_eq!(inventory("core_evidence_import", &schema).1, ["core_evidence_import.note"]);
+}
+
+/// A name is exempt only in the tool that owns it: `root` is the `$top` entry of
+/// `apple_archive_decode`, and a path called `root` anywhere else is not settled by that.
+#[test]
+fn a_name_settled_in_one_tool_is_not_settled_in_another() {
+    let schema = json!({"type": "object", "properties": {"root": {"description": "Absolute path of the bundle.", "type": "string"}}});
+    assert!(inventory("apple_archive_decode", &schema).1.is_empty(), "the $top entry name");
+    assert_eq!(inventory("core_evidence_import", &schema).1, ["core_evidence_import.root"]);
+}
+
+/// `links` (a record's derived-from ids) are evidence references wherever they sit: on a saved
+/// reference, in a bare list, and in recorded parameters. The file behind a linked id is checked.
+#[test]
+fn links_are_expanded_on_a_saved_reference_and_in_a_bare_list() {
+    let (_dir, read, write, outside) = root_layout();
+    let engine = Arc::new(Engine::new(craft_anything_engine::testing::session()));
+    let show = engine.registry().get("core_evidence_show").expect("the tool exists");
+    let roots = AutomationRoots::new(std::slice::from_ref(&read), &write).unwrap();
+    let first = format!("ev_{}", "1".repeat(64));
+    let linked = format!("ev_{}", "2".repeat(64));
+    let linked_outside = |id: &str| (id == linked).then(|| ("core_archives_compare".to_string(), json!({"path": outside.join("thing.bin")})));
+    let saved = json!({"kind": "saved", "evidence_id": first, "links": [linked]});
+    assert!(automation::check_arguments(&roots, Some(show), &saved, Some(&linked_outside)).is_err(), "a saved reference's link to a file outside the roots");
+    let bare = json!({"links": [linked]});
+    assert!(automation::check_arguments(&roots, Some(show), &bare, Some(&linked_outside)).is_err(), "a bare id under links");
+    // The same link inside a recorded parameter: the first record links to the second.
+    let recorded = |id: &str| {
+        if id == first {
+            Some(("core_archives_compare".to_string(), json!({"input_path": read.join("ok.bin"), "links": [linked]})))
+        } else {
+            linked_outside(id)
+        }
+    };
+    assert!(automation::check_arguments(&roots, Some(show), &json!({"evidence_id": first}), Some(&recorded)).is_err(), "a link in recorded parameters");
+    let linked_inside = |id: &str| (id == linked).then(|| ("core_archives_compare".to_string(), json!({"path": read.join("thing.bin")})));
+    assert!(automation::check_arguments(&roots, Some(show), &saved, Some(&linked_inside)).is_ok(), "a linked file inside a read root");
+}
+
+/// A path in a list of lists under a path or structured key is checked however deeply it nests,
+/// live and in recorded parameters.
+#[test]
+fn a_path_in_a_nested_array_is_checked() {
+    let (_dir, read, write, outside) = root_layout();
+    let engine = Arc::new(Engine::new(craft_anything_engine::testing::session()));
+    let registry = engine.registry();
+    let roots = AutomationRoots::new(std::slice::from_ref(&read), &write).unwrap();
+    let outside_file = outside.join("thing.bin");
+    let compare = registry.get("core_archives_compare").expect("the tool exists");
+    assert!(automation::check_arguments(&roots, Some(compare), &json!({"left": [[outside_file]]}), None).is_err(), "a structured key's nested list");
+    let import = registry.get("core_evidence_import").expect("the tool exists");
+    assert!(automation::check_arguments(&roots, Some(import), &json!({"path": [[outside_file]]}), None).is_err(), "a path key's nested list");
+    assert!(automation::check_arguments(&roots, Some(import), &json!({"path": [[read.join("thing.bin")]]}), None).is_ok(), "inside a read root");
+    let show = registry.get("core_evidence_show").expect("the tool exists");
+    let id = format!("ev_{}", "3".repeat(64));
+    let recorded = |_: &str| Some(("core_archives_compare".to_string(), json!({"path": [[outside_file]]})));
+    assert!(automation::check_arguments(&roots, Some(show), &json!({"evidence_id": id}), Some(&recorded)).is_err(), "a recorded nested list");
+}
+
+/// A key exempt in one tool is checked in another: `device_path` is a phone's path in the adb
+/// tools only, and a file path anywhere else.
+#[test]
+fn a_device_path_is_only_a_phone_path_in_the_adb_tools() {
+    let (_dir, read, write, outside) = root_layout();
+    let engine = Arc::new(Engine::new(craft_anything_engine::testing::session()));
+    let registry = engine.registry();
+    let roots = AutomationRoots::new(std::slice::from_ref(&read), &write).unwrap();
+    let args = json!({"device_path": outside.join("file.bin")});
+    let folder = registry.get("adb_folder_list").expect("the tool exists");
+    assert!(automation::check_arguments(&roots, Some(folder), &args, None).is_ok(), "a phone path in the adb tools is not a file here");
+    let import = registry.get("core_evidence_import").expect("the tool exists");
+    assert!(automation::check_arguments(&roots, Some(import), &args, None).is_err(), "the same key elsewhere is a path");
 }

@@ -146,11 +146,29 @@ const PATH_KEYS: &[&str] = &[
 /// Suffixes of keys that name a path (`capture_path`, `skills_dir`, `js_glue_files`, ...).
 const PATH_SUFFIXES: &[&str] = &["_path", "_paths", "_dir", "_dirs", "_file", "_files", "_folder", "_roots", "_root", "_directory"];
 
-/// Keys that end in a path suffix or are path-like, but name something else. Not checked:
-/// `unit_path` and `parent_unit_path` are JEB's names for code units, `module_path` a module of an
-/// app, `path_id` an id, and `device_path` a path on a connected phone; `root` is the `$top` entry
-/// name in `apple_*` tools. Keep this list in sync with the tool evidence in the pull request.
-const NOT_PATHS: &[&str] = &["unit_path", "parent_unit_path", "module_path", "path_id", "device_path", "root"];
+/// Keys that end in a path suffix or are path-like, but name something else, by the one tool each
+/// belongs to. Not checked: `unit_path` and `parent_unit_path` are JEB's names for code units,
+/// `module_path` a module of an app, `path_id` an id, `device_path` a path on a connected phone,
+/// and `root` the `$top` entry name in `apple_archive_decode`. The same key in any other tool is
+/// not exempt, so a new tool that takes one of these as a file is checked (and the inventory test
+/// refuses it until it's settled). Keep this list in sync with the tool evidence in the pull request.
+const NOT_PATHS: &[(&str, &str)] = &[
+    ("android_jeb_decompile", "unit_path"),
+    ("android_jeb_units_browse", "parent_unit_path"),
+    ("app_ledger_build", "module_path"),
+    ("game_unity_asset_export", "path_id"),
+    ("adb_file_download", "device_path"),
+    ("adb_file_upload", "device_path"),
+    ("adb_folder_list", "device_path"),
+    ("apple_archive_decode", "root"),
+];
+
+/// Strings a container schema can hold that are neither a path nor an evidence id, by the tool
+/// each belongs to. The inventory test needs them named before it exempts a container that holds
+/// them; the walk doesn't read them, so the table exists only for that test. `note` is
+/// `app_runtime_correlate`'s free-text mapping note.
+#[cfg(test)]
+const FREE_TEXT: &[(&str, &str)] = &[("app_runtime_correlate", "note")];
 
 /// The tools whose `source` is script text when `source_kind` is `inline`. In any other tool a
 /// `source` is a path (or, for [`EVIDENCE_SOURCE_TOOLS`], an evidence reference), so the inline
@@ -300,7 +318,7 @@ impl Walk<'_> {
                         self.recorded_value(child, &child_pointer, depth + 1, operation)?;
                         continue;
                     }
-                    if (record.is_some() && key == "links") || is_evidence_ref_key(key) {
+                    if key == "links" || is_evidence_ref_key(key) {
                         self.expand_refs(child, &child_pointer, depth + 1, None)?;
                         continue;
                     }
@@ -315,7 +333,7 @@ impl Walk<'_> {
                             continue;
                         }
                     }
-                    if is_path_key(key) {
+                    if is_path_key(self.tool.id, key) {
                         self.path_value(key, child, &child_pointer, depth + 1)?;
                     } else {
                         self.value(child, &child_pointer, depth + 1)?;
@@ -333,19 +351,15 @@ impl Walk<'_> {
         }
     }
 
-    /// The value under a path key: a string is checked, an array's strings are each checked, and an
-    /// object or nested array is walked as usual.
+    /// The value under a path key: a string is checked, every string in an array is checked however
+    /// deeply the arrays nest, and an object is walked as usual.
     fn path_value(&mut self, key: &str, value: &Value, pointer: &str, depth: usize) -> Result<(), ToolError> {
         self.tick(depth)?;
         match value {
             Value::String(text) => self.check(key, text, pointer, depth),
             Value::Array(items) => {
                 for (i, item) in items.iter().enumerate() {
-                    let item_pointer = format!("{pointer}/{i}");
-                    match item {
-                        Value::String(text) => self.check(key, text, &item_pointer, depth + 1)?,
-                        other => self.value(other, &item_pointer, depth + 1)?,
-                    }
+                    self.path_value(key, item, &format!("{pointer}/{i}"), depth + 1)?;
                 }
                 Ok(())
             }
@@ -433,9 +447,9 @@ impl Walk<'_> {
                         && key == "params"
                     {
                         self.recorded_value(child, &child_pointer, depth + 1, inner)?;
-                    } else if (record.is_some() && key == "links") || is_evidence_ref_key(key) {
+                    } else if key == "links" || is_evidence_ref_key(key) {
                         self.expand_refs(child, &child_pointer, depth + 1, Some(operation))?;
-                    } else if is_path_key(key) {
+                    } else if is_path_key(operation, key) {
                         self.recorded_path(key, child, &child_pointer, depth + 1, operation)?;
                     } else {
                         self.recorded_value(child, &child_pointer, depth + 1, operation)?;
@@ -472,11 +486,7 @@ impl Walk<'_> {
             }
             Value::Array(items) => {
                 for (i, item) in items.iter().enumerate() {
-                    let item_pointer = format!("{pointer}/{i}");
-                    match item {
-                        Value::String(_) => self.recorded_path(key, item, &item_pointer, depth + 1, operation)?,
-                        other => self.recorded_value(other, &item_pointer, depth + 1, operation)?,
-                    }
+                    self.recorded_path(key, item, &format!("{pointer}/{i}"), depth + 1, operation)?;
                 }
                 Ok(())
             }
@@ -634,9 +644,9 @@ fn evidence_record(map: &Map<String, Value>) -> Option<&str> {
     map.get("operation").and_then(Value::as_str)
 }
 
-/// Whether `key` names a path to check.
-fn is_path_key(key: &str) -> bool {
-    if NOT_PATHS.contains(&key) {
+/// Whether `key`, under `tool` (or the operation that recorded it), names a path to check.
+fn is_path_key(tool: &str, key: &str) -> bool {
+    if NOT_PATHS.contains(&(tool, key)) {
         return false;
     }
     PATH_KEYS.contains(&key) || OUTPUT_KEYS.contains(&key) || INPUT_KEYS.contains(&key) || PATH_SUFFIXES.iter().any(|suffix| key.ends_with(suffix))
@@ -665,11 +675,19 @@ fn outside(access: Access, pointer: &str, text: &str) -> ToolError {
         .with_details(json!({"reason": "outside_automation_root", "access": word, "param": pointer}))
 }
 
-/// Whether `key` is settled by the tables (checked, or deliberately not a path), so a test can
-/// inventory every tool schema's properties against them.
+/// Whether `key` on `tool` is settled by the tables (checked, or deliberately not a path), so a
+/// test can inventory every tool schema's properties against them. Settled per tool: a name that
+/// is exempt in one tool is not settled in another.
 #[cfg(test)]
-pub(crate) fn settled_key(key: &str) -> bool {
-    is_path_key(key) || NOT_PATHS.contains(&key) || is_evidence_ref_key(key)
+pub(crate) fn settled_key(tool: &str, key: &str) -> bool {
+    is_path_key(tool, key) || NOT_PATHS.contains(&(tool, key)) || is_evidence_ref_key(key)
+}
+
+/// Whether `key` on `tool` is declared free text: a string a container may hold that is neither a
+/// path nor an evidence id.
+#[cfg(test)]
+pub(crate) fn free_text(tool: &str, key: &str) -> bool {
+    FREE_TEXT.contains(&(tool, key))
 }
 
 /// The tables' tool ids and prefixes, so a test can check each one names a real tool.
@@ -683,6 +701,8 @@ pub(crate) fn named_tools() -> (Vec<&'static str>, Vec<&'static str>) {
         .chain(INLINE_SOURCE_TOOLS.iter().copied())
         .chain(EVIDENCE_SOURCE_TOOLS.iter().copied())
         .chain(RELATIVE_EXEMPTIONS.iter().map(|(tool, _)| *tool).filter(|tool| *tool != "rebuild_start"))
+        .chain(NOT_PATHS.iter().map(|(tool, _)| *tool))
+        .chain(FREE_TEXT.iter().map(|(tool, _)| *tool))
         .chain([PATH_LOOKUP_TOOL])
         .collect();
     let prefixes = PROJECT_CONFINED_PREFIXES.iter().chain(ARCHIVE_TOOL_PREFIXES).copied().collect();
