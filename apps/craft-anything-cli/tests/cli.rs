@@ -5,7 +5,16 @@ use serde_json::{Value, json};
 use std::time::Duration;
 
 fn cli(args: &[&str], config: &std::path::Path) -> Output {
-    Process::new(env!("CARGO_BIN_EXE_craft-anything-cli")).args(args).env("CRAFT_ANYTHING_CONFIG_DIR", config).timeout(Duration::from_secs(60)).run().unwrap()
+    // No system keychain: the config folder is isolated, and a key change (changing an agent's
+    // program forgets its saved key) must not read or delete the keychain of the machine running
+    // the tests, which on a headless machine can't confirm a delete either.
+    Process::new(env!("CARGO_BIN_EXE_craft-anything-cli"))
+        .args(args)
+        .env("CRAFT_ANYTHING_CONFIG_DIR", config)
+        .env("CRAFT_ANYTHING_NO_KEYCHAIN", "1")
+        .timeout(Duration::from_secs(60))
+        .run()
+        .unwrap()
 }
 
 /// The CLI lists installation-specific depths and refuses unsupported selections using an isolated agent fixture.
