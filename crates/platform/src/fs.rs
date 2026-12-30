@@ -339,7 +339,7 @@ impl AtomicFile {
     /// with the operating system's error and the workaround in [`hard_link_error`]. The portable
     /// atomic no-replace renames (`renameat2` with `RENAME_NOREPLACE`, `renamex_np` with
     /// `RENAME_EXCL`, `MoveFileEx` without the replace flag) have no safe wrapper in the APIs
-    /// this crate allows itself (`unsafe_code` is denied outside the one named Windows module,
+    /// this crate allows itself (unsafe code is denied outside the one named Windows module,
     /// and no current dependency exposes one), and falling back to checking existence and then
     /// renaming would reopen the overwrite race the no-replace commit exists to close. A safe
     /// platform wrapper belongs in its own change, with its own review.
