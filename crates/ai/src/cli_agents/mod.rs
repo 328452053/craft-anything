@@ -3495,7 +3495,10 @@ mod tests {
         let values = |flag: &str| -> Vec<PathBuf> { m.args.windows(2).filter(|w| w[0] == flag).map(|w| PathBuf::from(&w[1])).collect() };
         assert_eq!(values("--automation-write-root"), vec![ws.clone()], "{:?}", m.args);
         let reads = values("--automation-read-root");
-        for folder in [&ws, &investigation, &app, &shared] {
+        // The shared folder's root is canonicalised (the `\\?\` form on Windows), so look for
+        // that spelling rather than the one the folder was written with.
+        let real_shared = std::fs::canonicalize(&shared).unwrap();
+        for folder in [&ws, &investigation, &app, &real_shared] {
             assert!(reads.contains(folder), "{folder:?} is a read root: {reads:?}");
         }
         assert!(!reads.contains(&inbox), "the inbox doesn't exist yet, so it isn't a root: {reads:?}");

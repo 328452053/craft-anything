@@ -5,9 +5,10 @@
 //! [`PATH_SUFFIXES`]) is checked, and so is every path under it, through arrays and objects. The
 //! values checked are strings. A value that looks absolute (`/`, `X:\`, `X:/`, `\\`) is always
 //! checked. A relative value is resolved against the server's working directory, except where the
-//! tool resolves it somewhere else (see [`relative_is_elsewhere`]). The `build_*` tools confine their
-//! own paths to the project, so their values are not checked here at all (see [`PROJECT_CONFINED_PREFIXES`]).
-//! An inline `source` script, or an evidence id in `source`, is not a path and is not checked.
+//! tool resolves it somewhere else (see [`relative_is_elsewhere`]; each such exemption names the
+//! one tool it belongs to). The `build_*` tools confine their own paths to the project, so their
+//! values are not checked here at all (see [`PROJECT_CONFINED_PREFIXES`]). An inline `source`
+//! script is not a path, but only in the two tools that take one.
 //!
 //! Which way: an output key (`output`, `save_as`, ...) needs the write root. An input key needs a
 //! read root. Any other path key needs a read root, and also the write root when the tool writes
@@ -17,14 +18,17 @@
 //! Structured values: several inputs take evidence or a path in one value (`application`, `left`,
 //! `right`, `managed`, `native`, `evidence`, `members`, `input`, and the evidence lists and
 //! captures in [`STRUCTURED_KEYS`]). A string there is a path unless it is an evidence id, and an
-//! evidence reference (a bare id, or `{"kind":"saved","evidence_id":...}`) is expanded through the
-//! session: some tools re-read the file the evidence recorded (`inventory`, a paged application
-//! graph, a managed assembly), so the recorded parameters' paths need a read root too. Inline
-//! evidence is walked like any other object, so its recorded `params.path` is checked in place.
-//! `settings_set` names its path in the setting key rather than the value key, so a path-valued
-//! setting's value is checked as the setting it names (see `settings_value` below).
+//! evidence reference (a bare id, a plain reference key such as `evidence_id` or `evidence_ids`,
+//! or `{"kind":"saved","evidence_id":...}`) is expanded through the session, transitively: some
+//! tools re-read the file the evidence recorded (`inventory`, a paged application graph, a managed
+//! assembly), so the recorded parameters' paths need a read root too, and a reference inside those
+//! parameters is expanded in turn. Inline evidence's `params` are walked the same way, under the
+//! operation that recorded them. `settings_set` names its path in the setting key rather than the
+//! value key, so a path-valued setting's value is checked as the setting it names, in the direct
+//! and object forms (see `settings_value` below): the project and engine folders, the per-engine
+//! tool paths, the ComfyUI workflow file, and a configured program's `command`.
 //!
-//! Not checked, by design: `command`, `args` and other shell text (consent-gated tools run what the
+//! Not checked, by design: a tool call's `command`, `args` and other shell text (consent-gated tools run what the
 //! person approved, and the roots bound the file arguments, not that shell); URLs and device ids
 //! (`device_path` is on the phone); `unit_path`, `parent_unit_path` and `module_path` (names inside
 //! a decompiler's project, not files); `image` (a web address or a project picture named by the
@@ -148,9 +152,26 @@ const PATH_SUFFIXES: &[&str] = &["_path", "_paths", "_dir", "_dirs", "_file", "_
 /// name in `apple_*` tools. Keep this list in sync with the tool evidence in the pull request.
 const NOT_PATHS: &[&str] = &["unit_path", "parent_unit_path", "module_path", "path_id", "device_path", "root"];
 
-/// Keys whose bare name (no separator) is looked up on the search path, not a file: a bare relative
-/// `program` is found on PATH, so it isn't checked against the working directory.
-const PATH_LOOKUP_KEYS: &[&str] = &["program", "executable", "application_executable"];
+/// The tools whose `source` is script text when `source_kind` is `inline`. In any other tool a
+/// `source` is a path (or, for [`EVIDENCE_SOURCE_TOOLS`], an evidence reference), so the inline
+/// spelling must not exempt it there.
+const INLINE_SOURCE_TOOLS: &[&str] = &["frida_script_run", "frida_instrument_run"];
+
+/// The tools whose `source` may be a bare evidence id instead of a path. The reference is expanded
+/// like any other, so the file it recorded still needs a read root.
+const EVIDENCE_SOURCE_TOOLS: &[&str] = &["js_source_bundle_compare"];
+
+/// Relative values that are not files in the working directory, by the one tool each belongs to:
+/// an asset's `save_as` is inside the project's app folder (which the tool confines it to), and a
+/// rebuild `target` that isn't absolute is a web address or `-` (the tool refuses a relative path
+/// itself). The same key in any other tool is a relative path and is checked. `rebuild_start`
+/// registers from a higher layer, so it isn't in this crate's registry for the tables test.
+const RELATIVE_EXEMPTIONS: &[(&str, &str)] = &[("assets_image_generate", "save_as"), ("assets_model_generate", "save_as"), ("rebuild_start", "target")];
+
+/// The one tool whose bare `executable` name (no separator) is looked up on the search path, not
+/// a file in the working directory. Every other tool's `program`/`executable` names an absolute
+/// path, so a bare relative spelling there is checked like any relative path.
+const PATH_LOOKUP_TOOL: &str = "runtime_walkthrough_record";
 
 /// Per-tool, per-key direction where the key alone doesn't decide it. Each entry names a real
 /// tool; a test checks that.
@@ -171,13 +192,8 @@ const KEY_ACCESS: &[(&str, &str, Direction)] = &[
 /// spelling here would refuse a valid root-style path, which is why these tools are exempt.
 const PROJECT_CONFINED_PREFIXES: &[&str] = &["build_"];
 
-/// Keys whose relative value is a name the tool resolves itself, not a file in the working
-/// directory: `members` (assembly member names), `save_as` (a path inside the app folder), and
-/// `file` in the archive tools (a member of the archive named by `path`). An absolute value under
-/// these keys is still checked.
-const RELATIVE_NAME_KEYS: &[&str] = &["members", "save_as", "file"];
-
-/// Tools whose `file` key names a member of the archive in their `path` (see [`RELATIVE_NAME_KEYS`]).
+/// Tools whose relative `file` key names a member of the archive in their `path`, not a file in
+/// the working directory. An absolute value under it is still checked.
 const ARCHIVE_TOOL_PREFIXES: &[&str] = &["game_archives_", "game_pak_", "game_iostore_", "game_unity_", "game_unreal_sound_", "game_unreal_texture_"];
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -197,7 +213,7 @@ const MAX_NODES: usize = 10_000;
 /// like the project and inbox at startup.
 const SETTINGS_WRITE_KEYS: &[&str] = &["projects_dir", "project_folders", "recent", "engines.store_dir"];
 /// `settings_set` keys whose value is a program or install folder later work reads or runs.
-const SETTINGS_READ_KEYS: &[&str] = &["engines.ghidra.install_dir", "engines.ghidra.java_home"];
+const SETTINGS_READ_KEYS: &[&str] = &["engines.ghidra.install_dir", "engines.ghidra.java_home", "assets.comfyui.workflow"];
 /// The per-engine tool path settings, under `engines.tools.` (the ids in the engine's settings).
 const SETTINGS_TOOL_KEYS: &[&str] = &[
     "adb",
@@ -218,11 +234,13 @@ const SETTINGS_TOOL_KEYS: &[&str] = &[
     "rtl433",
     "vineflower",
 ];
-/// Setting names that hold a path wherever they appear inside a `settings_set` object value.
-const SETTINGS_PATH_NAMES: &[&str] = &["install_dir", "java_home", "store_dir"];
+/// Setting names that hold a read path wherever they appear inside a `settings_set` object value.
+const SETTINGS_READ_NAMES: &[&str] = &["install_dir", "java_home"];
 
-/// Resolves an evidence id to the parameters it was recorded with.
-type Recorded<'a> = Option<&'a dyn Fn(&str) -> Option<Value>>;
+/// Resolves an evidence id to the operation that recorded it and the parameters it was recorded
+/// with. The operation scopes the relative exemptions in the recorded walk to the tool they
+/// belong to, rather than to the tool being called now.
+type Recorded<'a> = Option<&'a dyn Fn(&str) -> Option<(String, Value)>>;
 
 /// Refuse `args` for `tool` if a path in them is outside the roots. `tool` is `None` for an id the
 /// registry doesn't know; the engine refuses that call itself. `recorded` resolves an evidence id
@@ -247,12 +265,20 @@ struct Walk<'a> {
 }
 
 impl Walk<'_> {
-    fn value(&mut self, value: &Value, pointer: &str, depth: usize) -> Result<(), ToolError> {
+    /// Count one walked value at `depth`, refusing past the limits: a path past them would go
+    /// unchecked. Every walker goes through here, expansions included, so neither a deep chain of
+    /// evidence references nor a wide list of them can outrun the budget.
+    fn tick(&mut self, depth: usize) -> Result<(), ToolError> {
         self.nodes += 1;
         if depth > MAX_DEPTH || self.nodes > MAX_NODES {
             return Err(ToolError::invalid("The arguments are too large or too deeply nested to check their file paths.")
                 .with_remediation("Send fewer or smaller arguments, or split the call."));
         }
+        Ok(())
+    }
+
+    fn value(&mut self, value: &Value, pointer: &str, depth: usize) -> Result<(), ToolError> {
+        self.tick(depth)?;
         match value {
             Value::Object(map) => {
                 // A retained evidence reference: check the file it recorded before a tool
@@ -262,11 +288,37 @@ impl Walk<'_> {
                 {
                     self.expand(id, pointer, depth)?;
                 }
+                // Inline evidence: its parameters were recorded by its operation, so they are
+                // walked as recorded parameters (read root, that operation's exemptions,
+                // references expanded), and its links are references too.
+                let record = evidence_record(map);
                 for (key, child) in map {
-                    if key == "source" && source_is_not_a_path(map, child) {
+                    let child_pointer = format!("{pointer}/{}", escape(key));
+                    if let Some(operation) = record
+                        && key == "params"
+                    {
+                        self.recorded_value(child, &child_pointer, depth + 1, operation)?;
                         continue;
                     }
-                    let child_pointer = format!("{pointer}/{}", escape(key));
+                    if record.is_some() && key == "links" {
+                        self.expand_refs(child, &child_pointer, depth + 1, None)?;
+                        continue;
+                    }
+                    if is_evidence_ref_key(key) {
+                        self.expand_refs(child, &child_pointer, depth + 1, None)?;
+                        continue;
+                    }
+                    if key == "source" {
+                        if INLINE_SOURCE_TOOLS.contains(&self.tool.id) && map.get("source_kind").and_then(Value::as_str) == Some("inline") {
+                            continue;
+                        }
+                        if EVIDENCE_SOURCE_TOOLS.contains(&self.tool.id)
+                            && let Some(id) = child.as_str().filter(|text| is_evidence_id(text))
+                        {
+                            self.expand(id, &child_pointer, depth + 1)?;
+                            continue;
+                        }
+                    }
                     if is_path_key(key) {
                         self.path_value(key, child, &child_pointer, depth + 1)?;
                     } else {
@@ -288,18 +340,14 @@ impl Walk<'_> {
     /// The value under a path key: a string is checked, an array's strings are each checked, and an
     /// object or nested array is walked as usual.
     fn path_value(&mut self, key: &str, value: &Value, pointer: &str, depth: usize) -> Result<(), ToolError> {
-        self.nodes += 1;
-        if depth > MAX_DEPTH || self.nodes > MAX_NODES {
-            return Err(ToolError::invalid("The arguments are too large or too deeply nested to check their file paths.")
-                .with_remediation("Send fewer or smaller arguments, or split the call."));
-        }
+        self.tick(depth)?;
         match value {
-            Value::String(text) => self.check(key, text, pointer),
+            Value::String(text) => self.check(key, text, pointer, depth),
             Value::Array(items) => {
                 for (i, item) in items.iter().enumerate() {
                     let item_pointer = format!("{pointer}/{i}");
                     match item {
-                        Value::String(text) => self.check(key, text, &item_pointer)?,
+                        Value::String(text) => self.check(key, text, &item_pointer, depth + 1)?,
                         other => self.value(other, &item_pointer, depth + 1)?,
                     }
                 }
@@ -309,17 +357,19 @@ impl Walk<'_> {
         }
     }
 
-    fn check(&mut self, key: &str, text: &str, pointer: &str) -> Result<(), ToolError> {
+    fn check(&mut self, key: &str, text: &str, pointer: &str, depth: usize) -> Result<(), ToolError> {
+        self.tick(depth)?;
         if text.is_empty() || PROJECT_CONFINED_PREFIXES.iter().any(|p| self.tool.id.starts_with(p)) {
             return Ok(());
         }
         // An evidence id under a structured key names a record, not a file; the file the record
-        // names is checked through its recorded parameters instead.
+        // names is checked through its recorded parameters instead. The expansion carries the
+        // current depth, so a chain of references runs into the same limit as nested arguments.
         if STRUCTURED_KEYS.contains(&key) && is_evidence_id(text) {
-            return self.expand(text, pointer, 0);
+            return self.expand(text, pointer, depth);
         }
         let absolute = is_absolute_text(text);
-        if !absolute && self.relative_is_elsewhere(key, text) {
+        if !absolute && self.relative_is_elsewhere(self.tool.id, key, text) {
             return Ok(());
         }
         let path = Path::new(text);
@@ -331,28 +381,48 @@ impl Walk<'_> {
         Ok(())
     }
 
+    /// Expand every evidence reference in `value` (a plain reference key's string, list, or nested
+    /// object). A string that isn't an evidence id is left to the tool, which refuses it itself.
+    /// `operation` is set inside recorded parameters, whose nested objects stay recorded.
+    fn expand_refs(&mut self, value: &Value, pointer: &str, depth: usize, operation: Option<&str>) -> Result<(), ToolError> {
+        self.tick(depth)?;
+        match value {
+            Value::String(text) if is_evidence_id(text) => self.expand(text, pointer, depth),
+            Value::Array(items) => {
+                for (i, item) in items.iter().enumerate() {
+                    self.expand_refs(item, &format!("{pointer}/{i}"), depth + 1, operation)?;
+                }
+                Ok(())
+            }
+            Value::Object(_) => match operation {
+                Some(operation) => self.recorded_value(value, pointer, depth, operation),
+                None => self.value(value, pointer, depth),
+            },
+            _ => Ok(()),
+        }
+    }
+
     /// Check the paths in the parameters evidence `id` was recorded with, against a read root:
     /// a tool given the reference may re-read that file. An id that doesn't resolve is left to
     /// the tool, which refuses it itself.
     fn expand(&mut self, id: &str, pointer: &str, depth: usize) -> Result<(), ToolError> {
+        self.tick(depth)?;
         if self.expanded.iter().any(|seen| seen == id) {
             return Ok(());
         }
         self.expanded.push(id.to_string());
-        let Some(params) = self.recorded.and_then(|recorded| recorded(id)) else {
+        let Some((operation, params)) = self.recorded.and_then(|recorded| recorded(id)) else {
             return Ok(());
         };
-        self.recorded_value(&params, pointer, depth + 1)
+        self.recorded_value(&params, pointer, depth + 1, &operation)
     }
 
     /// Walk recorded parameters: every path-like key in them needs a read root, whatever the
-    /// calling tool's own direction, since the file is being re-read.
-    fn recorded_value(&mut self, value: &Value, pointer: &str, depth: usize) -> Result<(), ToolError> {
-        self.nodes += 1;
-        if depth > MAX_DEPTH || self.nodes > MAX_NODES {
-            return Err(ToolError::invalid("The arguments are too large or too deeply nested to check their file paths.")
-                .with_remediation("Send fewer or smaller arguments, or split the call."));
-        }
+    /// calling tool's own direction, since the file is being re-read. References inside them —
+    /// bare ids under structured keys, plain reference keys, a `source` id — are expanded in turn,
+    /// and the relative exemptions are the recording operation's, not the caller's.
+    fn recorded_value(&mut self, value: &Value, pointer: &str, depth: usize, operation: &str) -> Result<(), ToolError> {
+        self.tick(depth)?;
         match value {
             Value::Object(map) => {
                 if map.get("kind").and_then(Value::as_str) == Some("saved")
@@ -360,18 +430,28 @@ impl Walk<'_> {
                 {
                     self.expand(id, pointer, depth)?;
                 }
+                let record = evidence_record(map);
                 for (key, child) in map {
-                    if is_path_key(key) {
-                        self.recorded_path(key, child, pointer, depth + 1)?;
+                    let child_pointer = format!("{pointer}/{}", escape(key));
+                    if let Some(inner) = record
+                        && key == "params"
+                    {
+                        self.recorded_value(child, &child_pointer, depth + 1, inner)?;
+                    } else if record.is_some() && key == "links" {
+                        self.expand_refs(child, &child_pointer, depth + 1, Some(operation))?;
+                    } else if is_evidence_ref_key(key) {
+                        self.expand_refs(child, &child_pointer, depth + 1, Some(operation))?;
+                    } else if is_path_key(key) {
+                        self.recorded_path(key, child, &child_pointer, depth + 1, operation)?;
                     } else {
-                        self.recorded_value(child, pointer, depth + 1)?;
+                        self.recorded_value(child, &child_pointer, depth + 1, operation)?;
                     }
                 }
                 Ok(())
             }
             Value::Array(items) => {
-                for item in items {
-                    self.recorded_value(item, pointer, depth + 1)?;
+                for (i, item) in items.iter().enumerate() {
+                    self.recorded_value(item, &format!("{pointer}/{i}"), depth + 1, operation)?;
                 }
                 Ok(())
             }
@@ -379,53 +459,74 @@ impl Walk<'_> {
         }
     }
 
-    fn recorded_path(&mut self, key: &str, value: &Value, pointer: &str, depth: usize) -> Result<(), ToolError> {
+    fn recorded_path(&mut self, key: &str, value: &Value, pointer: &str, depth: usize, operation: &str) -> Result<(), ToolError> {
+        self.tick(depth)?;
         match value {
             Value::String(text) => {
-                if text.is_empty() || (STRUCTURED_KEYS.contains(&key) && is_evidence_id(text)) {
+                if text.is_empty() {
                     return Ok(());
                 }
-                if !is_absolute_text(text) && self.relative_is_elsewhere(key, text) {
+                // A bare id in the recorded parameters is a reference the recording tool
+                // followed; expand it so the file behind it is checked too.
+                if STRUCTURED_KEYS.contains(&key) && is_evidence_id(text) {
+                    return self.expand(text, pointer, depth);
+                }
+                if !is_absolute_text(text) && self.relative_is_elsewhere(operation, key, text) {
                     return Ok(());
                 }
                 if self.roots.contains(Access::Read, Path::new(text)) { Ok(()) } else { Err(outside(Access::Read, pointer, text)) }
             }
             Value::Array(items) => {
-                for item in items {
+                for (i, item) in items.iter().enumerate() {
+                    let item_pointer = format!("{pointer}/{i}");
                     match item {
-                        Value::String(_) => self.recorded_path(key, item, pointer, depth + 1)?,
-                        other => self.recorded_value(other, pointer, depth + 1)?,
+                        Value::String(_) => self.recorded_path(key, item, &item_pointer, depth + 1, operation)?,
+                        other => self.recorded_value(other, &item_pointer, depth + 1, operation)?,
                     }
                 }
                 Ok(())
             }
-            other => self.recorded_value(other, pointer, depth + 1),
+            other => self.recorded_value(other, pointer, depth + 1, operation),
         }
     }
 
     /// `settings_set` names the path in its `key`, not under a path key: when the setting holds
     /// a path, its `value` (a string, or a list of them) is checked as that setting. An object
-    /// value is walked by the main walk, which sees the path-like names inside it; the tool-path
-    /// names inside one (`engines.tools.adb` and friends) are checked here.
+    /// value is walked for the path-holding names inside it (the tool paths, the ComfyUI
+    /// workflow, a configured program's `command`, ...). The key is read the way the tool reads
+    /// it: each dotted part is trimmed, so a spaced spelling names the same setting.
     fn settings_value(&mut self, args: &Value) -> Result<(), ToolError> {
         let Some(key) = args.get("key").and_then(Value::as_str) else { return Ok(()) };
         let Some(value) = args.get("value") else { return Ok(()) };
-        let direction = if SETTINGS_WRITE_KEYS.contains(&key) {
+        let parts: Vec<&str> = key.split('.').map(str::trim).collect();
+        let key = parts.join(".");
+        let direction = if SETTINGS_WRITE_KEYS.contains(&key.as_str()) {
             Some(Direction::Both)
-        } else if SETTINGS_READ_KEYS.contains(&key) || key.strip_prefix("engines.tools.").is_some_and(|tool| SETTINGS_TOOL_KEYS.contains(&tool)) {
+        } else if SETTINGS_READ_KEYS.contains(&key.as_str()) || key.strip_prefix("engines.tools.").is_some_and(|tool| SETTINGS_TOOL_KEYS.contains(&tool)) {
             Some(Direction::Read)
         } else {
             None
         };
         if let Some(direction) = direction {
-            self.settings_strings(value, "/value", direction)?;
+            self.settings_strings(value, "/value", direction, false, 1)?;
         }
-        self.settings_object(value, "/value", 0, "")
+        // The object form continues from the setting the key names: `engines.tools` with
+        // `{"gdb": ...}` and `assets.comfyui` with `{"workflow": ...}` are the same settings
+        // as the dotted spellings.
+        self.settings_object(value, "/value", 1, parts.last().copied().unwrap_or_default())
     }
 
-    fn settings_strings(&self, value: &Value, pointer: &str, direction: Direction) -> Result<(), ToolError> {
+    /// The strings in a path-valued setting, each checked in `direction`. A configured program's
+    /// `command` (`program`) that is a bare name is looked up on the search path, like the one
+    /// tool that takes a bare `executable`; a command with a folder in it is a path.
+    fn settings_strings(&mut self, value: &Value, pointer: &str, direction: Direction, program: bool, depth: usize) -> Result<(), ToolError> {
+        self.tick(depth)?;
         match value {
-            Value::String(text) if !text.is_empty() => {
+            Value::String(text) if !text.trim().is_empty() => {
+                let text = if program { text.trim() } else { text.as_str() };
+                if program && !text.contains(['/', '\\']) {
+                    return Ok(());
+                }
                 let accesses = match direction {
                     Direction::Read => vec![Access::Read],
                     Direction::Write => vec![Access::Write],
@@ -440,7 +541,7 @@ impl Walk<'_> {
             }
             Value::Array(items) => {
                 for (i, item) in items.iter().enumerate() {
-                    self.settings_strings(item, &format!("{pointer}/{i}"), direction)?;
+                    self.settings_strings(item, &format!("{pointer}/{i}"), direction, program, depth + 1)?;
                 }
                 Ok(())
             }
@@ -448,20 +549,25 @@ impl Walk<'_> {
         }
     }
 
-    /// Tool-path and install-folder names inside a `settings_set` object value, which the main
-    /// walk doesn't recognise as path keys.
+    /// Path-holding names inside a `settings_set` object value, which the main walk doesn't
+    /// recognise as path keys: the per-engine tool paths under `tools`, the engine folders, the
+    /// ComfyUI workflow file under `comfyui`, and a configured program's `command` (a plugin
+    /// server's or an AI backend's). `parent` is the setting the value continues from.
     fn settings_object(&mut self, value: &Value, pointer: &str, depth: usize, parent: &str) -> Result<(), ToolError> {
-        self.nodes += 1;
-        if depth > MAX_DEPTH || self.nodes > MAX_NODES {
-            return Err(ToolError::invalid("The arguments are too large or too deeply nested to check their file paths.")
-                .with_remediation("Send fewer or smaller arguments, or split the call."));
-        }
+        self.tick(depth)?;
         match value {
             Value::Object(map) => {
                 for (key, child) in map {
                     let child_pointer = format!("{pointer}/{}", escape(key));
-                    if (parent == "tools" && SETTINGS_TOOL_KEYS.contains(&key.as_str())) || SETTINGS_PATH_NAMES.contains(&key.as_str()) {
-                        self.settings_strings(child, &child_pointer, Direction::Read)?;
+                    if (parent == "tools" && SETTINGS_TOOL_KEYS.contains(&key.as_str()))
+                        || SETTINGS_READ_NAMES.contains(&key.as_str())
+                        || (parent == "comfyui" && key == "workflow")
+                    {
+                        self.settings_strings(child, &child_pointer, Direction::Read, false, depth + 1)?;
+                    } else if key == "store_dir" {
+                        self.settings_strings(child, &child_pointer, Direction::Both, false, depth + 1)?;
+                    } else if key == "command" {
+                        self.settings_strings(child, &child_pointer, Direction::Read, true, depth + 1)?;
                     } else {
                         self.settings_object(child, &child_pointer, depth + 1, key)?;
                     }
@@ -478,15 +584,17 @@ impl Walk<'_> {
         }
     }
 
-    /// Whether a relative `text` under `key` is resolved by the tool somewhere other than the working
-    /// directory, so it isn't checked against the roots here.
-    fn relative_is_elsewhere(&self, key: &str, text: &str) -> bool {
-        if RELATIVE_NAME_KEYS.contains(&key) && (key != "file" || ARCHIVE_TOOL_PREFIXES.iter().any(|p| self.tool.id.starts_with(p))) {
+    /// Whether a relative `text` under `key` is resolved by `tool` somewhere other than the
+    /// working directory, so it isn't checked against the roots here. Each exemption belongs to
+    /// the tool named for it; the same key in another tool is checked.
+    fn relative_is_elsewhere(&self, tool: &str, key: &str, text: &str) -> bool {
+        if key == "file" && ARCHIVE_TOOL_PREFIXES.iter().any(|p| tool.starts_with(p)) {
             return true;
         }
-        // A rebuild `target` that isn't absolute is a web address or `-`; the tool refuses a
-        // relative path itself, so only the absolute spelling is a file to check.
-        key == "target" || (PATH_LOOKUP_KEYS.contains(&key) && !text.contains(['/', '\\']))
+        if tool == PATH_LOOKUP_TOOL && key == "executable" {
+            return !text.contains(['/', '\\']);
+        }
+        RELATIVE_EXEMPTIONS.contains(&(tool, key))
     }
 
     fn accesses(&self, key: &str) -> Vec<Access> {
@@ -511,12 +619,25 @@ impl Walk<'_> {
     }
 }
 
-/// Whether a `source` value next to `object` is script text or an evidence id rather than a path. An
-/// inline `source_kind` carries the script itself (`frida_script_run`, `frida_instrument_run`), and
-/// `js_source_bundle_compare` takes either a path or an evidence id, so neither is a file to check. A
-/// `source` with any other kind is still checked as a path.
-fn source_is_not_a_path(object: &Map<String, Value>, source: &Value) -> bool {
-    object.get("source_kind").and_then(Value::as_str) == Some("inline") || source.as_str().is_some_and(is_evidence_id)
+/// Whether `key` names an evidence reference outright (`evidence_id`, `evidence_ids`, a
+/// prefixed spelling such as `static_evidence_id`, the for/against lists, a verifier's
+/// `result_evidence`): its ids are expanded, not read as paths.
+fn is_evidence_ref_key(key: &str) -> bool {
+    key == "evidence_id"
+        || key == "evidence_ids"
+        || key.ends_with("_evidence_id")
+        || key.ends_with("_evidence_ids")
+        || matches!(key, "evidence_for" | "evidence_against" | "result_evidence")
+}
+
+/// The operation that recorded `map`, when it is an inline evidence record (the full record
+/// shape, id included), so its `params` and `links` can be walked as recorded evidence.
+fn evidence_record<'m>(map: &'m Map<String, Value>) -> Option<&'m str> {
+    let id = map.get("id").and_then(Value::as_str)?;
+    if !is_evidence_id(id) || !map.contains_key("params") || !map.contains_key("result") || !map.contains_key("subject") {
+        return None;
+    }
+    map.get("operation").and_then(Value::as_str)
 }
 
 /// Whether `key` names a path to check.
@@ -554,13 +675,22 @@ fn outside(access: Access, pointer: &str, text: &str) -> ToolError {
 /// inventory every tool schema's properties against them.
 #[cfg(test)]
 pub(crate) fn settled_key(key: &str) -> bool {
-    is_path_key(key) || NOT_PATHS.contains(&key)
+    is_path_key(key) || NOT_PATHS.contains(&key) || is_evidence_ref_key(key)
 }
 
 /// The tables' tool ids and prefixes, so a test can check each one names a real tool.
 #[cfg(test)]
 pub(crate) fn named_tools() -> (Vec<&'static str>, Vec<&'static str>) {
-    let ids = KEY_ACCESS.iter().map(|(tool, _, _)| *tool).collect();
+    // `rebuild_start` registers from a higher layer, so it is left out here; every other named
+    // tool must exist in this crate's registry.
+    let ids = KEY_ACCESS
+        .iter()
+        .map(|(tool, _, _)| *tool)
+        .chain(INLINE_SOURCE_TOOLS.iter().copied())
+        .chain(EVIDENCE_SOURCE_TOOLS.iter().copied())
+        .chain(RELATIVE_EXEMPTIONS.iter().map(|(tool, _)| *tool).filter(|tool| *tool != "rebuild_start"))
+        .chain([PATH_LOOKUP_TOOL])
+        .collect();
     let prefixes = PROJECT_CONFINED_PREFIXES.iter().chain(ARCHIVE_TOOL_PREFIXES).copied().collect();
     (ids, prefixes)
 }

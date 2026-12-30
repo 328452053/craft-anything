@@ -1176,12 +1176,20 @@ fn structured_evidence_or_path_values_are_checked() {
     assert!(automation::check_arguments(&roots, Some(compare), &json!({"left": inside, "right": inside}), None).is_ok());
     let evidence = format!("ev_{}", "b".repeat(64));
     assert!(automation::check_arguments(&roots, Some(compare), &json!({"left": evidence, "right": evidence}), None).is_ok(), "evidence ids are not files");
-    // A rebuild target is a web address or `-` when it isn't an absolute path. `rebuild_start`
-    // registers from a higher layer, so another tool stands in for the key-based check.
+    // A rebuild target is a web address or `-` when it isn't an absolute path, but that
+    // exemption is `rebuild_start`'s alone (`rebuild_start` registers from a higher layer, so
+    // its spec is a renamed stand-in here); the same key in another tool is checked.
     let import = registry.get("core_evidence_import").expect("the tool exists");
     assert!(automation::check_arguments(&roots, Some(import), &json!({"target": outside}), None).is_err(), "an absolute target outside the roots");
-    assert!(automation::check_arguments(&roots, Some(import), &json!({"target": "https://example.com/app"}), None).is_ok(), "a web target");
-    assert!(automation::check_arguments(&roots, Some(import), &json!({"target": "-"}), None).is_ok(), "no target");
+    assert!(
+        automation::check_arguments(&roots, Some(import), &json!({"target": "https://example.com/app"}), None).is_err(),
+        "a web target is only rebuild_start's to take"
+    );
+    let mut rebuild = *import;
+    rebuild.id = "rebuild_start";
+    assert!(automation::check_arguments(&roots, Some(&rebuild), &json!({"target": "https://example.com/app"}), None).is_ok(), "a web target");
+    assert!(automation::check_arguments(&roots, Some(&rebuild), &json!({"target": "-"}), None).is_ok(), "no target");
+    assert!(automation::check_arguments(&roots, Some(&rebuild), &json!({"target": outside}), None).is_err(), "an absolute target still needs a root");
 }
 
 /// A retained evidence reference is expanded: the file it recorded needs a read root, since a
@@ -1193,12 +1201,12 @@ fn a_retained_evidence_reference_checks_its_recorded_path() {
     let compare = engine.registry().get("core_archives_compare").expect("the tool exists");
     let roots = AutomationRoots::new(std::slice::from_ref(&read), &write).unwrap();
     let id = format!("ev_{}", "c".repeat(64));
-    let recorded_outside = |_: &str| Some(json!({"path": outside.join("thing.bin")}));
+    let recorded_outside = |_: &str| Some(("core_archives_compare".to_string(), json!({"path": outside.join("thing.bin")})));
     let saved = json!({"left": {"kind": "saved", "evidence_id": id}, "right": {"kind": "saved", "evidence_id": id}});
     assert!(automation::check_arguments(&roots, Some(compare), &saved, Some(&recorded_outside)).is_err(), "a saved reference to a file outside the roots");
     let bare = json!({"left": id, "right": id});
     assert!(automation::check_arguments(&roots, Some(compare), &bare, Some(&recorded_outside)).is_err(), "a bare id naming the same file");
-    let recorded_inside = |_: &str| Some(json!({"input_path": read.join("thing.bin")}));
+    let recorded_inside = |_: &str| Some(("core_archives_compare".to_string(), json!({"input_path": read.join("thing.bin")})));
     assert!(automation::check_arguments(&roots, Some(compare), &saved, Some(&recorded_inside)).is_ok(), "a recorded file inside a read root");
     let unknown = |_: &str| None;
     assert!(automation::check_arguments(&roots, Some(compare), &saved, Some(&unknown)).is_ok(), "an unknown id is the tool's to refuse");
@@ -1220,10 +1228,164 @@ fn a_path_valued_setting_is_checked_as_the_setting_it_names() {
     assert!(check(json!({"key": "engines.tools.gdb", "value": read.join("gdb")})).is_ok(), "a tool path inside a read root");
     assert!(check(json!({"key": "engines", "value": {"tools": {"gdb": outside.join("gdb")}}})).is_err(), "the object form");
     assert!(check(json!({"key": "deep_mode", "value": true})).is_ok(), "a setting that holds no path");
+    // The key is read with each dotted part trimmed, as the tool reads it.
+    assert!(check(json!({"key": " projects_dir ", "value": outside})).is_err(), "a spaced projects folder key");
+    assert!(check(json!({"key": "engines . tools . gdb", "value": outside.join("gdb")})).is_err(), "a spaced tool path key");
+    // The object form continues from the setting the key names.
+    assert!(check(json!({"key": "engines.tools", "value": {"gdb": outside.join("gdb")}})).is_err(), "engines.tools as an object");
+    assert!(check(json!({"key": "engines", "value": {"store_dir": read}})).is_err(), "the engine store needs the write root too");
+    // The ComfyUI workflow file, direct and in both object forms.
+    let workflow = outside.join("workflow.json");
+    assert!(check(json!({"key": "assets.comfyui.workflow", "value": workflow})).is_err(), "a workflow file outside the roots");
+    assert!(check(json!({"key": "assets.comfyui", "value": {"workflow": workflow}})).is_err(), "the comfyui object form");
+    assert!(check(json!({"key": "assets", "value": {"comfyui": {"workflow": workflow}}})).is_err(), "the assets object form");
+    assert!(check(json!({"key": "assets.comfyui.workflow", "value": read.join("workflow.json")})).is_ok(), "a workflow inside a read root");
+    // A configured program's command: a plugin server's and an AI backend's. A bare name is a
+    // search-path lookup; a command with a folder is a path.
+    let program = outside.join("server");
+    assert!(check(json!({"key": "plugins", "value": {"mcp": [{"id": "x", "command": program}]}})).is_err(), "a plugin command outside the roots");
+    assert!(check(json!({"key": "plugins.mcp", "value": [{"id": "x", "command": program}]})).is_err(), "the plugins.mcp object form");
+    assert!(check(json!({"key": "ai", "value": {"backends": [{"name": "x", "command": program}]}})).is_err(), "a backend command outside the roots");
+    assert!(check(json!({"key": "plugins", "value": {"mcp": [{"id": "x", "command": "notes-mcp"}]}})).is_ok(), "a bare command name");
+    assert!(check(json!({"key": "plugins", "value": {"mcp": [{"id": "x", "command": "bin/notes-mcp"}]}})).is_err(), "a command with a folder");
+    assert!(check(json!({"key": "plugins", "value": {"mcp": [{"id": "x", "command": read.join("server")}]}})).is_ok(), "a command inside a read root");
 }
 
-/// Inventory guard: every tool input property described as an absolute (or full) path must be
-/// settled by the boundary tables, so a new path input can't slip past by its name alone.
+/// References are expanded transitively: a bare id inside recorded parameters, and a `source`
+/// id, lead to the file behind them, not just the first record.
+#[test]
+fn evidence_references_expand_transitively() {
+    let (_dir, read, write, outside) = root_layout();
+    let engine = Arc::new(Engine::new(craft_anything_engine::testing::session()));
+    let registry = engine.registry();
+    let roots = AutomationRoots::new(std::slice::from_ref(&read), &write).unwrap();
+    let first = format!("ev_{}", "d".repeat(64));
+    let second = format!("ev_{}", "e".repeat(64));
+    let outside_file = outside.join("thing.bin");
+    // The first record names the second by a bare id (and, in the source spelling, by
+    // `source`); the second names a file outside the roots.
+    let recorded = |id: &str| {
+        if id == first {
+            Some(("core_archives_compare".to_string(), json!({"left": second, "source": second})))
+        } else if id == second {
+            Some(("core_archives_compare".to_string(), json!({"path": outside_file})))
+        } else {
+            None
+        }
+    };
+    let compare = registry.get("core_archives_compare").expect("the tool exists");
+    let bare = json!({"left": first, "right": first});
+    assert!(automation::check_arguments(&roots, Some(compare), &bare, Some(&recorded)).is_err(), "a bare id in recorded parameters");
+    let bundle = registry.get("js_source_bundle_compare").expect("the tool exists");
+    assert!(
+        automation::check_arguments(&roots, Some(bundle), &json!({"source": first}), Some(&recorded)).is_err(),
+        "a source id, expanded through its record's source id"
+    );
+    // Inline evidence is walked as recorded parameters under its own operation, links included.
+    let inline = json!({
+        "left": {
+            "id": first, "subject": {}, "operation": "core_archives_compare",
+            "params": {"left": second}, "result": {}, "links": [second]
+        },
+        "right": first
+    });
+    assert!(automation::check_arguments(&roots, Some(compare), &inline, Some(&recorded)).is_err(), "inline evidence's recorded reference");
+}
+
+/// Plain reference keys (`evidence_id`, lists, prefixed spellings, for/against, a verifier's
+/// `result_evidence`) are expanded like a structured reference.
+#[test]
+fn plain_evidence_reference_keys_are_expanded() {
+    let (_dir, read, write, outside) = root_layout();
+    let engine = Arc::new(Engine::new(craft_anything_engine::testing::session()));
+    let show = engine.registry().get("core_evidence_show").expect("the tool exists");
+    let roots = AutomationRoots::new(std::slice::from_ref(&read), &write).unwrap();
+    let id = format!("ev_{}", "f".repeat(64));
+    let recorded = |_: &str| Some(("core_archives_compare".to_string(), json!({"path": outside.join("thing.bin")})));
+    for args in [
+        json!({"evidence_id": id}),
+        json!({"evidence_ids": [id]}),
+        json!({"mappings": [{"static_evidence_id": id, "runtime_evidence_id": id}]}),
+        json!({"evidence_for": [id], "evidence_against": [id]}),
+        json!({"verifier": {"result_evidence": id}}),
+        json!({"cases": [{"evidence_id": id}]}),
+    ] {
+        assert!(automation::check_arguments(&roots, Some(show), &args, Some(&recorded)).is_err(), "a plain reference: {args}");
+    }
+    let inside = |_: &str| Some(("core_archives_compare".to_string(), json!({"path": read.join("thing.bin")})));
+    assert!(automation::check_arguments(&roots, Some(show), &json!({"evidence_id": id}), Some(&inside)).is_ok(), "a recorded file inside a read root");
+}
+
+/// Expansion carries the depth and node budget: a long chain of references, a wide list of
+/// them, and deeply nested settings/recorded values are refused rather than partly checked.
+#[test]
+fn expansion_and_walkers_stay_inside_the_budget() {
+    let (_dir, read, write, _outside) = root_layout();
+    let engine = Arc::new(Engine::new(craft_anything_engine::testing::session()));
+    let registry = engine.registry();
+    let roots = AutomationRoots::new(std::slice::from_ref(&read), &write).unwrap();
+    // A chain of distinct records, each naming the next by a bare id.
+    let ids: Vec<String> = (0..64).map(|i| format!("ev_{i:064x}")).collect();
+    let recorded = |id: &str| {
+        let at = ids.iter().position(|known| known == id)?;
+        let next = ids.get(at + 1)?;
+        Some(("core_archives_compare".to_string(), json!({"left": next})))
+    };
+    let compare = registry.get("core_archives_compare").expect("the tool exists");
+    assert!(automation::check_arguments(&roots, Some(compare), &json!({"left": ids[0]}), Some(&recorded)).is_err(), "a reference chain deeper than the limit");
+    // A wide list of unknown references still counts against the node budget.
+    let show = registry.get("core_evidence_show").expect("the tool exists");
+    let many: Vec<String> = (0..10_001).map(|i| format!("ev_{i:064x}")).collect();
+    let unknown = |_: &str| None;
+    assert!(automation::check_arguments(&roots, Some(show), &json!({"evidence_ids": many}), Some(&unknown)).is_err(), "more references than the node budget");
+    // Deeply nested arrays in a path-valued setting, and in recorded parameters.
+    let set = registry.get("settings_set").expect("the tool exists");
+    let mut nested = json!(read);
+    for _ in 0..40 {
+        nested = json!([nested]);
+    }
+    assert!(automation::check_arguments(&roots, Some(set), &json!({"key": "projects_dir", "value": nested}), None).is_err(), "nested setting arrays");
+    let mut recorded_nested = json!(read.join("thing.bin"));
+    for _ in 0..40 {
+        recorded_nested = json!([recorded_nested]);
+    }
+    let deep_recorded = |_: &str| Some(("core_archives_compare".to_string(), json!({"path": recorded_nested})));
+    let id = format!("ev_{}", "a".repeat(64));
+    assert!(automation::check_arguments(&roots, Some(show), &json!({"evidence_id": id}), Some(&deep_recorded)).is_err(), "nested recorded arrays");
+}
+
+/// The inline-script and relative exemptions belong to their own tools: the same keys in
+/// another tool are checked as paths.
+#[test]
+fn exemptions_belong_to_their_own_tools() {
+    let (_dir, read, write, _outside) = root_layout();
+    let engine = Arc::new(Engine::new(craft_anything_engine::testing::session()));
+    let registry = engine.registry();
+    let roots = AutomationRoots::new(std::slice::from_ref(&read), &write).unwrap();
+    let import = registry.get("core_evidence_import").expect("the tool exists");
+    let inline = json!({"source_kind": "inline", "source": "// not a script here"});
+    assert!(automation::check_arguments(&roots, Some(import), &inline, None).is_err(), "inline source in a tool that takes no script");
+    let evidence = format!("ev_{}", "b".repeat(64));
+    assert!(automation::check_arguments(&roots, Some(import), &json!({"source": evidence}), None).is_err(), "a source evidence id in a tool that takes a path");
+    // `save_as` is relative to the app folder only for the asset tools.
+    let image = registry.get("assets_image_generate").expect("the tool exists");
+    assert!(automation::check_arguments(&roots, Some(image), &json!({"save_as": "Assets/crate.png"}), None).is_ok(), "an asset save_as");
+    assert!(automation::check_arguments(&roots, Some(import), &json!({"save_as": "Assets/crate.png"}), None).is_err(), "save_as elsewhere");
+    // A bare `executable` is a search-path name only for the walkthrough recorder; a bare
+    // `program`/`executable` elsewhere is a relative path.
+    let walkthrough = registry.get("runtime_walkthrough_record").expect("the tool exists");
+    assert!(automation::check_arguments(&roots, Some(walkthrough), &json!({"executable": "some-program"}), None).is_ok(), "a bare executable name");
+    assert!(
+        automation::check_arguments(&roots, Some(walkthrough), &json!({"executable": "bin/some-program"}), None).is_err(),
+        "an executable with a folder is a path"
+    );
+    assert!(automation::check_arguments(&roots, Some(import), &json!({"program": "some-program"}), None).is_err(), "a bare program elsewhere");
+    assert!(automation::check_arguments(&roots, Some(import), &json!({"members": "relative/assembly.dll"}), None).is_err(), "a relative members path");
+}
+
+/// Inventory guard: every tool input property described as an absolute (or full) path, and
+/// every property that names an evidence reference, must be settled by the boundary tables, so
+/// a new path or reference input can't slip past by its name alone.
 #[test]
 fn every_absolute_path_input_is_settled_by_the_tables() {
     let engine = Arc::new(Engine::new(craft_anything_engine::testing::session()));
@@ -1234,7 +1396,12 @@ fn every_absolute_path_input_is_settled_by_the_tables() {
                 if let Some(properties) = map.get("properties").and_then(Value::as_object) {
                     for (name, schema) in properties {
                         let description = schema.get("description").and_then(Value::as_str).unwrap_or_default().to_lowercase();
-                        if description.contains("absolute path") || description.contains("full path to") {
+                        if description.contains("absolute path")
+                            || description.contains("full path to")
+                            || description.contains("evidence id")
+                            || name.ends_with("_evidence_id")
+                            || name.ends_with("_evidence_ids")
+                        {
                             found.push(format!("{tool}.{name}"));
                             if !automation::settled_key(name) {
                                 unsettled.push(format!("{tool}.{name}"));
