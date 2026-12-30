@@ -1874,9 +1874,12 @@ fn reads_only_in(shell: CommandShell, windows: bool, command: &str) -> bool {
 /// Whether a PowerShell command only reads: [`only_reads`] takes it, so each command is one of
 /// [`READS_ONLY`] (`cat`, `ls` and `cd` are Get-Content, Get-ChildItem and Set-Location there), and
 /// it has nothing PowerShell reads otherwise than a POSIX shell: no splatting or array (`@`, `,`),
-/// type (`[`), `%` (ForEach-Object) or redirection (`> /dev/null` writes a file there).
+/// type (`[`), `%` (ForEach-Object), redirection (`> /dev/null` writes a file there), or curly
+/// quotes (U+2018 to U+201E), which PowerShell takes as string quotes where [`only_reads`] takes
+/// them as text, so a write between them could hide inside what [`only_reads`] reads as one word.
 fn powershell_reads_only(command: &str) -> bool {
-    !command.contains(['@', ',', '[', ']', '%', '>', '<']) && only_reads(command)
+    !command.contains(['@', ',', '[', ']', '%', '>', '<', '\u{2018}', '\u{2019}', '\u{201a}', '\u{201b}', '\u{201c}', '\u{201d}', '\u{201e}'])
+        && only_reads(command)
 }
 
 /// What the next word of a command is to [`only_reads`].
@@ -2146,7 +2149,7 @@ fn has_ambiguous_escape(command: &str) -> bool {
 fn has_ambiguous_quote(command: &str) -> bool {
     let mut chars = command.chars().peekable();
     while let Some(c) = chars.next() {
-        if c == '\\' && chars.peek().is_some_and(|next| *next == '"' || *next == '\'') {
+        if (c == '\\' && chars.peek().is_some_and(|next| *next == '"' || *next == '\'')) || (c == '$' && chars.peek() == Some(&'\'')) {
             return true;
         }
     }
@@ -2239,6 +2242,65 @@ fn names_a_shell(word: &str) -> bool {
     )
 }
 
+/// Whether the text holds quoting the shells read differently: an ANSI-C opener, or a
+/// backslash before a quote or semicolon outside the quote that would make it plain
+/// text. An escaped double quote inside double quotes (`"{\"a\":1}"`) is ordinary
+/// JSON spelling in either shell and is not ambiguous.
+fn ambiguous_lexical(text: &str) -> bool {
+    let mut quote: Option<Quote> = None;
+    let mut chars = text.chars().peekable();
+    while let Some(c) = chars.next() {
+        match quote {
+            Some(Quote::AnsiC) if c == '\\' => {
+                chars.next();
+            }
+            Some(Quote::AnsiC | Quote::Single) if c == '\'' => quote = None,
+            Some(Quote::Double) if c == '\\' && chars.peek() == Some(&'"') => return true,
+            Some(Quote::Double) if c == '"' => quote = None,
+            Some(_) => {}
+            None if c == '$' && chars.peek() == Some(&'\'') => return true,
+            None if c == '\\' && chars.peek().is_some_and(|n| matches!(n, '\'' | '"' | ';')) => return true,
+            None if c == '\'' => quote = Some(Quote::Single),
+            None if c == '"' => quote = Some(Quote::Double),
+            None => {}
+        }
+    }
+    false
+}
+
+/// Whether a semicolon is glued inside a word (`'x';$f.Delete(…)`), where the word
+/// reading cannot place the statement boundary it makes in either shell.
+fn glued_semicolon(text: &str) -> bool {
+    let mut quote: Option<Quote> = None;
+    let mut chars = text.chars().peekable();
+    let mut previous: Option<char> = None;
+    while let Some(c) = chars.next() {
+        match quote {
+            Some(Quote::AnsiC) if c == '\\' => {
+                chars.next();
+            }
+            Some(Quote::AnsiC | Quote::Single) if c == '\'' => quote = None,
+            Some(Quote::Double) if c == '\\' && chars.peek() == Some(&'"') => {
+                chars.next();
+            }
+            Some(Quote::Double) if c == '"' => quote = None,
+            Some(_) => {}
+            None if c == ';' && previous.is_some_and(|p| !p.is_whitespace()) && chars.peek().is_some_and(|n| !n.is_whitespace()) => return true,
+            None if c == '\'' => quote = Some(Quote::Single),
+            None if c == '"' => quote = Some(Quote::Double),
+            None => {}
+        }
+        previous = Some(c);
+    }
+    false
+}
+
+/// Whether a statement separator leads the command or a line (`;$f.Delete(…)`), where
+/// the word reading has no previous word to place the boundary against.
+fn leading_separator(text: &str) -> bool {
+    text.lines().any(|line| line.trim_start().starts_with([';', '|', '&']))
+}
+
 /// Whether a command may run a delete. Every whole name in the text counts, with quotes, escapes and
 /// line continuations taken out (`r\m`, `"rm"`, `r\<newline>m`), whatever quotes, comments or lines
 /// it sits in: the word reading can be fooled about where a word starts, so it can't be what decides
@@ -2254,44 +2316,251 @@ fn spells_a_delete(command: &str, powershell: bool) -> bool {
     if names(command) || names(&joined) {
         return true;
     }
+    // Lexically ambiguous quoting (`$'…'`, `\'`, `\;`) reads differently in Bash
+    // and PowerShell, and the tool name does not always say which shell runs it. Where an
+    // expansion and an outside path are both present, refuse rather than trust either
+    // reading to have placed the statement boundaries right.
+    let stripped = without_cat_heredoc_bodies(command);
+    if ambiguous_lexical(&stripped)
+        || glued_semicolon(&stripped)
+        || leading_separator(&stripped)
+        || (powershell && stripped.contains(['\u{2018}', '\u{2019}', '\u{201a}', '\u{201b}', '\u{201c}', '\u{201d}', '\u{201e}']))
+    {
+        let tokens: Vec<&str> = stripped.split(|ch: char| ch.is_whitespace() || matches!(ch, ';' | '|' | '&' | '(' | ')')).collect();
+        // Only an expansion at a statement start may be the program that deletes; a
+        // known environment read the command does not set, and the status variables are not
+        // programs. Any assignment or `printf` in the command may set a known name under a
+        // spelling the lexer does not join, so none of those names are excused then. `$_` is
+        // Bash's last argument, never excused; in PowerShell only a plain property read is.
+        let plain: String = stripped.chars().filter(|ch| !matches!(ch, '\\' | '"' | '\'' | '^')).collect();
+        let reassigns =
+            plain.contains('=') || ["printf", "read", "mapfile", "readarray", "getopts", "Set-Variable", "New-Variable"].iter().any(|n| plain.contains(n));
+        let safe = |t: &str| {
+            ["HOME", "PATH", "PWD", "USER", "SHELL", "TERM", "LANG"].iter().any(|name| t == format!("${name}") && !reassigns)
+                || matches!(t, "$?" | "$LASTEXITCODE" | "$env:PATH")
+                || (powershell && reads_a_property(t))
+        };
+        let expands = stripped.split([';', '|', '&', '(', ')', '\n']).any(|segment| {
+            segment.split_whitespace().next().is_some_and(|t| {
+                let t = t.trim_start_matches([';', '|', '&', '(', ')']);
+                has_expansion(t) && !safe(t) && !t.contains('=')
+            })
+        });
+        let outside = tokens.iter().map(|t| t.trim_start_matches(['"', '\'', ';', '|', '&', '(', ')'])).any(|t| {
+            t.starts_with(['/', '~'])
+                || t.get(1..3).is_some_and(|d| d == ":/" || d == ":\\")
+                || (has_expansion(t) && (t.contains(":/") || t.contains(":\\") || t.contains("/home/") || t.contains("/Users/")))
+        });
+        if expands && outside {
+            return true;
+        }
+    }
     // Bash doesn't continue a comment on a backslash, so comments are cut both before and after joining.
     [command, &joined, &without_comments(command), &without_comments(&joined)].into_iter().any(|cmd| {
-        let words = shell_words_spoken(cmd);
+        let words = shell_words_spoken_in(cmd, powershell);
         words.iter().any(|word| names_a_delete(&word.text))
             || spells_a_find_delete(&words)
-            || expands_a_command_beside_an_outside_word(&shell_words_spoken(&without_cat_heredoc_bodies(cmd)), powershell.then_some(cmd))
+            || expands_a_command_beside_an_outside_word(&shell_words_spoken_in(&without_cat_heredoc_bodies(cmd), powershell), powershell.then_some(cmd))
     })
 }
 
-/// The command without the bodies of the quoted here-documents `cat` reads (`cat > f <<'E'`):
-/// the shell neither expands nor runs them, they are the file's text (#3449). A body another
-/// program reads (`bash <<'E'`) may run, so it stays, and so does everything when a body has no
-/// end line or a line holds more than one `<<`.
+/// The command without the bodies of the quoted here-documents `cat` writes to a file
+/// (`cat > f <<'E'`): the shell neither expands nor runs them, they are the file's text (#3449).
+/// Only that plain form is stripped. Anything else holding `<<` keeps the whole command, so its
+/// lines are judged as commands: a quote an earlier line leaves open, or a `\` at a line's end
+/// that joins it to the next, puts the opener inside text or a longer command; a `<<` inside
+/// quotes is text, not an opener, and the lines after it still run; a body another program reads
+/// (`bash <<'E'`), or that `cat` hands to a shell (`cat <<'E' > >(bash)`, a group piped to a
+/// shell), may run; an unquoted delimiter's body
+/// expands; and a delimiter word that runs past its closing quote (`'E'X` is `EX`) ends the body
+/// on a different line than the quoted text says. The stripped text is also checked as a whole:
+/// a pipe, a process substitution, a shell's name or another mention of the file `cat` wrote
+/// (which may then be run or read back) keeps every body.
 fn without_cat_heredoc_bodies(command: &str) -> String {
+    // A plain path `cat` may write to: no expansion, substitution or routing in it.
+    let plain_target =
+        |target: &str| !target.is_empty() && !target.ends_with('/') && target.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '/' | '-'));
+    // The file a plain `cat` redirection writes to, from the words on one side of the `<<`:
+    // `cat > f`, `cat >>f`, or the `> f` after the delimiter.
+    let redirect_target = |words: &[&str]| -> Option<String> {
+        let target = match words {
+            [">", target] | [">>", target] => *target,
+            [glued] => glued.strip_prefix(">>").or_else(|| glued.strip_prefix('>'))?,
+            _ => return None,
+        };
+        plain_target(target).then(|| target.to_string())
+    };
     let mut out = Vec::new();
+    let mut targets: Vec<String> = Vec::new();
+    // The quote an earlier line left open, and whether the line before ends in a `\` that joins
+    // it to this one. A line that starts in either state is not read as where a command begins,
+    // so a `<<` on it keeps the whole command.
+    let mut open: Option<Quote> = None;
+    let mut joins = false;
     let mut lines = command.lines();
     while let Some(line) = lines.next() {
         out.push(line);
-        let Some((before, after)) = line.split_once("<<") else { continue };
-        if after.contains("<<") {
+        let quoting = line_quoting(line, open);
+        let Some(at) = quoting.heredoc.filter(|_| open.is_none() && !joins) else {
+            if line.contains("<<") {
+                return command.to_string();
+            }
+            open = quoting.open;
+            joins = quoting.joins;
+            continue;
+        };
+        if line[..at].contains("<<") || line[at + 2..].contains("<<") {
             return command.to_string();
         }
-        let segment = before.rsplit(['&', ';', '|']).next().unwrap_or(before);
+        // The text before the `<<` is read as the command only when it has no quote or escape:
+        // `$X -s \; cat > f <<'E'` has `\;` as an argument, so `cat` is not a command there.
+        let (before, after) = line.split_at(at);
+        if before.contains(['\\', '\'', '"']) {
+            return command.to_string();
+        }
+        let after = &after[2..];
+        if after.starts_with('<') {
+            return command.to_string();
+        }
         let tabs = after.starts_with('-');
         let after = after.strip_prefix('-').unwrap_or(after).trim_start();
-        let quoted = after.strip_prefix('\'').and_then(|r| r.split_once('\'')).or_else(|| after.strip_prefix('"').and_then(|r| r.split_once('"')));
-        let Some((end, rest)) = quoted else { continue };
-        // `cat <<'E' | bash` hands the body to a shell.
-        if segment.split_whitespace().next() != Some("cat") || end.is_empty() || rest.contains('|') {
-            continue;
+        let mut chars = after.chars();
+        let Some(quote @ ('\'' | '"')) = chars.next() else { return command.to_string() };
+        let Some((end, rest)) = chars.as_str().split_once(quote) else { return command.to_string() };
+        // The delimiter word must end at its closing quote (`'E'X` is the delimiter `EX`).
+        if end.is_empty() || end.contains(char::is_whitespace) || !(rest.is_empty() || rest.starts_with(char::is_whitespace)) {
+            return command.to_string();
         }
+        // `{` is no separator here: `{cat` is one word, an argument, not a group opening.
+        let segment = before.rsplit(['&', ';', '|', '(']).next().unwrap_or(before).trim();
+        let words: Vec<&str> = segment.split_whitespace().collect();
+        let rest = rest.trim();
+        let target = match words.as_slice() {
+            ["cat", tail @ ..] if rest.is_empty() || rest.starts_with('#') => redirect_target(tail),
+            ["cat"] => redirect_target(&rest.split_whitespace().collect::<Vec<_>>()),
+            _ => None,
+        };
+        let Some(target) = target else { return command.to_string() };
         let closed = lines.by_ref().any(|body| (if tabs { body.trim_start_matches('\t') } else { body }) == end);
         if !closed {
             return command.to_string();
         }
+        targets.push(target);
         out.push(end);
+        // The body is the shell's to skip, not quoting it reads: the next line starts clean.
+        open = None;
+        joins = false;
     }
-    out.join("\n")
+    // A quote or a join still open at the end is a command the lines don't close: keep it whole.
+    if open.is_some() || joins {
+        return command.to_string();
+    }
+    let stripped = out.join("\n");
+    if targets.is_empty() {
+        return stripped;
+    }
+    if stripped.contains('|') || stripped.contains(">(") || stripped.contains("<(") || stripped.contains('`') || stripped.contains("$(") {
+        return command.to_string();
+    }
+    if shell_words(&stripped).iter().any(|word| names_a_shell(word)) {
+        return command.to_string();
+    }
+    // The file `cat` wrote named again outside its own redirection may be run or read back,
+    // under any spelling of its path (`cd app && ./run.sh` runs `app/run.sh`), so words are
+    // compared by file name, not by the target's exact text; a short target inside an
+    // unrelated word (`a` in `cat`) is not a mention.
+    let words = shell_words(&stripped);
+    for target in &targets {
+        let name = target.rsplit('/').next().unwrap_or(target);
+        let written = targets.iter().filter(|t| t.rsplit('/').next() == Some(name)).count();
+        // A mention glued to an operator (`. app/run.sh;`, `S=run.sh;`) still names the file,
+        // and an escaped spelling (`./r\un.sh`) names it too.
+        let mentions: usize = words.iter().map(|word| file_name_mentions(&word.replace('\\', ""), name)).sum();
+        if mentions > written {
+            return command.to_string();
+        }
+        // A glob, a brace expansion or a variable can name the written file without
+        // spelling it (`. app/ru*.sh`, `. app/{run,x}.sh`, `F=run; . app/$F.sh`), and
+        // the text alone cannot say what they expand to, so any such word that could be
+        // a path keeps the body in the check.
+        let selects = words.iter().any(|word| {
+            let word = word.trim_start_matches(['>', ';', '&', '|', '(', ')']).trim_matches(['"', '\'']);
+            word != target
+                && !word.starts_with("<<")
+                && (word.contains(['*', '?', '[']) || (word.contains(['{', '$', '`']) && (word.contains(['/', '.']) || word.starts_with('$'))))
+        });
+        if selects {
+            return command.to_string();
+        }
+    }
+    stripped
+}
+
+/// How many times `name` occurs in `word` as a whole file name: a file-name character
+/// (alphanumeric, `_`, `-`, `.`) beside it makes it part of a longer name, not a mention.
+fn file_name_mentions(word: &str, name: &str) -> usize {
+    if name.is_empty() {
+        return 0;
+    }
+    let name_char = |c: char| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.');
+    let mut count = 0;
+    let mut rest = word;
+    while let Some(at) = rest.find(name) {
+        let before_ok = rest[..at].chars().next_back().is_none_or(|c| !name_char(c));
+        let after_ok = rest[at + name.len()..].chars().next().is_none_or(|c| !name_char(c));
+        if before_ok && after_ok {
+            count += 1;
+        }
+        rest = &rest[at + name.len()..];
+    }
+    count
+}
+
+/// How one line is quoted, read from the quote an earlier line left open (`quote`): where its
+/// first `<<` outside quotes is, the quote still open at its end, and whether a `\` outside
+/// single quotes at its end joins it to the next line. A backslash escapes the next character
+/// outside single quotes, so `\<<` and `\"` open nothing.
+struct LineQuoting {
+    heredoc: Option<usize>,
+    open: Option<Quote>,
+    joins: bool,
+}
+
+/// A quote a shell reading is inside. ANSI-C (`$'…'`, Bash only) is its own kind, not a
+/// sentinel character: a backslash escapes the next character there, so `\'` does not
+/// close it as it would a plain single quote.
+#[derive(Clone, Copy, PartialEq)]
+enum Quote {
+    Single,
+    Double,
+    AnsiC,
+}
+
+fn line_quoting(line: &str, mut quote: Option<Quote>) -> LineQuoting {
+    let mut heredoc = None;
+    let mut joins = false;
+    let mut chars = line.char_indices().peekable();
+    while let Some((at, c)) = chars.next() {
+        match quote {
+            Some(Quote::AnsiC | Quote::Single) if c == '\'' => quote = None,
+            Some(Quote::Double) if c == '"' => quote = None,
+            Some(Quote::Single) => {}
+            Some(_) if c == '\\' => {
+                chars.next();
+            }
+            Some(_) => {}
+            None if c == '$' && chars.peek().is_some_and(|&(_, next)| next == '\'') => {
+                chars.next();
+                quote = Some(Quote::AnsiC);
+            }
+            None if c == '\'' => quote = Some(Quote::Single),
+            None if c == '"' => quote = Some(Quote::Double),
+            None if c == '\\' => joins = chars.next().is_none(),
+            None if c == '<' && heredoc.is_none() && chars.peek().is_some_and(|&(_, next)| next == '<') => heredoc = Some(at),
+            None => {}
+        }
+    }
+    LineQuoting { heredoc, open: quote, joins }
 }
 
 /// Each line cut at a `#` that starts a word, where a POSIX shell's comment begins. Quotes aren't
@@ -2353,48 +2622,180 @@ fn spells_a_find_delete(words: &[ShellWord]) -> bool {
 /// and its operands are checked. An expanded command with only relative operands (`$CC main.c`) is
 /// an ordinary build step and is left alone.
 fn expands_a_command_beside_an_outside_word(words: &[ShellWord], powershell: Option<&str>) -> bool {
-    let separator = |word: &ShellWord| !word.quoted && word.text.contains([';', '|', '(', ')', '\n', '&']);
+    // A `;` glued after a quoted word (`'x'; $X …`, also where the quote ran over lines and
+    // closes on this one) still ends the statement in either shell, and in PowerShell an
+    // unquoted `.` runs the next word (`. $t`); the word reading alone would leave what
+    // follows unchecked at a command position.
+    let separator = |word: &ShellWord| {
+        // The part after the last operator glued in the word (`true&&exec`, `ls|.`) is what
+        // puts the next word at a command position.
+        let tail = word.text.rsplit([';', '|', '(', ')', '\n', '&']).next().unwrap_or("");
+        word.newline_after
+            || ends_a_statement(word)
+            || (!word.quoted && word.text.ends_with([';', '|', '(', ')', '\n', '&']))
+            || (!word.quoted
+                && matches!(
+                    tail.to_ascii_lowercase().as_str(),
+                    "{" | "then"
+                        | "do"
+                        | "else"
+                        | "if"
+                        | "elif"
+                        | "while"
+                        | "until"
+                        | "!"
+                        | "nohup"
+                        | "eval"
+                        | "command"
+                        | "exec"
+                        | "env"
+                        | "nice"
+                        | "sudo"
+                        | "time"
+                        | "timeout"
+                        | "setsid"
+                        | "coproc"
+                        | "doas"
+                        | "chroot"
+                        | "stdbuf"
+                        | "&"
+                ))
+    };
+    let assignment = |word: &ShellWord| {
+        let tail = word.text.rsplit([';', '|', '(', ')', '\n', '&']).next().unwrap_or("");
+        !word.quoted
+            && tail.split_once('=').is_some_and(|(name, _)| {
+                !name.is_empty()
+                    && name.chars().next().is_some_and(|c| c.is_ascii_alphabetic() || c == '_')
+                    && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
+            })
+    };
     let reaches = |word: &ShellWord| {
         let text = word.text.as_str();
         text.starts_with(['/', '~']) || text.contains("..") || text.get(1..3).is_some_and(|d| d == ":/" || d == ":\\")
     };
+    // As in the lexical check, any assignment or `printf` may set a known name under a spelling
+    // the words do not join, so the environment names are excused only when there is neither.
+    let reassigns = words.iter().any(|w| {
+        w.text.contains('=')
+            || w.text.contains("printf")
+            || matches!(w.text.to_ascii_lowercase().as_str(), "read" | "mapfile" | "readarray" | "getopts" | "set-variable" | "new-variable" | "sv")
+    });
+    // A bare variable or property read is a printed value only in PowerShell, only as the
+    // whole statement, and not when `&` or `.` runs it; a POSIX shell runs it as a program.
+    let printed_value = |i: usize, word: &ShellWord| {
+        powershell.is_some()
+            && !reassigns
+            && (i == 0 || !matches!(words[i - 1].text.as_str(), "&" | "."))
+            && (i + 1 == words.len()
+                || ends_a_statement(word)
+                || word.newline_after
+                || words
+                    .get(i + 1)
+                    .is_some_and(|next| !next.quoted && (next.text.starts_with(';') || next.text == "&&" || next.text == "||" || next.text == "}")))
+            && word.text.split(';').all(|text| {
+                text.is_empty()
+                    || text == "}"
+                    || ["HOME", "PATH", "PWD", "USER", "SHELL", "TERM", "LANG"].iter().any(|name| text == format!("${name}"))
+                    || matches!(text, "$?" | "$LASTEXITCODE")
+                    || reads_a_property(text)
+            })
+    };
     words.iter().enumerate().any(|(i, word)| {
-        (i == 0 || separator(&words[i - 1]))
+        // A word starting with an unquoted `;` (`'x' ;$f.Delete()`) starts a statement too.
+        (i == 0
+            || separator(&words[i - 1])
+            || (0..i)
+                .rev()
+                .take_while(|&k| assignment(&words[k]) || words[k].text.starts_with('-') || words[k].text.chars().all(|c| c.is_ascii_digit()))
+                .last()
+                .is_some_and(|k| {
+                    k == 0 || separator(&words[k - 1]) || assignment(&words[k - 1]) || (!words[k].quoted && words[k].text.contains([';', '|', '(', '&']))
+                })
+            || (words[i - 1].text.rsplit([';', '|', '(', ')', '&']).next() == Some(".")
+                && (powershell.is_some() || i < 2 || separator(&words[i - 2]) || words[i - 1].text.contains([';', '|', '(', '&'])))
+            || word.raw.starts_with([';', '|', '&'])
+            || word.raw.contains("$($")
+            || word.raw.contains("`$")
+            || ["|$", "&$", ";$"].iter().any(|op| word.raw.contains(op)))
             && has_expansion(&word.text)
+            && !printed_value(i, word)
             && !powershell.is_some_and(|raw| powershell_value(raw, words, i))
             && words.iter().enumerate().any(|(j, other)| j != i && reaches(other))
     })
+}
+
+/// Whether a word's spelling ends a statement: a `;` outside its quotes glued to it
+/// (`'x';`, `ls;`), where a `;` inside the quotes (`'x;'`) is text.
+fn ends_a_statement(word: &ShellWord) -> bool {
+    word.raw.strip_suffix(';').is_some_and(|before| !word.quoted || before.ends_with(['\'', '"', ')', '}']))
+}
+
+/// A PowerShell plain property read of the current object (`$_.Name`): no call parentheses, so
+/// it runs nothing. A method call (`$_.Delete()`) or a bare `$_` is not one.
+fn reads_a_property(text: &str) -> bool {
+    text.strip_prefix("$_.").is_some_and(|name| !name.is_empty() && name.chars().all(|ch| ch.is_ascii_alphanumeric() || ch == '_'))
+}
+
+/// A quoted literal at the start of a spelling: its quote, its value, and what follows its
+/// closing quote.
+fn quoted_literal(spelling: &str) -> Option<(char, &str, &str)> {
+    let mut chars = spelling.chars();
+    let quote @ ('\'' | '"') = chars.next()? else { return None };
+    let (value, rest) = chars.as_str().split_once(quote)?;
+    Some((quote, value, rest))
 }
 
 /// Whether PowerShell reads the word at `i`, at the start of a statement, as a value that runs
 /// nothing: a variable given a quoted literal (`$t = 'C:\x'`), or a double-quoted string whose
 /// only expansions are plain variables (`"exit $LASTEXITCODE"`), which PowerShell prints. A
 /// POSIX shell would run either as a command. Anything that may run code (`$x = $f.Delete()`,
-/// `"$(…)"`, a value that isn't quoted) is not a value. `raw` is the command as written, since
-/// the words have lost their quotes.
+/// `"$(…)"`, a value that isn't quoted) is not a value, and neither is a value whose statement
+/// goes on (`$x = 'ok' + (…).Delete()`): the value must end its statement. Quoting is read from
+/// each word's own spelling, so a quoted copy of the same text elsewhere in the command does
+/// not make an unquoted assignment a value. `raw` is the command as written, for the curly
+/// quotes PowerShell also takes as string quotes, which the word reading takes as text.
 fn powershell_value(raw: &str, words: &[ShellWord], i: usize) -> bool {
+    if raw.contains(['\u{2018}', '\u{2019}', '\u{201a}', '\u{201b}', '\u{201c}', '\u{201d}', '\u{201e}']) {
+        return false;
+    }
     let literal = |value: &str| !value.is_empty() && !value.contains(['$', '(', ')', '`', '@']);
     let name = |text: &str| text.strip_prefix('$').is_some_and(|n| !n.is_empty() && n.chars().all(|c| c.is_ascii_alphanumeric() || c == '_'));
-    let quoted_in_raw = |prefix: &str, value: &str| ['\'', '"'].iter().any(|q| raw.contains(&format!("{prefix}{q}{value}{q}")));
+    // The word at `j` is the last of its statement: nothing follows, a `;` or a line break
+    // ends it, or the next word is the separator.
+    let ends = |j: usize| {
+        j + 1 == words.len()
+            || ends_a_statement(&words[j])
+            || words[j].newline_after
+            || words.get(j + 1).is_some_and(|next| !next.quoted && (next.text.starts_with(';') || next.text == "&&" || next.text == "||" || next.text == "}"))
+    };
     let text = words[i].text.as_str();
-    // `$t='C:\x'`: one word.
-    if let Some((var, value)) = text.split_once('=') {
-        let value = value.strip_suffix(';').unwrap_or(value);
-        return name(var) && literal(value) && quoted_in_raw(&format!("{var}="), value);
+    // `$t='C:\x'`: one word, its value quoted in its own spelling.
+    if let Some((var, value)) = words[i].raw.split_once('=')
+        && name(var)
+    {
+        return ends(i) && quoted_literal(value).is_some_and(|(_, value, rest)| (rest.is_empty() || rest == ";") && literal(value));
     }
     // `$t = 'C:\x'`: three words.
-    if name(text) && words.get(i + 1).is_some_and(|w| w.text == "=" && !w.quoted) {
-        return words.get(i + 2).is_some_and(|w| {
-            let value = w.text.strip_suffix(';').unwrap_or(&w.text);
-            w.quoted && literal(value) && quoted_in_raw("= ", value)
-        });
+    if name(text) && words.get(i + 1).is_some_and(|w| w.raw == "=") {
+        return words
+            .get(i + 2)
+            .is_some_and(|w| ends(i + 2) && quoted_literal(&w.raw).is_some_and(|(_, value, rest)| (rest.is_empty() || rest == ";") && literal(value)));
     }
     // `"exit $LASTEXITCODE"`: a whole double-quoted string after the start or a `;`, not after
     // `&` (PowerShell's call operator runs it) or a pipe.
-    let statement_start = i == 0 || words[i - 1].text.ends_with([';', '\n']);
-    let plain_variables = text.split('$').skip(1).all(|after| after.chars().next().is_some_and(|c| c.is_ascii_alphanumeric() || c == '_'));
-    let text = text.strip_suffix(';').unwrap_or(text);
-    statement_start && words[i].quoted && !text.contains(['(', ')', '`', '@']) && plain_variables && raw.contains(&format!("\"{text}\""))
+    let statement_start = i == 0
+        || ends_a_statement(&words[i - 1])
+        || words[i - 1].newline_after
+        || (!words[i - 1].quoted && (words[i - 1].text.starts_with(';') || words[i - 1].text == "&&" || words[i - 1].text == "||"));
+    statement_start
+        && ends(i)
+        && quoted_literal(&words[i].raw).is_some_and(|(quote, value, rest)| {
+            quote == '"'
+                && (rest.is_empty() || rest == ";")
+                && !value.contains(['(', ')', '`', '@'])
+                && value.split('$').skip(1).all(|after| after.chars().next().is_some_and(|c| c.is_ascii_alphanumeric() || c == '_'))
+        })
 }
 
 /// A Windows drive or UNC path on a host that can't open it (the tests read Windows paths on
@@ -2450,7 +2851,7 @@ fn windows_normalizes(path: &str) -> bool {
 /// `escapes`: the shell removes a backslash before opening a path (a POSIX shell, Git Bash on
 /// Windows too); cmd keeps it as a separator.
 fn deletes_outside(command: &str, ws: Option<&Workspace>, from: Option<&Path>, escapes: bool, powershell: bool) -> bool {
-    let words = shell_words_spoken(command);
+    let words = shell_words_spoken_in(command, powershell);
     let text_delete = spells_a_delete(command, powershell);
     if !text_delete {
         // The build tool checks every command; a command that doesn't delete has nothing to check.
@@ -2463,7 +2864,8 @@ fn deletes_outside(command: &str, ws: Option<&Workspace>, from: Option<&Path>, e
     // Bash joins a backslash line continuation, except in a comment, and cmd doesn't; where the
     // command's words and folders land can't be known, so refuse rather than guess. The same goes
     // for any command the word reading may not see whole.
-    if has_ambiguous_quote(command) || has_ambiguous_escape(command) || command.contains("\\\n") || hides_commands(command, &words) {
+    let stripped = without_cat_heredoc_bodies(command);
+    if has_ambiguous_quote(&stripped) || has_ambiguous_escape(&stripped) || command.contains("\\\n") || hides_commands(command, &words) {
         return true;
     }
     let temp = std::env::temp_dir();
@@ -2779,9 +3181,14 @@ pub(crate) fn command_deletes_outside(command: &str, ws: &Workspace, from: &Path
 #[derive(Debug, Clone)]
 struct ShellWord {
     text: String,
+    /// The word as written, quotes and escapes included, so whether this word's own value was
+    /// quoted can be told from a quoted copy of the same text elsewhere in the command.
+    raw: String,
     quoted: bool,
     /// A backslash outside quotes, which a POSIX shell removes (`.\./x` is `../x`).
     escaped: bool,
+    /// A line break follows the word, which ends its statement.
+    newline_after: bool,
 }
 
 /// Whether a POSIX shell may open a different path than `word` spells, by removing a backslash.
@@ -2794,45 +3201,120 @@ fn removes_a_backslash(word: &ShellWord) -> bool {
 /// space (`a\ b`) stay in one argument, so a path with spaces is checked whole. A backslash before
 /// anything else is kept as it is (Windows paths).
 fn shell_words_spoken(command: &str) -> Vec<ShellWord> {
-    let mut words = Vec::new();
+    shell_words_spoken_in(command, false)
+}
+
+/// The same reading for a named shell: PowerShell has no ANSI-C quote and its backslash
+/// escapes nothing (its escape is a backtick), so `$'…'`, `\'` and `\;` there are a
+/// variable, a path character and a statement separator, not Bash quoting. Reading them
+/// the Bash way would hide what follows from the delete guard.
+fn shell_words_spoken_in(command: &str, powershell: bool) -> Vec<ShellWord> {
+    let mut words: Vec<ShellWord> = Vec::new();
     let mut word = String::new();
+    let mut raw = String::new();
     let mut quoted = false;
     let mut escaped = false;
     let mut started = false;
-    let mut quote: Option<char> = None;
+    let mut quote: Option<Quote> = None;
     let mut chars = command.chars().peekable();
     while let Some(c) = chars.next() {
         match quote {
-            Some(q) if c == q => quote = None,
-            Some(_) => word.push(c),
-            None if c == '"' || c == '\'' => {
-                quote = Some(c);
-                quoted = true;
-                started = true;
-            }
-            None if c == '\\' && chars.peek().is_some_and(|n| n.is_whitespace()) => {
+            // In a Bash ANSI-C quote (`$'…'`) `\'` is text, not the end.
+            // In POSIX double quotes a backslash escapes the next character (`\"` is a
+            // literal quote, not the end); PowerShell keeps the backslash.
+            Some(Quote::Double) if !powershell && c == '\\' => {
+                word.push(c);
+                raw.push(c);
                 if let Some(n) = chars.next() {
                     word.push(n);
+                    raw.push(n);
                 }
+            }
+            Some(Quote::AnsiC) if c == '\\' => {
+                word.push(c);
+                raw.push(c);
+                if let Some(n) = chars.next() {
+                    word.push(n);
+                    raw.push(n);
+                }
+            }
+            Some(Quote::AnsiC | Quote::Single) if c == '\'' => {
+                quote = None;
+                raw.push(c);
+            }
+            Some(Quote::Double) if c == '"' => {
+                quote = None;
+                raw.push(c);
+            }
+            Some(_) => {
+                word.push(c);
+                raw.push(c);
+            }
+            None if !powershell && c == '$' && chars.peek() == Some(&'\'') => {
+                chars.next();
+                quote = Some(Quote::AnsiC);
+                quoted = true;
+                started = true;
+                word.push(c);
+                raw.push_str("$'");
+            }
+            None if c == '"' || c == '\'' => {
+                quote = Some(if c == '"' { Quote::Double } else { Quote::Single });
+                quoted = true;
+                started = true;
+                raw.push(c);
+            }
+            None if !powershell && c == '\\' && chars.peek().is_some_and(|n| n.is_whitespace()) => {
+                raw.push(c);
+                if let Some(n) = chars.next() {
+                    word.push(n);
+                    raw.push(n);
+                }
+                started = true;
+            }
+            // An escaped metacharacter is text (`\'` opens no quote, `\;` ends no statement);
+            // a backslash before anything else stays, so Windows paths keep theirs.
+            None if !powershell
+                && c == '\\'
+                && chars.peek().is_some_and(|n| matches!(n, '\'' | '"' | ';' | '|' | '&' | '(' | ')' | '<' | '>' | '$' | '`' | '#')) =>
+            {
+                word.push(c);
+                raw.push(c);
+                if let Some(n) = chars.next() {
+                    word.push(n);
+                    raw.push(n);
+                }
+                escaped = true;
                 started = true;
             }
             None if c.is_whitespace() => {
                 if started {
-                    words.push(ShellWord { text: std::mem::take(&mut word), quoted, escaped });
+                    words.push(ShellWord {
+                        text: std::mem::take(&mut word),
+                        raw: std::mem::take(&mut raw),
+                        quoted,
+                        escaped,
+                        newline_after: matches!(c, '\n' | '\r'),
+                    });
                     quoted = false;
                     escaped = false;
                     started = false;
+                } else if matches!(c, '\n' | '\r')
+                    && let Some(last) = words.last_mut()
+                {
+                    last.newline_after = true;
                 }
             }
             None => {
                 escaped |= c == '\\';
                 word.push(c);
+                raw.push(c);
                 started = true;
             }
         }
     }
     if started {
-        words.push(ShellWord { text: word, quoted, escaped });
+        words.push(ShellWord { text: word, raw, quoted, escaped, newline_after: false });
     }
     words
 }
@@ -4798,7 +5280,26 @@ mod tests {
             ("Bash", "rm app/tmp/a.exe && rmdir app/tmp; echo \"exit $?\""),
             ("PowerShell", "cat craft.json | head -5"),
             ("PowerShell", "cat craft.json feed.json; ls inbox"),
+            ("PowerShell", "$t = 'C:\\Windows\\System32\\hostname.exe' ; Get-FileHash $t"),
+            ("PowerShell", "$t = 'C:/Windows/System32/hostname.exe'\nGet-FileHash $t"),
+            ("PowerShell", "\"exit $LASTEXITCODE\"; ls C:/"),
             ("Bash", "mkdir -p app/src && cat > app/README.md <<'E'\n| `--help` | prints it |\n// see /etc/hosts\nE\ncat > app/b.txt <<'E'\n`x` ../y\nE"),
+            ("Bash", "cat <<'E' > app/c.txt\n$x /etc/hosts\nE"),
+            // A short target inside an unrelated word is not the file named again.
+            ("Bash", "cat > a <<'E'\n$x /etc/hosts\nE"),
+            ("Bash", "echo $'a\\'b'; ls app"),
+            ("Bash", "cat > app/x.js <<'E'\nconst s = \\\"${name}\\\"; // see /etc/hosts\nE"),
+            ("Bash", "curl -d \"{\\\"a\\\":\\\"$A\\\"}\" -o /dev/null"),
+            ("Bash", "rm -rf app/dist && sed -i 's/a/b/;s/c/d/' app/x.txt"),
+            ("Bash", "cat > app/config.ini <<'E'\n; settings\nE\nrm -f app/old.ini"),
+            ("Bash", "cat > app/README.md <<'E'\n| col | x |\nE\nrm -f app/old.md"),
+            ("Bash", "ls /usr/lib;echo $HOME"),
+            ("Bash", "grep -n $'\\t' /etc/hosts"),
+            ("Bash", "printf $'a\\tb\\n' > app/out.txt"),
+            ("Bash", "grep -q foo /etc/hosts;echo $?"),
+            ("PowerShell", "ls C:/x;echo $LASTEXITCODE"),
+            ("Bash", "for f in /var/log/*.log;do wc -l $f;done"),
+            ("PowerShell", "Get-ChildItem C:/logs | ForEach-Object { $_.Name;$_.Length }"),
         ] {
             assert_eq!(kinds(tool, cmd), vec![ActionKind::Commands], "{tool}: {cmd}");
         }
@@ -4811,11 +5312,163 @@ mod tests {
             ("Bash", "for p in /c/Users/me; do echo; $p /c/Users; done"),
             ("Bash", "cat > a <<'E'\nx\necho; $X /c/Users"),
             ("Bash", "cat > a <<'E'\nx\nE\necho; $X /c/Users"),
+            // A quoted copy of an unquoted assignment later in the command does not make the
+            // assignment a quoted value.
+            ("PowerShell", "$x=Clear-Content '/p/victim'; Write-Output \"$x='Clear-Content'\""),
+            // A value whose statement goes on may run what follows it.
+            ("PowerShell", "$x = 'ok' + (Get-Item 'C:/Users/victim.txt').Delete()"),
+            ("PowerShell", "\"exit $LASTEXITCODE\" + (Get-Item 'C:/Users/victim.txt').Delete()"),
+            // A `;` glued after a quoted word still starts the next statement, and `.` runs
+            // the word after it.
+            ("PowerShell", "$t = 'x'; $f.Delete(); ls C:/Users"),
+            ("PowerShell", "$t = 'C:/tool.exe'; . $t C:/Users"),
+            ("PowerShell", "$t = 'C:/Users/me/x'; [IO.Directory]::Delete($t, $true)"),
+            // A `<<` inside quotes opens no here-document, so the lines after it still run.
+            ("Bash", "printf -v X '\\162\\155'; cat \"<<'E'\"\necho; $X /c/Users\nE"),
+            // A body `cat` hands to a shell, by process substitution or a group pipe, may run.
+            ("Bash", "cat <<'E' > >(bash)\nprintf -v X '\\162\\155'; echo; $X /c/Users\nE"),
+            ("Bash", "{\ncat <<'E'\nprintf -v X '\\162\\155'; echo; $X /c/Users\nE\n} | bash"),
+            // `'E'X` is the delimiter `EX`, so the body ends a line earlier than `E` says.
+            ("Bash", "X=r; Y=m; cat > a <<'E'X\nEX\necho; $X$Y /c/Users\nE"),
+            // An expanded command at the start of a line is a command position, in a plain
+            // multi-line command and in a here-document a shell reads.
+            ("Bash", "echo hi\n$X /c/Users"),
+            ("Bash", "bash <<'E'\n$X /c/Users\nE"),
+            // A quote an earlier line leaves open puts the next `cat` line inside a quote, not in a
+            // here-document: the line that closes the quote runs `$X` beside an outside path.
+            ("Bash", "echo \"begin\ncat > f <<'E'\n\"; $X /c/Users\nE"),
+            ("Bash", "echo 'begin\ncat > f <<\"E\"\n'; $X /c/Users\nE"),
+            // A `\` at a line's end joins the next line, so `cat` is an argument of `$X`, and
+            // `sh -s` reads the body from its input and runs it.
+            ("Bash", "$X -s \\\ncat > f <<'E'\n$Y /c/Users\nE"),
+            // An escaped `;` is an argument, not a separator, so `cat` is no command there.
+            ("Bash", "$X -s \\; cat > f <<'E'\n$Y /c/Users\nE"),
+            // The file `cat` wrote run later under another spelling of its path runs its body.
+            ("Bash", "(cat > app/run.sh <<'E'\nprintf -v X '\\162\\155'; echo; $X /c/Users\nE\n)\ncd app && . ./run.sh"),
+            ("Bash", "cat > app/run.sh <<'E'\nprintf -v X '\\162\\155'; echo; $X /c/Users\nE\ncd app && ./run.sh"),
+            // A `;` after a space still starts the next statement.
+            ("PowerShell", "$t = 'x' ;$f.Delete(); ls C:/Users"),
+            // In a Bash ANSI-C quote `\'` is text, so the quote runs over the `cat` line and
+            // the line that closes it runs `$X` beside an outside path.
+            ("Bash", "X=printf; echo $'\\'\n(cat > app/notes.txt <<\"E\"\n'; echo \\'; echo; $X /c/Users\nE"),
+            ("Bash", "echo $'\\'\ncat > f <<\"E\"\n'; $X /c/Users\nE"),
+            // `{cat` is one word, an argument of the shell reading the body, not a group.
+            ("Bash", "X=bash; export Y=printf; $X -s {cat > app/notes.txt <<'E'\necho; $Y /c/Users\nE"),
+            // A later mention glued to an operator still names the written file.
+            ("Bash", "(cat > app/run.sh <<'E'\nprintf -v X '\\162\\155'; echo; $X /c/Users\nE\n)\n. app/run.sh; echo done"),
+            ("Bash", "cat > run.sh <<'E'\nprintf -v X '\\162\\155'; echo; $X /c/Users\nE\nS=run.sh; . \"./$S\""),
+            // PowerShell has no ANSI-C quote and its backslash escapes nothing, so `\;`
+            // still separates statements and `$'…'` is no Bash string there.
+            ("PowerShell", "$t = 'x' \\;$f.Delete(); ls C:/Users"),
+            ("PowerShell", "echo $'\\'; $f.Delete(); ls C:/Users"),
+            ("Bash", "echo \\' ; $X /c/Users"),
+            (
+                "Cmd",
+                "echo $'\\' & %SystemRoot%\\System32\\WindowsPowerShell\\v1.0\\powershell.exe -NoProfile -Command \"[IO.File]::Delete($env:USERPROFILE+[char]92+[char]120)\" & echo \"C:/Users\" '",
+            ),
+            ("Bash", "(cat > app/run.sh <<'E'\nprintf -v X '\\162\\155'; echo; $X /c/Users\nE\n)\n. app/ru*.sh"),
+            ("Bash", "cat > app/run.sh <<'E'\nprintf -v X '\\162\\155'; echo; $X /c/Users\nE\n. ./r${E}un.sh"),
+            ("Bash", "cat > app/ <<'E'\nprintf -v X '\\162\\155'; echo; $X /c/Users\nE"),
+            ("Bash", "cat > app/run.sh <<'E'\nprintf -v X '\\162\\155'; echo; $X /c/Users\nE\n. app/[r]un.sh"),
+            // An unclosed glob class must not panic the matcher; the mention is judged.
+            ("Bash", "cat > app/run.sh <<'E'\nprintf -v X '\\162\\155'; echo; $X /c/Users\nE\n. app/[run.sh"),
+            ("Bash", "(cat > app/run.sh <<'E'\nprintf -v X '\\162\\155'; echo; $X /c/Users\nE\n)\n. app/{run,x}.sh"),
+            ("Bash", "cat > app/run.sh <<'E'\nprintf -v X '\\162\\155'; echo; $X /c/Users\nE\nF=run; G=sh; . app/$F.$G"),
+            ("Bash", "echo \\\"; echo \"\\\"\" ; X=$(printf '\\162\\155') ; $X /home/user/victim.txt"),
+            // A semicolon glued after a quoted value still starts the next statement.
+            ("PowerShell", "$t='x';$f.Delete('C:/Users/x')"),
+            ("PowerShell", "$t = 'x';$f.Delete(); ls C:/Users"),
+            ("Bash", "echo 'x';$X /c/Users"),
+            // A leading separator and mixed quoted fragments place no boundary either.
+            ("PowerShell", ";$f.Delete('C:/Users/x')"),
+            ("Bash", ";$X /c/Users"),
+            ("Bash", "echo 'a'\"b\";$X /c/Users"),
+            ("PowerShell", "echo 'a'\"b\";$f.Delete('C:/Users/x')"),
+            ("Bash", "|$X /c/Users"),
+            ("Bash", "&$X /c/Users"),
+            ("PowerShell", "Write-Output 'C:/example' ;$f.ToString('x')"),
+            ("PowerShell", "echo 'a\u{2019}; $f = Get-Item C:/Users/me/victim.txt; $f.Delete(); echo \u{2018}b'"),
+            ("Bash", "printf -v X '\\162\\155' ; $IFS$X -rf /c/Users/victim"),
+            ("Bash", "printf -v USERX '\\162\\155' ; $USERX -rf /c/Users/victim"),
+            ("Bash", "printf -v HOME '\\162\\155' ; $HOME -rf /c/Users/victim"),
+            ("Bash", "cat > f <<'E'\nprintf -v X '\\162\\155'; $X -rf /c/Users/victim\nE\n. ?"),
+            ("Bash", "cat > app/run.sh <<'E'\nprintf -v X '\\162\\155'; $X -rf /c/Users/victim\nE\ncd app && . ??????"),
+            ("Bash", "$'\\162\\155' -rf /c/Users/victim"),
+            ("Bash", "printf -v X '\\162\\155'; : $X; $_ -rf /c/Users/victim"),
+            ("PowerShell", "Get-ChildItem C:/Users/me/Documents -File | ForEach-Object { echo $_.Name; $_.Delete() }"),
+            ("Bash", "printf -vHOME '\\162\\155'; $HOME -rf /c/Users/victim"),
+            ("Bash", "printf -v HOM\\E '\\162\\155'; $HOME -rf /c/Users/victim"),
+            ("Bash", "export HOM\\E=$(printf '\\162\\155'); $HOME -rf /c/Users/victim"),
         ] {
             assert!(kinds(tool, cmd).contains(&ActionKind::DeleteOutside), "{tool}: {cmd}");
         }
-        for (tool, cmd) in [("PowerShell", "cat craft.json > /dev/null"), ("PowerShell", "cat craft.json @x"), ("Bash", "cat craft.json | tee craft.json")] {
+        for (tool, cmd) in [
+            ("PowerShell", "cat craft.json > /dev/null"),
+            ("PowerShell", "cat craft.json @x"),
+            // Curly quotes are string quotes to PowerShell, so the write between them is not
+            // inside one quoted word as a POSIX reading takes it.
+            ("PowerShell", "cat 'x\u{2019}; Set-Content craft.json hi; echo \u{2018}y'"),
+            ("Bash", "cat craft.json | tee craft.json"),
+        ] {
             assert!(kinds(tool, cmd).contains(&ActionKind::System), "{tool}: {cmd}");
+        }
+    }
+
+    /// An expansion at a statement start may name any program, so it is read as a value only where
+    /// a shell reads it that way: a POSIX shell never does there, and PowerShell does for a bare
+    /// variable or property read that is the whole statement and is not run by `&` or `.`. A name
+    /// a builtin or cmdlet sets without `=` is not read as a value at all.
+    #[test]
+    fn a_statement_start_expansion_is_a_value_only_where_a_shell_reads_one() {
+        let (_d, w) = ws();
+        let kinds = |tool: &str, cmd: &str| kinds_of(Some(&w), tool, &json!({"command": cmd}));
+        for (tool, cmd) in [
+            ("Bash", "read -r HOME <<< ls; $HOME -rf /c/Users/victim"),
+            ("Bash", "mapfile PATH < /dev/null; $PATH -rf /c/Users/victim"),
+            ("Bash", "getopts ab USER; $USER -rf /c/Users/victim"),
+            ("Bash", "echo x; $HOME -rf /c/Users/victim"),
+            ("Bash", "ls & $LANG /c/Users/victim"),
+            ("Bash", "echo x; $LASTEXITCODE -rf /c/Users/victim"),
+            ("PowerShell", "Set-Variable HOME 'C:/x'; $HOME; ls C:/Users"),
+            ("PowerShell", "sv PATH 'C:/x'; $PATH; ls C:/Users"),
+            ("PowerShell", "& $LASTEXITCODE C:/Users/victim.txt"),
+            ("PowerShell", "$LASTEXITCODE C:/Users/victim.txt"),
+            ("PowerShell", "Get-ChildItem C:/logs | ForEach-Object { & $_.Name }; ls C:/Users"),
+            ("PowerShell", "& $_.Name;ls C:/Users"),
+            ("PowerShell", ". $_.Name; ls C:/Users"),
+            ("Bash", "echo x; { $X -rf /c/Users/victim; }"),
+            ("Bash", "echo x; if :; then $X -rf /c/Users/victim; fi"),
+            ("Bash", "echo x; A=1 $X -rf /c/Users/victim"),
+            ("Bash", "echo x; nohup $X -rf /c/Users/victim"),
+            ("Bash", "true&&exec $X -rf /c/Users/victim"),
+            ("Bash", "echo x; if $X -rf /c/Users/victim; then :; fi"),
+            ("Bash", "echo a|$X -rf /c/Users/victim"),
+            ("Bash", "echo $($X -rf /c/Users/victim)"),
+            ("Bash", "timeout 5 $X -rf /c/Users/victim"),
+            ("Bash", "A=1 B=2 $X -rf /c/Users/victim"),
+            ("Bash", "echo x; (A=1 $X -rf /c/Users/victim)"),
+            ("Bash", "true&&A=1 $X -rf /c/Users/victim"),
+            ("Bash", "echo hi;A=1 $X -rf /c/Users/victim"),
+            ("Bash", "echo $(A=1 $X -rf /c/Users/victim)"),
+            ("Bash", "true&&setsid $X -rf /c/Users/victim"),
+            ("Bash", "true&&. $X /c/Users"),
+            ("Cmd", r##"echo "a\" & %X% C:/Users & echo \""##),
+        ] {
+            assert!(kinds(tool, cmd).contains(&ActionKind::DeleteOutside), "{tool}: {cmd}");
+        }
+        for (tool, cmd) in [
+            ("Bash", "echo x; $LASTEXITCODE"),
+            ("Bash", "cd $HOME && ls /usr/lib"),
+            ("Bash", "cp $HOME/a.txt /c/Users/example/b.txt"),
+            ("PowerShell", "$_.Name; ls C:/example"),
+            ("PowerShell", "Get-ChildItem C:/example | ForEach-Object { $_.Name }"),
+            ("PowerShell", "$LASTEXITCODE; ls C:/example"),
+            ("PowerShell", "sv Foo 'x'; ls C:/example"),
+            ("Bash", "cmake -DCMAKE_BUILD_TYPE=Release $CMAKE_ARGS .."),
+            ("Bash", "cd $(dirname $0)/.. && make"),
+            ("Bash", "tar -czf /tmp/out.tgz -C . $FILES"),
+        ] {
+            assert_eq!(kinds(tool, cmd), vec![ActionKind::Commands], "{tool}: {cmd}");
         }
     }
 }
