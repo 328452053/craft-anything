@@ -1,5 +1,6 @@
 //! End-to-end setup tests on a temporary home with fixture configs that carry comments.
 
+use crate::clients::{mcp_args, mcp_command};
 use crate::plan::apply_with;
 use crate::*;
 use craft_anything_evidence::ToolError;
@@ -38,7 +39,7 @@ fn req(fx: &Fx, clients: &[&str]) -> PlanRequest {
     PlanRequest {
         clients: clients.iter().map(|s| s.to_string()).collect(),
         all_detected: clients.is_empty(),
-        command: vec![fx.cli.display().to_string(), "mcp".into()],
+        command: mcp_command(fx.cli.display().to_string(), &fx.host.home),
         include_skill: true,
     }
 }
@@ -102,7 +103,7 @@ fn full_setup_preserves_comments_backs_up_and_is_idempotent() {
 
     // A new command updates; the first backup is never overwritten.
     let mut moved = req(&fx, &["codex"]);
-    moved.command = vec!["/opt/new/craft-anything-cli".into(), "mcp".into()];
+    moved.command = mcp_command("/opt/new/craft-anything-cli".into(), &fx.host.home);
     let r = apply(&plan(&fx.host, &moved).unwrap());
     assert_eq!(r.status, "configured");
     assert_eq!(read(h.join(".codex/config.toml.craft-anything.backup")), CODEX);
@@ -319,7 +320,10 @@ fn setup_and_doctor_keep_the_arguments_added_after_mcp() {
     let ids = ["claude_code", "codex", "hermes", "opencode"];
     let ours: Vec<Client> = clients(&fx.host).into_iter().filter(|c| ids.contains(&c.id)).collect();
     assert_eq!(ours.len(), ids.len());
-    let added = ["mcp", "--restricted", "--inbox", "/in box"].map(String::from);
+    // The retained inbox sits inside the home folder, so the home roots still let the server start.
+    let inbox = fx.host.home.join("in box");
+    std::fs::create_dir_all(&inbox).unwrap();
+    let added: Vec<String> = vec!["mcp".into(), "--restricted".into(), "--inbox".into(), inbox.display().to_string()];
     let old: Vec<String> = [vec!["/old/craft-anything-cli".to_string()], added.to_vec()].concat();
     for c in &ours {
         let text = std::fs::read_to_string(&c.config).unwrap_or_default();
@@ -330,7 +334,8 @@ fn setup_and_doctor_keep_the_arguments_added_after_mcp() {
     assert_eq!(p.actions.iter().filter(|a| a.action == ActionKind::Update).count(), ids.len(), "the program moved");
     assert_eq!(apply(&p).status, "configured");
 
-    let current: Vec<String> = [vec![fx.cli.display().to_string()], added.to_vec()].concat();
+    // The rootless entry takes the home roots; the arguments the person added after `mcp` stay.
+    let current: Vec<String> = [vec![fx.cli.display().to_string()], mcp_args(&fx.host.home), added[1..].to_vec()].concat();
     for c in &ours {
         let entry = config::read_entry(c, &read(&c.config)).unwrap().unwrap();
         assert_eq!(clients::entry_command(&entry).unwrap(), current, "{}", c.id);
@@ -346,18 +351,104 @@ fn setup_and_doctor_keep_the_arguments_added_after_mcp() {
     }
 }
 
+/// An entry with only a read root can't start `mcp`: doctor warns about it, and a refresh is
+/// blocked rather than inferring a write root from the read root. The config is left unchanged
+/// until the person chooses the missing root.
+#[test]
+fn a_read_only_entry_blocks_the_refresh_instead_of_gaining_a_write_root() {
+    let fx = fixture();
+    let folder = fx.host.home.join("notes");
+    std::fs::create_dir_all(&folder).unwrap();
+    let folder = folder.display().to_string();
+    let c = clients(&fx.host).into_iter().find(|c| c.id == "claude_code").unwrap();
+    let old: Vec<String> = vec![fx.cli.display().to_string(), "mcp".into(), "--automation-read-root".into(), folder];
+    let text = std::fs::read_to_string(&c.config).unwrap_or_default();
+    std::fs::write(&c.config, config::set_entry(&c, &text, &c.desired_entry(&old)).unwrap()).unwrap();
+    let before_text = read(&c.config);
+    let request = DoctorRequest { cli_path: Some(fx.cli.clone()), clients: vec!["claude_code".into()], self_test: false, engines: false, ..Default::default() };
+
+    let before = doctor(&fx.host, &request);
+    let check = before.checks.iter().find(|x| x.name == "registration:claude_code").unwrap();
+    assert_eq!(check.status, CheckStatus::Warn, "{check:?}");
+    assert!(check.message.contains("--automation-write-root"), "{check:?}");
+
+    let p = plan(&fx.host, &req(&fx, &["claude_code"])).unwrap();
+    let action = p.actions.iter().find(|a| a.client == "claude_code").unwrap();
+    assert_eq!(action.action, ActionKind::Invalid, "{action:?}");
+    assert!(action.reason.as_deref().unwrap_or_default().contains("--automation-write-root"), "{action:?}");
+    assert_ne!(apply(&p).status, "configured");
+    assert_eq!(read(&c.config), before_text, "a blocked refresh writes nothing");
+}
+
+/// An absolute root that isn't an existing folder blocks the refresh even when a retained path is
+/// relative, since the server refuses that root whatever the client's working folder is.
+#[test]
+fn a_missing_absolute_root_blocks_despite_a_relative_inbox() {
+    let fx = fixture();
+    let c = clients(&fx.host).into_iter().find(|c| c.id == "claude_code").unwrap();
+    let old: Vec<String> = vec![
+        fx.cli.display().to_string(),
+        "mcp".into(),
+        "--automation-read-root".into(),
+        fx.host.home.display().to_string(),
+        "--automation-write-root".into(),
+        fx.host.home.join("no-such-folder").display().to_string(),
+        "--inbox".into(),
+        "relative-inbox".into(),
+    ];
+    let text = std::fs::read_to_string(&c.config).unwrap_or_default();
+    std::fs::write(&c.config, config::set_entry(&c, &text, &c.desired_entry(&old)).unwrap()).unwrap();
+    let before_text = read(&c.config);
+
+    let p = plan(&fx.host, &req(&fx, &["claude_code"])).unwrap();
+    let action = p.actions.iter().find(|a| a.client == "claude_code").unwrap();
+    assert_eq!(action.action, ActionKind::Invalid, "{action:?}");
+    assert!(action.reason.as_deref().unwrap_or_default().contains("not an existing folder"), "{action:?}");
+    assert_eq!(read(&c.config), before_text, "a blocked refresh writes nothing");
+}
+
+/// A rootless entry with a `--inbox` outside the home folder: a refresh would give it home roots that
+/// don't contain the inbox, so the plan is blocked and nothing is written. Doctor says why.
+#[test]
+fn a_retained_inbox_outside_the_roots_blocks_the_refresh() {
+    let fx = fixture();
+    let elsewhere = tempfile::tempdir().unwrap();
+    let inbox = elsewhere.path().join("inbox").display().to_string();
+    let c = clients(&fx.host).into_iter().find(|c| c.id == "claude_code").unwrap();
+    let old: Vec<String> = vec![fx.cli.display().to_string(), "mcp".into(), "--inbox".into(), inbox.clone()];
+    let text = std::fs::read_to_string(&c.config).unwrap_or_default();
+    std::fs::write(&c.config, config::set_entry(&c, &text, &c.desired_entry(&old)).unwrap()).unwrap();
+    let before_text = read(&c.config);
+
+    let p = plan(&fx.host, &req(&fx, &["claude_code"])).unwrap();
+    let action = p.actions.iter().find(|a| a.client == "claude_code").unwrap();
+    assert_eq!(action.action, ActionKind::Invalid, "{action:?}");
+    assert!(action.reason.as_deref().unwrap_or_default().contains("--inbox"), "{action:?}");
+    assert_ne!(apply(&p).status, "configured");
+    assert_eq!(read(&c.config), before_text, "a blocked refresh writes nothing");
+
+    let rep = doctor(
+        &fx.host,
+        &DoctorRequest { cli_path: Some(fx.cli.clone()), clients: vec!["claude_code".into()], self_test: false, engines: false, ..Default::default() },
+    );
+    let check = rep.checks.iter().find(|x| x.name == "registration:claude_code").unwrap();
+    assert_eq!(check.status, CheckStatus::Warn, "{check:?}");
+    assert!(check.message.contains("--automation-read-root"), "{check:?}");
+}
+
 /// When the CLI has moved, setup changes the program in our entry and nothing else a person has
 /// there, as they wrote it: losing `env` can turn restricted mode off.
 #[test]
 fn setup_keeps_the_settings_a_person_added_to_our_entry() {
+    // The roots are relative: they are kept as written, and only absolute roots must be existing folders.
     let claude = r#"{"mcpServers": {"craft-anything": {
   "command": "/old/craft-anything-cli", // moved
-  "args": ["mcp"],
+  "args": ["mcp", "--automation-read-root", ".", "--automation-write-root", "."],
   "env": {"CRAFT_ANYTHING_MCP_RESTRICTED": "1"} /* mine */
 }}}
 "#;
-    let grok = "[mcp_servers.craft-anything]\ncommand = \"/old/craft-anything-cli\" # moved\nargs = [\"mcp\"]\nstartup_timeout_sec = 30\n\n[mcp_servers.craft-anything.env] # mine\nCRAFT_ANYTHING_MCP_RESTRICTED = \"1\"\n";
-    let hermes = "mcp_servers:\n  craft-anything: # ours\n    command: /old/craft-anything-cli # moved\n    args:\n    - mcp\n    resources: no\n    env: # mine\n      CRAFT_ANYTHING_MCP_RESTRICTED: '1'\n    enabled: true\n  other:\n    command: other-server\n";
+    let grok = "[mcp_servers.craft-anything]\ncommand = \"/old/craft-anything-cli\" # moved\nargs = [\"mcp\", \"--automation-read-root\", \".\", \"--automation-write-root\", \".\"]\nstartup_timeout_sec = 30\n\n[mcp_servers.craft-anything.env] # mine\nCRAFT_ANYTHING_MCP_RESTRICTED = \"1\"\n";
+    let hermes = "mcp_servers:\n  craft-anything: # ours\n    command: /old/craft-anything-cli # moved\n    args:\n    - mcp\n    - --automation-read-root\n    - .\n    - --automation-write-root\n    - .\n    resources: no\n    env: # mine\n      CRAFT_ANYTHING_MCP_RESTRICTED: '1'\n    enabled: true\n  other:\n    command: other-server\n";
     let ids = ["claude_code", "grok_build", "hermes"];
     for eol in ["\n", "\r\n"] {
         let fx = fixture();
@@ -441,4 +532,75 @@ fn repeated_client_ids_are_applied_once() {
     assert_eq!(report.results.len(), 2);
     assert!(report.results.iter().all(|r| r.outcome == Outcome::Configured));
     assert_eq!(apply(&crate::plan::plan(&fx.host, &request).unwrap()).status, "unchanged");
+}
+
+// Automation roots in the registration (rule 18).
+
+#[test]
+fn the_registration_names_the_home_folder_as_both_roots() {
+    assert_eq!(mcp_args(Path::new("/home/someone")), ["mcp", "--automation-read-root", "/home/someone", "--automation-write-root", "/home/someone"]);
+    assert_eq!(
+        mcp_command("/b/craft-anything-cli".into(), Path::new("/home/someone")),
+        ["/b/craft-anything-cli", "mcp", "--automation-read-root", "/home/someone", "--automation-write-root", "/home/someone"]
+    );
+}
+
+/// The roots the person set stay as they are, and setup doesn't add the home folder to them.
+#[test]
+fn a_refresh_keeps_the_persons_roots_and_does_not_widen_them() {
+    let existing = serde_json::json!({"command": "/old/craft-anything-cli", "args": [
+        "mcp", "--automation-read-root", "/mine/a", "--automation-read-root", "/mine/b", "--automation-write-root", "/mine/w", "--restricted"
+    ]});
+    let kept = clients::command_keeping_args(&mcp_command("/new/cli".into(), Path::new("/home/someone")), &existing);
+    assert_eq!(
+        kept,
+        ["/new/cli", "mcp", "--automation-read-root", "/mine/a", "--automation-read-root", "/mine/b", "--automation-write-root", "/mine/w", "--restricted"]
+    );
+}
+
+#[test]
+fn a_refresh_gives_a_rootless_entry_the_home_roots_and_keeps_its_other_arguments() {
+    let existing = serde_json::json!({"command": "/old/craft-anything-cli", "args": ["mcp", "--all-tools"]});
+    let kept = clients::command_keeping_args(&mcp_command("/new/cli".into(), Path::new("/home/someone")), &existing);
+    assert_eq!(kept, ["/new/cli", "mcp", "--automation-read-root", "/home/someone", "--automation-write-root", "/home/someone", "--all-tools"]);
+}
+
+/// A command with arguments of its own is registered as it is, whatever the entry held.
+#[test]
+fn a_command_with_its_own_arguments_is_used_as_it_is() {
+    let existing = serde_json::json!({"command": "/old/craft-anything-cli", "args": ["mcp", "--automation-read-root", "/mine"]});
+    let command: Vec<String> = ["/new/cli", "mcp", "--restricted"].map(String::from).into();
+    assert_eq!(clients::command_keeping_args(&command, &existing), command);
+}
+
+/// Doctor reads a registration from before roots were required as out of date, and setup fixes it;
+/// one with the person's own roots reads as current.
+#[test]
+fn doctor_flags_a_rootless_registration_and_accepts_the_persons_roots() {
+    let fx = fixture();
+    let claude = clients(&fx.host).into_iter().find(|c| c.id == "claude_code").unwrap();
+    let check = |fx: &Fx| {
+        let rep = doctor(
+            &fx.host,
+            &DoctorRequest { cli_path: Some(fx.cli.clone()), clients: vec!["claude_code".into()], self_test: false, engines: false, ..Default::default() },
+        );
+        rep.checks.into_iter().find(|c| c.name == "registration:claude_code").unwrap().status
+    };
+    let rootless = clients::mcp_command(fx.cli.display().to_string(), Path::new("/x")).into_iter().take(2).collect::<Vec<_>>();
+    let text = read(&claude.config);
+    std::fs::write(&claude.config, config::set_entry(&claude, &text, &claude.desired_entry(&rootless)).unwrap()).unwrap();
+    assert_eq!(check(&fx), CheckStatus::Warn, "a rootless entry is out of date");
+    assert_eq!(apply(&plan(&fx.host, &req(&fx, &["claude_code"])).unwrap()).status, "configured");
+    assert_eq!(check(&fx), CheckStatus::Ok);
+
+    // The person's roots are folders that exist, since setup now refuses roots that don't.
+    let mine_folder = fx.host.home.join("mine");
+    std::fs::create_dir_all(&mine_folder).unwrap();
+    let mine_folder = mine_folder.display().to_string();
+    let mine = ["mcp".to_string(), "--automation-read-root".into(), mine_folder.clone(), "--automation-write-root".into(), mine_folder];
+    let own: Vec<String> = [vec![fx.cli.display().to_string()], mine.to_vec()].concat();
+    let text = read(&claude.config);
+    std::fs::write(&claude.config, config::set_entry(&claude, &text, &claude.desired_entry(&own)).unwrap()).unwrap();
+    assert_eq!(check(&fx), CheckStatus::Ok, "the person's roots are current, not widened to the home folder");
+    assert!(plan(&fx.host, &req(&fx, &["claude_code"])).unwrap().actions.iter().all(|a| a.action == ActionKind::AlreadyCurrent));
 }

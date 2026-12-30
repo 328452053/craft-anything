@@ -26,6 +26,38 @@ Results go to stdout; errors, warnings, progress and the log go to stderr. `mcp`
 protocol to stdout. JSON is indented; `--compact` prints it on one line (`--format jsonl` is
 always one line per item).
 
+## The MCP server (`mcp`)
+
+`craft-anything-cli mcp` serves every tool to an MCP client on stdin and stdout. It refuses to
+start (exit 2) without two options:
+
+- `--automation-read-root <DIR>`: a folder the server may read. Repeat it for each folder.
+- `--automation-write-root <DIR>`: the one folder the server may write.
+
+Both must be existing folders. Symlinks are followed to where they point, so a link that leads out
+of a root is refused and one that stays inside is allowed. The two sets are independent: a folder
+that is only a read root can't be written to, and a write root isn't read unless it is also a read
+root. A relative path is resolved against the folder the server runs in. Tools don't expand `~`;
+the shell does, when it is typed.
+
+A file path a tool call names that is outside the roots is refused before the tool runs, with
+`reason: outside_automation_root` in the error's details. This holds in restricted mode too. The
+project, the inbox and each shared target are checked when the server starts: the project, the
+inbox and the folder holding the inbox (the builder's workspace, which the `build_*` tools confine
+their paths to) must be inside both roots, and each target inside a read root. A path outside them stops the
+start with exit 2. The project and the inbox are checked before anything is created. In Clean room a
+shared target that no longer exists (its folder moved or was removed) is restored from its recorded
+metadata and needs no read root; an existing one is still checked, and Deep mode checks every target.
+
+The roots bound the file paths a call names. They don't bound a command that a tool runs with the
+person's approval, nor URLs, nor device ids.
+
+`setup` registers the server with the person's home folder as both roots; narrow them in the
+client's config by editing the entry's arguments. A build's server uses the project's folder as its
+write root (it holds the investigation and the inbox), with the folders the build reads as read
+roots. A remote build (over SSH) starts the remote `craft-anything-cli` with `.` as both roots, so
+the remote host needs a current `craft-anything-cli`.
+
 ## Strict options
 
 These are usage errors (exit 2), and the tool does not run (the one exception is a wrong-type value inside `--json`, below). The clap checks on a built-in command's

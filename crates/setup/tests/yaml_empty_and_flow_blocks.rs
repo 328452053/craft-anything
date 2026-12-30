@@ -2,7 +2,7 @@
 //! variants, one-line inline flow entries, safe refusal of multi-line flow entries under
 //! `mcp_servers`, and preservation of sibling entries next to block scalars or quoted braces.
 
-use craft_anything_setup::{ActionKind, Host, PlanRequest, apply, config, plan, uninstall, yaml};
+use craft_anything_setup::{ActionKind, Host, PlanRequest, apply, clients, config, plan, uninstall, yaml};
 use serde_json::json;
 
 /// YAML 1.2 empty flow mappings with spaces (`{ }`) and case-variant nulls (`Null`, `NULL`)
@@ -172,7 +172,12 @@ fn next_line_flow_blocks_and_child_indent_flow_tokens_are_refused() {
 
     let mut host = Host::with_home(dir.path());
     host.env.insert("HERMES_HOME".into(), hermes_dir.display().to_string());
-    let req = PlanRequest { clients: vec!["hermes".into()], all_detected: false, command: vec![cli.display().to_string(), "mcp".into()], include_skill: false };
+    let req = PlanRequest {
+        clients: vec!["hermes".into()],
+        all_detected: false,
+        command: clients::mcp_command(cli.display().to_string(), dir.path()),
+        include_skill: false,
+    };
     let p = plan(&host, &req).unwrap();
     assert!(p.blocked, "{:?}", p.actions);
     assert_eq!(std::fs::read_to_string(&cfg).unwrap(), trap_owned);
@@ -246,7 +251,7 @@ fn hermes_setup_works_with_spaced_braces_and_refuses_multiline_flow_entry() {
     host.env.insert("HERMES_HOME".into(), hermes_dir.display().to_string());
     let cli = dir.path().join("craft-anything-cli");
     std::fs::write(&cli, "").unwrap();
-    let cmd = vec![cli.display().to_string(), "mcp".into()];
+    let cmd = clients::mcp_command(cli.display().to_string(), dir.path());
 
     let req = PlanRequest { clients: vec!["hermes".into()], all_detected: false, command: cmd, include_skill: false };
     let p = plan(&host, &req).unwrap();

@@ -1,6 +1,6 @@
 //! Plan what setup would change, apply it transactionally, and uninstall what we own.
 
-use crate::clients::{Client, Format, Host, SERVER_NAME, clients, command_keeping_args, is_owned_entry};
+use crate::clients::{Client, Format, Host, SERVER_NAME, clients, command_keeping_args, command_start_problem, is_owned_entry};
 use crate::config;
 use crate::skill;
 use craft_anything_evidence::{ErrorCode, ToolError};
@@ -85,13 +85,20 @@ pub fn backup_path(p: &Path) -> PathBuf {
     skill::backup_path(p)
 }
 
-/// The default registration: this machine's `craft-anything-cli` plus `mcp`.
+/// The default registration: this machine's `craft-anything-cli` plus `mcp` with the person's home
+/// folder as both automation roots (see [`crate::clients::mcp_command`]).
 pub fn default_command() -> Result<Vec<String>, ToolError> {
+    default_command_for(&Host::current().home)
+}
+
+/// [`default_command`] for a host whose home is `home`, so a caller configuring another home
+/// registers roots in that home, not this process's.
+pub fn default_command_for(home: &Path) -> Result<Vec<String>, ToolError> {
     let p = craft_anything_platform::self_cli_path().ok_or_else(|| {
         ToolError::new(ErrorCode::EngineMissing, "Couldn't find craft-anything-cli.")
             .with_remediation("Install Craft Anything (the CLI ships next to the app), or pass its path explicitly.")
     })?;
-    Ok(vec![p.display().to_string(), "mcp".into()])
+    Ok(crate::clients::mcp_command(p.display().to_string(), home))
 }
 
 /// Why reading a client config file failed before syntax parsing.
@@ -195,10 +202,22 @@ pub fn inspect_client(c: &Client, command: &[String]) -> Action {
             return a;
         }
     };
-    let desired = match &existing {
-        Some(e) => c.desired_entry(&command_keeping_args(command, e)),
-        None => c.desired_entry(command),
+    let final_command = match &existing {
+        Some(e) => command_keeping_args(command, e),
+        None => command.to_vec(),
     };
+    // A registration that would not start is not written: the client is blocked, and the roots are
+    // not widened to make it start.
+    if let Some(problem) = command_start_problem(&final_command) {
+        a.action = ActionKind::Invalid;
+        a.reason = Some(format!("Can't register Craft Anything for {}: {problem}.", c.display));
+        a.remediation = Some(format!(
+            "Edit the craft-anything entry in {} so its roots contain the retained paths, or choose roots that contain them, then run setup again.",
+            c.config.display()
+        ));
+        return a;
+    }
+    let desired = c.desired_entry(&final_command);
     if existing.as_ref().is_some_and(|e| c.entry_is_current(e, &desired)) && !config::is_disabled(c, &base) {
         a.old_text = text;
         return a;

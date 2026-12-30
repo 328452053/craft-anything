@@ -178,7 +178,7 @@ whole rebuild without the app:
 
 ```sh
 craft-anything-cli commands                                   # every tool, by toolset
-craft-anything-cli mcp                                        # serve them to any MCP client
+craft-anything-cli mcp --automation-read-root ~/Projects --automation-write-root ~/Projects  # serve them to any MCP client
 craft-anything-cli rebuild https://example.com "Recreate this website"
 ```
 

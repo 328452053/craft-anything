@@ -26,7 +26,12 @@ fn qoder_config_dir_override_moves_skills_with_settings() {
     assert_eq!(qoder.config, custom_qoder.join("settings.json"));
     assert_eq!(qoder.skills_dir, custom_qoder.join("skills"));
 
-    let req = PlanRequest { clients: vec!["qoder".into()], all_detected: false, command: vec![cli.display().to_string(), "mcp".into()], include_skill: true };
+    let req = PlanRequest {
+        clients: vec!["qoder".into()],
+        all_detected: false,
+        command: clients::mcp_command(cli.display().to_string(), &home),
+        include_skill: true,
+    };
     let p = plan(&host, &req).expect("plan qoder");
     assert!(!p.blocked, "{:?}", p.actions);
     assert_eq!(p.skills.len(), 1);
