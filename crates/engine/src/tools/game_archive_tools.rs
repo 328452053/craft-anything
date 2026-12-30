@@ -1422,11 +1422,21 @@ pub(super) fn new_output(raw: &str) -> Result<PathBuf, ToolError> {
 /// Publish a new output file: never replacing one, so a file that appears after [`new_output`] looked
 /// is kept. The error says that nothing was overwritten, since these exports have no overwrite option.
 pub(super) fn publish_new(out: &Path, bytes: &[u8]) -> Result<(), ToolError> {
-    crate::project::write_new_atomic(out, bytes).map_err(|e| {
+    crate::project::write_new_atomic(out, bytes).map_err(|mut e| {
         if std::fs::symlink_metadata(out).is_ok() {
             ToolError::invalid(format!("{} already exists, so nothing was overwritten.", out.display()))
                 .with_remediation("Pick a new file name; the export wrote nothing over the existing file.")
         } else {
+            // The shared writer's advice can offer overwrite=true, which these exports do not take:
+            // keep the hard-link guidance, drop the option that isn't there.
+            if e.remediation.as_deref().is_some_and(|r| r.contains("overwrite")) {
+                e.remediation = Some(
+                    "If this folder is on a filesystem without hard links (a FAT or exFAT volume, for example), \
+                     a save that must not replace an existing file cannot be committed there. Pick a folder on a \
+                     filesystem that supports hard links."
+                        .into(),
+                );
+            }
             e
         }
     })

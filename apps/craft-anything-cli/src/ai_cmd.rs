@@ -663,10 +663,10 @@ fn reached_detail(config: &BackendConfig, ms: u64) -> String {
     let remote = config.ssh_host.as_deref().filter(|h| !h.trim().is_empty());
     match (&config.kind, remote) {
         (BackendKind::AgentCli, None) => format!(
-            "{name}: its program was found on this computer in {ms} ms. Sign-in and readiness were not checked; `craft-anything-cli ai test {name}` checks more."
+            "{name}: its program was found on this computer in {ms} ms. Sign-in and readiness were not checked; `craft-anything-cli ai test {name:?}` checks more."
         ),
         (BackendKind::AgentCli | BackendKind::OpenaiCompatible, Some(host)) => format!(
-            "{name}: the SSH connection to {host} succeeded in {ms} ms. The agent or service on that computer was not checked; `craft-anything-cli ai test {name}` checks more."
+            "{name}: the SSH connection to {host} succeeded in {ms} ms. The agent or service on that computer was not checked; `craft-anything-cli ai test {name:?}` checks more."
         ),
         _ => format!("{name} answered in {ms} ms."),
     }
@@ -693,7 +693,7 @@ pub fn doctor_checks(context: &crate::Context) -> Vec<craft_anything_setup::Chec
                 Check::new(format!("ai:{name}"), CheckStatus::Ok, detail)
             }
             Err(why) => Check::new(format!("ai:{name}"), CheckStatus::Warn, format!("{name} isn't reachable: {why}"))
-                .fix(format!("Run `craft-anything-cli ai test {name}` for details.")),
+                .fix(format!("Run `craft-anything-cli ai test {name:?}` for details.")),
         })
         .collect()
 }
@@ -704,7 +704,7 @@ mod tests {
     use craft_anything_ai::{BackendConfig, BackendKind};
 
     fn config(kind: BackendKind, ssh_host: Option<&str>) -> BackendConfig {
-        BackendConfig { name: "Studio".into(), kind, model: String::new(), base_url: None, ssh_host: ssh_host.map(Into::into), enabled: true }
+        BackendConfig { name: "Studio Mac".into(), kind, model: String::new(), base_url: None, ssh_host: ssh_host.map(Into::into), enabled: true }
     }
 
     /// A coding agent's probe is only a lookup (or an SSH connection), so its success must not read as
@@ -712,7 +712,7 @@ mod tests {
     #[test]
     fn a_coding_agent_probe_does_not_claim_the_agent_works() {
         let local = reached_detail(&config(BackendKind::AgentCli, None), 3);
-        assert!(local.contains("not checked"), "{local}");
+        assert!(local.contains("not checked") && local.contains(r#"ai test "Studio Mac""#), "{local}");
         let remote = reached_detail(&config(BackendKind::AgentCli, Some("studio-mac")), 3);
         assert!(remote.contains("SSH") && remote.contains("not checked"), "{remote}");
         assert!(!local.contains("answered") && !remote.contains("answered"), "{local} / {remote}");
