@@ -728,17 +728,15 @@ mod tests {
         assert_eq!(names_in(dir.path()), vec!["report.md".to_string()], "the temporary file is removed");
     }
 
+    #[cfg(unix)]
     #[test]
     fn a_no_replace_write_refuses_a_dangling_symlink_and_leaves_it_alone() {
         let dir = tempfile::tempdir().unwrap();
         let dest = dir.path().join("link.md");
-        #[cfg(unix)]
-        {
-            std::os::unix::fs::symlink(dir.path().join("missing-target.md"), &dest).unwrap();
-            assert!(write_new_atomic(&dest, b"x").is_err());
-            assert!(std::fs::symlink_metadata(&dest).unwrap().file_type().is_symlink(), "the link itself is kept");
-            assert_eq!(names_in(dir.path()), vec!["link.md".to_string()]);
-        }
+        std::os::unix::fs::symlink(dir.path().join("missing-target.md"), &dest).unwrap();
+        assert!(write_new_atomic(&dest, b"x").is_err());
+        assert!(std::fs::symlink_metadata(&dest).unwrap().file_type().is_symlink(), "the link itself is kept");
+        assert_eq!(names_in(dir.path()), vec!["link.md".to_string()]);
     }
 
     #[test]
@@ -753,31 +751,29 @@ mod tests {
     /// While an atomic file is being written its contents are private, even when it will replace
     /// a private file; at commit it takes the replaced file's permissions, and a new file takes
     /// the default permissions of its folder.
+    #[cfg(unix)]
     #[test]
     fn an_atomic_file_is_private_while_written_and_takes_its_final_permissions_at_commit() {
+        use std::os::unix::fs::PermissionsExt as _;
         let dir = tempfile::tempdir().unwrap();
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt as _;
-            let mode = |path: &Path| std::fs::metadata(path).unwrap().permissions().mode() & 0o777;
-            let dest = dir.path().join("bundle.json");
-            std::fs::write(&dest, b"old").unwrap();
-            std::fs::set_permissions(&dest, std::fs::Permissions::from_mode(0o600)).unwrap();
-            let mut file = AtomicFile::create(&dest).unwrap();
-            assert_eq!(mode(&file.tmp), 0o600, "the temporary file is private from its first open, before anything is written");
-            assert_eq!(names_in(dir.path()).len(), 2, "only the destination and the temporary file are there; the empty probe is gone");
-            std::io::Write::write_all(&mut file, b"secret").unwrap();
-            assert_eq!(mode(&file.tmp), 0o600, "the contents are private while they are written");
-            file.commit(true).unwrap();
-            assert_eq!(mode(&dest), 0o600, "the replaced file's permissions are kept");
-            assert_eq!(std::fs::read(&dest).unwrap(), b"secret");
+        let mode = |path: &Path| std::fs::metadata(path).unwrap().permissions().mode() & 0o777;
+        let dest = dir.path().join("bundle.json");
+        std::fs::write(&dest, b"old").unwrap();
+        std::fs::set_permissions(&dest, std::fs::Permissions::from_mode(0o600)).unwrap();
+        let mut file = AtomicFile::create(&dest).unwrap();
+        assert_eq!(mode(&file.tmp), 0o600, "the temporary file is private from its first open, before anything is written");
+        assert_eq!(names_in(dir.path()).len(), 2, "only the destination and the temporary file are there; the empty probe is gone");
+        std::io::Write::write_all(&mut file, b"secret").unwrap();
+        assert_eq!(mode(&file.tmp), 0o600, "the contents are private while they are written");
+        file.commit(true).unwrap();
+        assert_eq!(mode(&dest), 0o600, "the replaced file's permissions are kept");
+        assert_eq!(std::fs::read(&dest).unwrap(), b"secret");
 
-            let plain = dir.path().join("plain.txt");
-            std::fs::write(&plain, b"x").unwrap();
-            let fresh = dir.path().join("fresh.txt");
-            write_new_atomic(&fresh, b"hi").unwrap();
-            assert_eq!(mode(&fresh), mode(&plain), "a new file gets the default permissions");
-        }
+        let plain = dir.path().join("plain.txt");
+        std::fs::write(&plain, b"x").unwrap();
+        let fresh = dir.path().join("fresh.txt");
+        write_new_atomic(&fresh, b"hi").unwrap();
+        assert_eq!(mode(&fresh), mode(&plain), "a new file gets the default permissions");
     }
 
     /// The plain atomic write carries its contents in a private temporary file too, so its final
