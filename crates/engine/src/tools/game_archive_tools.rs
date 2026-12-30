@@ -955,7 +955,7 @@ fn game_unity_asset_export(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOutpu
     };
     let rgba = unity_texture::decode(t.format, t.width, t.height, &pixels).map_err(|e| format_err(e, "a Unity texture's pixels"))?;
     let png = encode_png(&Image { width: t.width, height: t.height, rgba })?;
-    crate::project::write_atomic(&out, &png)?;
+    publish_new(&out, &png)?;
     let sha256 = craft_anything_evidence::sha256_hex(&png);
     let result = json!({
         "path_id": p.path_id,
@@ -1051,7 +1051,7 @@ fn unity_sound_export(
         return Err(ToolError::invalid(format!("{} already exists", out.display())).with_remediation("Pick a new file name; nothing is overwritten."));
     }
     let file = wav.unwrap_or(stored);
-    crate::project::write_atomic(&out, &file)?;
+    publish_new(&out, &file)?;
     let result = json!({
         "path_id": p.path_id,
         "name": clip.name,
@@ -1241,7 +1241,7 @@ fn game_unreal_texture_export(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOu
     })?;
     let rgba = pixels::decode(layout, mip.width, mip.height, &bytes).map_err(|e| format_err(e, "an Unreal texture's pixels"))?;
     let png = encode_png(&Image { width: mip.width, height: mip.height, rgba })?;
-    crate::project::write_atomic(&out, &png)?;
+    publish_new(&out, &png)?;
     let mut lims = Vec::new();
     if (mip.width, mip.height) != (texture.width, texture.height) {
         lims.push(Limitation::new(
@@ -1417,6 +1417,29 @@ pub(super) fn new_output(raw: &str) -> Result<PathBuf, ToolError> {
     let dir = out.parent().ok_or_else(|| ToolError::invalid(format!("{} has no folder", out.display())))?;
     std::fs::create_dir_all(dir).map_err(|e| ToolError::io(dir.display(), e))?;
     Ok(out)
+}
+
+/// Publish a new output file: never replacing one, so a file that appears after [`new_output`] looked
+/// is kept. The error says that nothing was overwritten, since these exports have no overwrite option.
+pub(super) fn publish_new(out: &Path, bytes: &[u8]) -> Result<(), ToolError> {
+    crate::project::write_new_atomic(out, bytes).map_err(|mut e| {
+        if std::fs::symlink_metadata(out).is_ok() {
+            ToolError::invalid(format!("{} already exists, so nothing was overwritten.", out.display()))
+                .with_remediation("Pick a new file name; the export wrote nothing over the existing file.")
+        } else {
+            // The shared writer's advice can offer overwrite=true, which these exports do not take:
+            // keep the hard-link guidance, drop the option that isn't there.
+            if e.remediation.as_deref().is_some_and(|r| r.contains("overwrite")) {
+                e.remediation = Some(
+                    "If this folder is on a filesystem without hard links (a FAT or exFAT volume, for example), \
+                     a save that must not replace an existing file cannot be committed there. Pick a folder on a \
+                     filesystem that supports hard links."
+                        .into(),
+                );
+            }
+            e
+        }
+    })
 }
 
 /// The parts of `rel` (a pak path, `/`-separated), or None when a part could climb out or name a drive.
@@ -1846,6 +1869,21 @@ fn extract_folder(ctx: &mut Ctx<'_>, p: ExtractParams) -> Result<ToolOutput, Too
 mod tests {
     use crate::{CallOptions, Caller, Engine};
     use serde_json::json;
+
+    /// A destination that appears after the early check is kept, and the error says nothing was overwritten.
+    /// The publication helper is the seam: the export has no hook to make a file appear mid-run.
+    #[test]
+    fn a_new_output_that_appears_late_is_kept() {
+        let dir = tempfile::tempdir().unwrap();
+        let out = dir.path().join("late.png");
+        std::fs::write(&out, b"appeared after the check").unwrap();
+        let err = super::publish_new(&out, b"the export").unwrap_err();
+        assert!(err.message.contains("nothing was overwritten"), "{}", err.message);
+        assert_eq!(std::fs::read(&out).unwrap(), b"appeared after the check");
+        let fresh = dir.path().join("fresh.png");
+        super::publish_new(&fresh, b"the export").unwrap();
+        assert_eq!(std::fs::read(&fresh).unwrap(), b"the export");
+    }
 
     fn pak() -> Vec<u8> {
         craft_anything_testkit::games::unreal_pak(&[

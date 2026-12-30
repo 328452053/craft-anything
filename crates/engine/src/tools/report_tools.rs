@@ -61,7 +61,7 @@ pub struct SaveParams {
     pub overwrite: bool,
 }
 
-/// Refuse a report destination that would replace something the engine must keep: a file that is
+/// Refuse a destination that would replace something the engine must keep: a file that is
 /// open as a target, or an existing file in the open project folder (its manifest, annotations,
 /// unknowns, evidence). Any other existing file is replaced only with `overwrite`. Refusals happen
 /// before anything is written. Says whether the destination lies in the open project folder, so
@@ -69,7 +69,7 @@ pub struct SaveParams {
 pub(crate) fn check_destination(session: &Session, path: &Path, overwrite: bool) -> Result<bool, ToolError> {
     for open in session.targets() {
         if same_file(path, &open.target.path) {
-            return Err(ToolError::invalid(format!("{} is the open target {}, so a report can't replace it.", path.display(), open.target.name))
+            return Err(ToolError::invalid(format!("{} is the open target {}, so it can't be replaced.", path.display(), open.target.name))
                 .with_remediation("Choose another file name."));
         }
     }
@@ -78,7 +78,7 @@ pub(crate) fn check_destination(session: &Session, path: &Path, overwrite: bool)
     let exists = std::fs::symlink_metadata(path).is_ok();
     let inside_project = session.project_root().is_some_and(|root| entry_location(path).starts_with(resolved_location(&root)));
     if exists && inside_project {
-        return Err(ToolError::invalid(format!("{} is a record in the open project folder, so a report can't replace it.", path.display()))
+        return Err(ToolError::invalid(format!("{} is a record in the open project folder, so it can't be replaced.", path.display()))
             .with_remediation("Choose a file name outside the project folder."));
     }
     if exists && !overwrite {

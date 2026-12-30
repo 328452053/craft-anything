@@ -367,6 +367,7 @@ pub const BUNDLE_FORMAT: &str = "craft-anything-evidence-bundle";
 pub struct ExportParams {
     /// Absolute path of the bundle file to write.
     pub path: String,
+    /// Replace the file when it already exists (default false). Never replaces an open target or a file in the project folder.
     #[serde(default)]
     pub overwrite: bool,
 }
@@ -377,11 +378,9 @@ fn core_evidence_export(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOutput, 
     if !path.is_absolute() {
         return Err(ToolError::invalid("path must be absolute"));
     }
-    // A dangling symbolic link is an entry too: it counts as existing.
-    if !p.overwrite && std::fs::symlink_metadata(&path).is_ok() {
-        return Err(ToolError::invalid(format!("{} already exists, and was not replaced.", path.display()))
-            .with_remediation("Pass overwrite=true or pick another name."));
-    }
+    // The same destination rules as a saved report: an open target and an existing record of the open
+    // project are never replaced, even with overwrite. Refused before anything is written.
+    let inside_project = super::report_tools::check_destination(ctx.session, &path, p.overwrite)?;
     // Which records there are is settled first, from the store's listing: a store that can't be listed
     // stops the export here, before anything is written. Each record is then read and written on its own,
     // so the most that is held in memory is one record.
@@ -401,7 +400,8 @@ fn core_evidence_export(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOutput, 
     }
     let limited = out.into_inner().map_err(|e| ToolError::io(path.display(), e.into_error()))?;
     let bytes = limited.written();
-    limited.into_inner().commit(p.overwrite)?;
+    // Replaces only what the checks above allow, as write_report does: never a file inside the project.
+    limited.into_inner().commit(p.overwrite && !inside_project)?;
     Ok(ToolOutput::Value(json!({
         "path": path,
         "bytes": bytes,
@@ -978,6 +978,39 @@ mod tests {
         let exported: Vec<&str> = bundle["records"].as_array().unwrap().iter().filter_map(|r| r["id"].as_str()).collect();
         assert_eq!(exported.len(), 3);
         assert!(ids.iter().all(|id| exported.contains(&id.as_str())), "every stored record is in the bundle");
+    }
+
+    /// An export follows the report's destination rules: an open target and a record of the open project
+    /// are refused even with overwrite, and only an unrelated file is replaced, and only with overwrite.
+    #[test]
+    fn evidence_export_never_replaces_a_protected_destination() {
+        use crate::target::Target;
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("p.cany");
+        let mut s = crate::testing::session();
+        s.open_project(Project::create(&root, "p", Purpose::Education).unwrap()).unwrap();
+        let e = Engine::new(s);
+        let export = |path: &std::path::Path, overwrite: bool| {
+            e.call("core_evidence_export", json!({"path": path, "overwrite": overwrite}), CallOptions::new(Caller::Cli))
+        };
+
+        let target = dir.path().join("sample.bin");
+        std::fs::write(&target, b"the open target").unwrap();
+        e.session().add_target(Target::from_bytes(target.clone(), "sample.bin".into(), b"the open target".to_vec()));
+        assert!(export(&target, true).is_err(), "the open target is refused even with overwrite");
+        assert_eq!(std::fs::read(&target).unwrap(), b"the open target");
+
+        let record = root.join("notes.json");
+        std::fs::write(&record, b"the project's own record").unwrap();
+        assert!(export(&record, true).is_err(), "a project record is refused even with overwrite");
+        assert_eq!(std::fs::read(&record).unwrap(), b"the project's own record");
+
+        let other = dir.path().join("older-export.json");
+        std::fs::write(&other, b"an older export").unwrap();
+        assert!(export(&other, false).is_err(), "without overwrite an existing file is kept");
+        assert_eq!(std::fs::read(&other).unwrap(), b"an older export");
+        export(&other, true).unwrap();
+        assert_ne!(std::fs::read(&other).unwrap(), b"an older export", "an unrelated file is replaced when overwrite is given");
     }
 
     #[test]
