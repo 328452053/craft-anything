@@ -300,11 +300,7 @@ impl Walk<'_> {
                         self.recorded_value(child, &child_pointer, depth + 1, operation)?;
                         continue;
                     }
-                    if record.is_some() && key == "links" {
-                        self.expand_refs(child, &child_pointer, depth + 1, None)?;
-                        continue;
-                    }
-                    if is_evidence_ref_key(key) {
+                    if (record.is_some() && key == "links") || is_evidence_ref_key(key) {
                         self.expand_refs(child, &child_pointer, depth + 1, None)?;
                         continue;
                     }
@@ -437,9 +433,7 @@ impl Walk<'_> {
                         && key == "params"
                     {
                         self.recorded_value(child, &child_pointer, depth + 1, inner)?;
-                    } else if record.is_some() && key == "links" {
-                        self.expand_refs(child, &child_pointer, depth + 1, Some(operation))?;
-                    } else if is_evidence_ref_key(key) {
+                    } else if (record.is_some() && key == "links") || is_evidence_ref_key(key) {
                         self.expand_refs(child, &child_pointer, depth + 1, Some(operation))?;
                     } else if is_path_key(key) {
                         self.recorded_path(key, child, &child_pointer, depth + 1, operation)?;
@@ -632,7 +626,7 @@ fn is_evidence_ref_key(key: &str) -> bool {
 
 /// The operation that recorded `map`, when it is an inline evidence record (the full record
 /// shape, id included), so its `params` and `links` can be walked as recorded evidence.
-fn evidence_record<'m>(map: &'m Map<String, Value>) -> Option<&'m str> {
+fn evidence_record(map: &Map<String, Value>) -> Option<&str> {
     let id = map.get("id").and_then(Value::as_str)?;
     if !is_evidence_id(id) || !map.contains_key("params") || !map.contains_key("result") || !map.contains_key("subject") {
         return None;
