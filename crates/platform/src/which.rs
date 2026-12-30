@@ -1025,7 +1025,7 @@ mod tests {
         // as the batch file it is.
         assert_eq!(launch_files(&dir.path().join("node.exe"), None), [dir.path().join("node.exe")]);
         std::fs::remove_file(&script).unwrap();
-        assert_eq!(launch_files(&shim, None), [shim.clone()], "no script: the batch file itself");
+        assert_eq!(launch_files(&shim, None), std::slice::from_ref(&shim), "no script: the batch file itself");
     }
 
     /// nvm for Windows keeps each version's `node.exe` in `v<version>` beside its own files.
