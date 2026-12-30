@@ -234,6 +234,64 @@ pub enum Prior {
     Unknown,
 }
 
+/// A saved key a request must not send, and why. The person is told which, so a held key is
+/// never reported as rejected by a service that never saw it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HeldKey {
+    /// Saved before destinations were recorded, so where it was meant to go isn't known.
+    Legacy,
+    /// Saved for another destination: another address, provider, agent or program.
+    OtherDestination,
+    /// Whether a key is saved couldn't be read (the keychain didn't answer, or the key file
+    /// can't be read), so no saved key can be sent.
+    Unreadable,
+}
+
+/// What is saved under a backend for one destination (see [`KeyStore::lookup_for`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum KeyLookup {
+    /// The key saved for this destination.
+    Usable(String),
+    /// A saved key that must not be sent to this destination.
+    Held(HeldKey),
+    /// Nothing saved.
+    Absent,
+}
+
+/// The refusal for a request whose saved key is held back: it says the key wasn't sent and what
+/// entering it again does, instead of letting the request fail as if the key were rejected.
+/// `agent`: the destination is an agent and its program, not an address.
+pub fn held_key_error(name: &str, held: HeldKey, agent: bool) -> ToolError {
+    let (message, fix) = match held {
+        HeldKey::Legacy => (
+            format!(
+                "The saved key for {name} needs re-entry for this destination: it was saved before Craft Anything recorded where a saved key belongs, so it wasn't sent."
+            ),
+            if agent {
+                "Enter the key again in Settings → AI for this backend, then try again; it will be saved for this agent and program only."
+            } else {
+                "Enter the key again in Settings → AI, then try again; it will be saved for this address only."
+            },
+        ),
+        HeldKey::OtherDestination => (
+            format!(
+                "The saved key for {name} needs re-entry for this destination: it was saved for {}, so it wasn't sent.",
+                if agent { "another agent or program" } else { "another address" }
+            ),
+            if agent {
+                "If this is the agent and program you mean, enter the key again in Settings → AI for this backend, then try again."
+            } else {
+                "If this address is the one you mean, enter the key again in Settings → AI, then try again."
+            },
+        ),
+        HeldKey::Unreadable => (
+            format!("Whether {name} has a saved key couldn't be read, so no saved key was sent."),
+            "Unlock the system keychain, or fix the key file it names, then try again. Entering the key again in Settings → AI also works once the keychain answers.",
+        ),
+    };
+    ToolError::new(ErrorCode::BadSettings, message).with_remediation(fix)
+}
+
 /// The prior record from the keychain's read and the fallback file's read. An answering keychain
 /// decides, as it does for reads, and an unanswered one is `Unknown` even when the file has an
 /// entry, since that entry may be stale. A missing keychain entry falls to the file, and only a file
@@ -385,6 +443,28 @@ impl KeyStore {
     /// sent to an address it wasn't entered for.
     pub fn get_for(&self, backend: &str, destination: &str) -> Option<String> {
         self.record(backend).filter(|s| s.destination.as_deref() == Some(destination)).map(|s| s.key).filter(|k| !k.is_empty())
+    }
+
+    /// What a request for `destination` (`None`: there is no program for a key to be bound to)
+    /// finds saved under `backend`: the key saved for that destination, a saved key held back
+    /// from it, or nothing saved. A record that couldn't be read is held back as
+    /// [`HeldKey::Unreadable`]: it may hold a key, so a request must not go out without one and
+    /// then blame the key for the refusal. There is no safe migration for a held key: nothing
+    /// recorded where a legacy key was meant to go, so only entering it again binds it.
+    pub fn lookup_for(&self, backend: &str, destination: Option<&str>) -> KeyLookup {
+        match self.prior(backend) {
+            Prior::Saved(saved) if saved.key.trim().is_empty() => KeyLookup::Absent,
+            Prior::Saved(saved) if saved.destination.as_deref() == destination && destination.is_some() => KeyLookup::Usable(saved.key),
+            Prior::Saved(saved) => KeyLookup::Held(if saved.destination.is_none() { HeldKey::Legacy } else { HeldKey::OtherDestination }),
+            Prior::Absent => KeyLookup::Absent,
+            Prior::Unknown => KeyLookup::Held(HeldKey::Unreadable),
+        }
+    }
+
+    /// The kind's environment key for a backend, when this store reads the environment and only
+    /// for the kind's own address.
+    pub fn env_key_for(&self, entry: &BackendEntry) -> Option<String> {
+        if self.use_env { crate::kind_env_key(entry.config.kind, entry.config.base_url.as_deref()) } else { None }
     }
 
     /// The key to use for a backend: the one saved for its destination, else the kind's environment

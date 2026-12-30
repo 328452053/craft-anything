@@ -5,7 +5,7 @@ use crate::output::Format;
 use crate::{Cli, Io, fail, make_engine_in, usage};
 use clap::{Args, Subcommand};
 use craft_anything_ai::raw::RawLog;
-use craft_anything_ai::{AgentEvent, AiHub, BackendConfig, BackendEntry, BackendKind, BackendOptions, Effort};
+use craft_anything_ai::{AgentEvent, AiHub, BackendConfig, BackendEntry, BackendKeyState, BackendKind, BackendOptions, Effort};
 use craft_anything_evidence::ToolError;
 use serde_json::{Value, json};
 use std::time::Duration;
@@ -322,6 +322,17 @@ fn read_key(context: &crate::Context, key_env: &Option<String>, key_stdin: bool)
     Ok(None)
 }
 
+/// A saved key's state as the CLI reports it: `needs_reentry` is a key saved before destinations
+/// were recorded, or for another address, which no request sends until it is entered again.
+fn key_state_name(state: BackendKeyState) -> &'static str {
+    match state {
+        BackendKeyState::Saved => "saved",
+        BackendKeyState::NeedsReentry => "needs_reentry",
+        BackendKeyState::Unreadable => "unreadable",
+        BackendKeyState::Absent => "absent",
+    }
+}
+
 fn parse_kind(kind: &str) -> Option<BackendKind> {
     serde_json::from_value(json!(kind)).ok()
 }
@@ -340,9 +351,11 @@ pub fn ai(io: &mut Io<'_>, cli: &Cli, c: &AiCommand, f: Format) -> i32 {
                 .into_iter()
                 .map(|b| {
                     let has_key = hub.has_key(&b.name);
+                    let key_state = hub.backend_key_state(&b.name).ok().map(key_state_name);
                     let mut v = serde_json::to_value(&b).unwrap_or(Value::Null);
                     if let Some(m) = v.as_object_mut() {
                         m.insert("key_stored".into(), json!(has_key));
+                        m.insert("key_state".into(), json!(key_state));
                     }
                     v
                 })
@@ -424,9 +437,9 @@ pub fn ai(io: &mut Io<'_>, cli: &Cli, c: &AiCommand, f: Format) -> i32 {
                     Err(e) => fail(io, &e, f),
                 };
             }
-            match hub.saved_backend_key(name) {
-                Ok(saved) => {
-                    io.emit(&json!({"name": name, "key_saved": saved}), f);
+            match hub.backend_key_state(name) {
+                Ok(state) => {
+                    io.emit(&json!({"name": name, "key_saved": state == BackendKeyState::Saved, "key_state": key_state_name(state)}), f);
                     0
                 }
                 Err(e) => fail(io, &e, f),

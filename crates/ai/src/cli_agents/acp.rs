@@ -59,9 +59,31 @@ pub fn key_auth_method(agent: &str) -> Option<&'static str> {
 /// out only for the executable it was saved for (see [`crate::keys::key_destination`]), so `None`
 /// too when that executable isn't on this computer.
 pub fn key_for(store: &crate::KeyStore, entry: &crate::BackendEntry) -> Option<String> {
-    key_auth_method(&entry.config.model)
-        .and_then(|_| crate::keys::key_destination(entry))
-        .and_then(|destination| store.get_for(&entry.config.name, &destination))
+    key_lookup(store, entry).0
+}
+
+/// [`key_for`], with why a saved key is being held back when one is: the re-entry message to
+/// show if the agent then refuses for want of a key, so that refusal is never reported as the
+/// saved key being rejected. The agent still runs, since its own sign-in may serve.
+pub fn key_lookup(store: &crate::KeyStore, entry: &crate::BackendEntry) -> (Option<String>, Option<String>) {
+    if key_auth_method(&entry.config.model).is_none() {
+        return (None, None);
+    }
+    let destination = crate::keys::key_destination(entry);
+    match store.lookup_for(&entry.config.name, destination.as_deref()) {
+        crate::keys::KeyLookup::Usable(key) => (Some(key), None),
+        crate::keys::KeyLookup::Held(held) => {
+            let err = crate::keys::held_key_error(&entry.config.name, held, true);
+            (
+                None,
+                Some(match err.remediation {
+                    Some(fix) => format!("{} {fix}", err.message),
+                    None => err.message,
+                }),
+            )
+        }
+        crate::keys::KeyLookup::Absent => (None, None),
+    }
 }
 /// The arguments after `agent`'s ACP ones that pick `model`; none when its ACP mode isn't known
 /// to take one.
@@ -204,6 +226,9 @@ pub struct AcpCore {
     /// opens (Devin needs it; its own CLI sign-in doesn't count). `None` for every other agent,
     /// so a stored key is never sent under a method that doesn't take one.
     auth: Option<(String, String)>,
+    /// Why a saved key was held back (see [`key_lookup`]), shown instead of "add a key" when the
+    /// agent refuses for want of one.
+    key_notice: Option<String>,
     /// `agentCapabilities.loadSession` from `initialize`, kept for after `authenticate`.
     can_load: bool,
     /// The saved session a builder's turn was to continue couldn't be had, so the run starts a
@@ -245,6 +270,7 @@ impl AcpCore {
             opened_with_history: false,
             typed_mcp: false,
             auth: None,
+            key_notice: None,
             can_load: false,
             lost: false,
             thought: String::new(),
@@ -255,6 +281,12 @@ impl AcpCore {
     /// this agent takes one.
     pub fn with_auth(mut self, auth: Option<(String, String)>) -> Self {
         self.auth = auth;
+        self
+    }
+
+    /// Why a saved key was held back (see [`key_lookup`]).
+    pub fn with_key_notice(mut self, notice: Option<String>) -> Self {
+        self.key_notice = notice;
         self
     }
 
@@ -483,7 +515,10 @@ impl AcpCore {
                         || text_lower.contains("authenticat")
                         || text_lower.contains("api_key");
                     if key_auth_method(&self.agent).is_some() && auth_refusal {
-                        Some(format!("{} needs an API key for ACP sessions: add one in Settings → AI for this backend.", self.agent_name))
+                        // A held-back saved key says so: it wasn't sent, so it wasn't refused.
+                        self.key_notice
+                            .clone()
+                            .or_else(|| Some(format!("{} needs an API key for ACP sessions: add one in Settings → AI for this backend.", self.agent_name)))
                     } else {
                         Some(
                             self.sign_in_fix
@@ -759,6 +794,8 @@ pub struct AcpConversation {
     /// The backend's stored key and its `authMethods` id, for an agent that asks the host to
     /// `authenticate` (`ACP_KEY_AGENTS`: Devin).
     auth: Option<(String, String)>,
+    /// Why a saved key was held back (see [`key_lookup`]).
+    key_notice: Option<String>,
     /// The run is in Deep mode; otherwise our CLI the agent runs stays in Clean room.
     deep: bool,
 }
@@ -857,6 +894,12 @@ impl AcpConversation {
         self
     }
 
+    /// Why a saved key was held back (see [`key_lookup`]).
+    pub fn with_key_notice(mut self, notice: Option<String>) -> Self {
+        self.key_notice = notice;
+        self
+    }
+
     /// Text put before each message, as the CLI runs do (who it works for, how to use our tools).
     pub fn with_preamble(mut self, preamble: String) -> Self {
         self.preamble = preamble;
@@ -902,6 +945,7 @@ impl AcpConversation {
             access_error: None,
             session_config: Vec::new(),
             auth: None,
+            key_notice: None,
             deep: false,
         }
     }
@@ -923,7 +967,9 @@ impl AcpConversation {
         }
         let name = display_for(&self.agent);
         let resume = self.lock().as_ref().and_then(|s| s.core.session_id()).or_else(|| self.resume.clone());
-        let mut core = AcpCore::new(&self.backend, &self.agent, &name, self.cwd.clone(), self.mcp.clone(), resume).with_auth(self.auth.clone());
+        let mut core = AcpCore::new(&self.backend, &self.agent, &name, self.cwd.clone(), self.mcp.clone(), resume)
+            .with_auth(self.auth.clone())
+            .with_key_notice(self.key_notice.clone());
         core.question = self.question;
         core.sign_in_fix = self.adapter.sign_in_fix();
         core.typed_mcp = self.adapter.acp_mcp_stdio_type();
@@ -1285,6 +1331,42 @@ mod tests {
         let mut other_program = devin;
         other_program.options.command = Some("/tmp/other-program".into());
         assert!(key_for(&store, &other_program).is_none(), "a key saved for the usual program isn't handed to another");
+    }
+
+    /// A key saved before destinations were recorded is held back from the agent, with the
+    /// re-entry message ready for the agent's refusal, so the refusal never reads as the saved
+    /// key being rejected. The key is synthetic.
+    #[test]
+    fn a_held_back_agent_key_carries_the_reentry_notice() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = crate::KeyStore::file_only(dir.path().join("keys.toml"));
+        let devin = crate::BackendEntry {
+            config: crate::BackendConfig {
+                name: "Devin".into(),
+                kind: crate::BackendKind::AgentCli,
+                model: "devin".into(),
+                base_url: None,
+                ssh_host: None,
+                enabled: true,
+            },
+            options: crate::BackendOptions { command: Some(std::env::current_exe().unwrap().display().to_string()), ..Default::default() },
+        };
+        store.set("Devin", "sk-test-legacy").unwrap();
+        let (key, notice) = key_lookup(&store, &devin);
+        assert_eq!(key, None, "the legacy key isn't handed out");
+        let notice = notice.expect("the re-entry notice");
+        assert!(notice.contains("needs re-entry for this destination") && notice.contains("wasn't sent"), "{notice}");
+
+        // The agent's auth refusal then shows that notice instead of "add a key".
+        let mcp = McpCommand { command: "/opt/ca/craft-anything-cli".into(), args: vec!["mcp".into()], notes: None };
+        let mut c = AcpCore::new("Devin", "devin", "Devin", PathBuf::from("/w/project"), mcp, None).with_key_notice(Some(notice));
+        c.start();
+        c.line(r#"{"jsonrpc":"2.0","id":1,"result":{"authMethods":[{"id":"devin-browser"}]}}"#);
+        let ev = events(c.line(r#"{"jsonrpc":"2.0","id":2,"error":{"code":-32000,"message":"Login required"}}"#));
+        assert!(
+            matches!(ev.first(), Some(AgentEvent::Error { remediation: Some(r), .. }) if r.contains("needs re-entry") && !r.contains("refused the key")),
+            "{ev:?}"
+        );
     }
 
     #[test]

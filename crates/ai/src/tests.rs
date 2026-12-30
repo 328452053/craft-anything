@@ -2348,13 +2348,13 @@ fn hub_config_keys_and_test_backend() {
 fn a_saved_api_key_can_be_replaced_or_forgotten() {
     let (h, _d) = hub();
     add(&h, "OpenAI", BackendKind::Openai, "https://api.openai.com/v1", Some("sk-old"));
-    assert_eq!(h.stored_backend_keys().get("OpenAI"), Some(&true));
+    assert_eq!(h.stored_backend_keys().get("OpenAI"), Some(&BackendKeyState::Saved));
     assert!(h.saved_backend_key("OpenAI").unwrap());
     h.set_backend_key("OpenAI", " sk-new ").unwrap();
     assert_eq!(h.keys.get("OpenAI").as_deref(), Some("sk-new"));
     assert_eq!(h.key_for(&h.entry("OpenAI").unwrap(), None, true).unwrap(), "sk-new", "the replacement is the key a request uses");
     h.remove_backend_key("OpenAI").unwrap();
-    assert_eq!(h.stored_backend_keys().get("OpenAI"), Some(&false));
+    assert_eq!(h.stored_backend_keys().get("OpenAI"), Some(&BackendKeyState::Absent));
     assert!(!h.saved_backend_key("OpenAI").unwrap());
     assert!(h.backends().iter().any(|b| b.name == "OpenAI"), "the backend stays");
     assert!(h.set_backend_key("OpenAI", "   ").is_err(), "an empty key is refused");
@@ -2365,6 +2365,88 @@ fn a_saved_api_key_can_be_replaced_or_forgotten() {
     assert!(h.saved_backend_key("Agent").is_err());
     assert!(h.set_backend_key("Agent", "sk-new").is_err(), "a coding agent keeps its own sign-in");
     assert!(h.remove_backend_key("Agent").is_err());
+}
+
+/// A key saved before destinations were recorded (or for another address) is held back, and the
+/// person is told it needs entering again for this destination — before any request is sent, so
+/// the server's refusal is never reported as the key being rejected. Entering it again binds it
+/// to this address and the request then carries it. The keys are synthetic.
+#[test]
+fn a_held_back_saved_key_asks_for_reentry_instead_of_failing_as_rejected() {
+    let (h, _d) = hub_without_env();
+    let reply = chat_sse(&[json!({"model":"m1","choices":[{"delta":{"content":"ready"},"finish_reason":"stop"}]})]);
+    let (url, seen) = mock(vec![(200, "text/event-stream", reply)]);
+    let base = format!("{url}/v1");
+    h.add_backend(
+        BackendConfig { name: "Local".into(), kind: BackendKind::OpenaiCompatible, model: "m1".into(), base_url: Some(base), ssh_host: None, enabled: true },
+        None,
+    )
+    .unwrap();
+    // Saved the way a version before destination binding saved it: the bare key, no destination.
+    h.keys.set("Local", "sk-test-legacy").unwrap();
+    assert_eq!(h.backend_key_state("Local").unwrap(), BackendKeyState::NeedsReentry);
+    assert!(!h.saved_backend_key("Local").unwrap(), "not a usable saved key");
+    for e in [h.test_backend("Local").unwrap_err(), h.list_models("Local").unwrap_err(), h.build_model(&h.entry("Local").unwrap()).err().unwrap()] {
+        assert!(e.message.contains("needs re-entry for this destination"), "{e:?}");
+        assert!(e.message.contains("wasn't sent"), "{e:?}");
+        assert!(!e.message.contains("rejected"), "{e:?}");
+        assert!(e.remediation.as_deref().is_some_and(|r| r.contains("Enter the key again in Settings → AI")), "{e:?}");
+    }
+    assert!(seen.lock().unwrap().is_empty(), "no request went out without the key");
+    let reach = h.check_reachability();
+    assert!(reach[0].1.as_ref().unwrap_err().contains("needs re-entry"), "{reach:?}");
+    assert!(seen.lock().unwrap().is_empty(), "reachability didn't probe without the key either");
+
+    // Entering the same key again binds it to this address; the test then sends it.
+    h.set_backend_key("Local", "sk-test-legacy").unwrap();
+    assert_eq!(h.backend_key_state("Local").unwrap(), BackendKeyState::Saved);
+    assert_eq!(h.test_backend("Local").unwrap().reply, "ready");
+    assert_eq!(seen.lock().unwrap()[0].header("authorization"), Some("Bearer sk-test-legacy"));
+
+    // A key bound to another address is held back the same way, for an API kind too, and
+    // forgetting it leaves the plain no-key message.
+    add(&h, "Mine", BackendKind::Openai, "http://127.0.0.1:9/v1", Some("sk-test-mine"));
+    h.keys.set_for("Mine", "sk-test-mine", "openai|https://other.example/v1|").unwrap();
+    assert_eq!(h.backend_key_state("Mine").unwrap(), BackendKeyState::NeedsReentry);
+    let e = h.key_for(&h.entry("Mine").unwrap(), None, true).unwrap_err();
+    assert!(e.message.contains("saved for another address") && e.message.contains("wasn't sent"), "{e:?}");
+    h.remove_backend_key("Mine").unwrap();
+    assert_eq!(h.backend_key_state("Mine").unwrap(), BackendKeyState::Absent);
+    let e = h.key_for(&h.entry("Mine").unwrap(), None, true).unwrap_err();
+    assert!(e.message.contains("has no API key"), "{e:?}");
+}
+
+/// A change that would destroy or replace a saved key whose earlier record couldn't be read is
+/// refused before anything changes, so a later configuration-save failure can't lose a key that
+/// couldn't be put back. An unreadable key file stands in for an unanswering keychain.
+#[test]
+fn an_unreadable_prior_key_refuses_destructive_changes() {
+    let (h, d) = hub_without_env();
+    add(&h, "Mine", BackendKind::Openai, "https://api.openai.com/v1", Some("sk-test-mine"));
+    let key_file = d.path().join("ai-keys.toml");
+    let broken = "not = [valid toml";
+    std::fs::write(&key_file, broken).unwrap();
+    assert_eq!(h.backend_key_state("Mine").unwrap(), BackendKeyState::Unreadable);
+    // Replacing the backend for another address would forget the key; removing it would delete
+    // it; entering a new key would replace it. All refuse, and nothing changes.
+    let elsewhere = BackendConfig {
+        name: "Mine".into(),
+        kind: BackendKind::Openai,
+        model: "m".into(),
+        base_url: Some("https://other.example/v1".into()),
+        ssh_host: None,
+        enabled: true,
+    };
+    for e in [h.add_backend(elsewhere, None).unwrap_err(), h.remove_backend("Mine").unwrap_err(), h.set_backend_key("Mine", "sk-test-new").unwrap_err()] {
+        assert!(e.message.contains("couldn't be read") && e.message.contains("nothing was changed"), "{e:?}");
+        assert!(e.remediation.as_deref().is_some_and(|r| r.contains("try again")), "{e:?}");
+    }
+    assert_eq!(std::fs::read_to_string(&key_file).unwrap(), broken, "the key file was left alone");
+    let kept = h.config().get("Mine").unwrap().clone();
+    assert_eq!(kept.config.base_url.as_deref(), Some("https://api.openai.com/v1"), "the backend kept its address");
+    // A request with no other key says the saved key couldn't be read, not that it was rejected.
+    let e = h.key_for(&kept, None, true).unwrap_err();
+    assert!(e.message.contains("couldn't be read") && e.message.contains("no saved key was sent"), "{e:?}");
 }
 
 /// Replacing a backend under the same name without a new key forgets a stored key that was for

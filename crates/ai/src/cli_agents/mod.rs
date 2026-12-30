@@ -1011,6 +1011,9 @@ pub struct CliSpec {
     /// The backend's stored API key, for an ACP agent that asks the host to authenticate before a
     /// session opens (Devin). None for agents that sign in some other way.
     pub key: Option<String>,
+    /// Why a saved agent key is held back (see `acp::key_lookup`), shown if the agent refuses
+    /// for want of a key.
+    pub key_notice: Option<String>,
     /// Where Claude Code's session costs are kept, so a resumed turn's cost is what it added
     /// ([`claude_cost`]). None: a resumed turn has no cost.
     pub cost_totals: Option<PathBuf>,
@@ -1073,6 +1076,7 @@ impl CliSpec {
             adapters: AgentAdapters::built_in(),
             question: false,
             key: None,
+            key_notice: None,
             command_limit: craft_anything_engine::settings::BuildSettings::default().command_limit(),
             spending_cap: None,
         }
@@ -1140,6 +1144,7 @@ fn acp_for(spec: &CliSpec) -> Option<AcpConversation> {
             .with_preamble(preamble)
             .with_logs(spec.logs.clone())
             .with_auth(auth)
+            .with_key_notice(spec.key_notice.clone())
             .with_deep(spec.deep),
     )
 }

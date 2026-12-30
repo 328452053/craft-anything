@@ -280,14 +280,14 @@ pub enum Done {
     /// check that asked: a result from before a save or another check is stale.
     BackendKeys {
         request: u64,
-        keys: std::collections::BTreeMap<String, bool>,
+        keys: std::collections::BTreeMap<String, craft_anything_ai::BackendKeyState>,
     },
     /// A saved-key mutation finished: the refreshed status, the error to report (if any), and the
     /// key that was saved so a matching draft can be cleared.
     BackendKeyResult {
         request: u64,
         name: String,
-        keys: std::collections::BTreeMap<String, bool>,
+        keys: std::collections::BTreeMap<String, craft_anything_ai::BackendKeyState>,
         error: Option<String>,
         saved_key: Option<String>,
         forgot: bool,
@@ -689,10 +689,10 @@ pub struct CraftApp {
     /// Which asset providers have a key set up, by provider id (`None` until checked; the keys
     /// themselves never come into the app).
     pub asset_keys: Option<std::collections::BTreeMap<String, bool>>,
-    /// Which API backends have a key saved in the app, by backend name (`None` until checked; the
+    /// Each API backend's saved-key state in the app, by backend name (`None` until checked; the
     /// keys themselves never come into the app). `backend_keys_request` drops a result from before
     /// a save or a newer check.
-    pub backend_keys: Option<std::collections::BTreeMap<String, bool>>,
+    pub backend_keys: Option<std::collections::BTreeMap<String, craft_anything_ai::BackendKeyState>>,
     backend_keys_request: u64,
     /// The newest backends snapshot shown (`Done::Backends`): one read before it, from a job that
     /// finished later, is dropped, so a slow refresh can't put back what a save just changed.

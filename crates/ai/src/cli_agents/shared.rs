@@ -148,7 +148,7 @@ fn prepare(engine: &Engine, keys: &crate::KeyStore, entry: &BackendEntry, beginn
     spec.targets = targets;
     spec.deep = !session.clean_room();
     spec.logs = Some(crate::failure_log::dir_in(&session.config_dir()));
-    spec.key = acp::key_for(keys, entry);
+    (spec.key, spec.key_notice) = acp::key_lookup(keys, entry);
     spec.cost_totals = Some(crate::cli_agents::claude_cost::path_in(&session.config_dir()));
     Ok(spec)
 }
