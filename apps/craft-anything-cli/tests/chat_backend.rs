@@ -15,6 +15,7 @@ fn cli(args: &[&str], config: &Path, home: &Path, bin: &Path) -> Output {
         .args(args)
         .env_clear()
         .env("CRAFT_ANYTHING_CONFIG_DIR", config)
+        .env("CRAFT_ANYTHING_NO_KEYCHAIN", "1")
         .env("HOME", home)
         .env("PATH", path)
         .timeout(Duration::from_secs(60))

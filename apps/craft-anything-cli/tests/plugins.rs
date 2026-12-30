@@ -6,7 +6,13 @@ use serde_json::Value;
 use std::time::Duration;
 
 fn cli(args: &[&str], config: &std::path::Path) -> Output {
-    Process::new(env!("CARGO_BIN_EXE_craft-anything-cli")).args(args).env("CRAFT_ANYTHING_CONFIG_DIR", config).timeout(Duration::from_secs(120)).run().unwrap()
+    Process::new(env!("CARGO_BIN_EXE_craft-anything-cli"))
+        .args(args)
+        .env("CRAFT_ANYTHING_CONFIG_DIR", config)
+        .env("CRAFT_ANYTHING_NO_KEYCHAIN", "1")
+        .timeout(Duration::from_secs(120))
+        .run()
+        .unwrap()
 }
 
 #[test]

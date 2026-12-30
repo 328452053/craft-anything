@@ -7,7 +7,7 @@ use std::process::{Command, Output, Stdio};
 
 fn cli(config: &Path) -> Command {
     let mut c = Command::new(env!("CARGO_BIN_EXE_craft-anything-cli"));
-    c.env("CRAFT_ANYTHING_CONFIG_DIR", config).env_remove("CRAFT_ANYTHING_LOG");
+    c.env("CRAFT_ANYTHING_CONFIG_DIR", config).env("CRAFT_ANYTHING_NO_KEYCHAIN", "1").env_remove("CRAFT_ANYTHING_LOG");
     c
 }
 
