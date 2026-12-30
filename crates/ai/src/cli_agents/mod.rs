@@ -486,15 +486,30 @@ impl McpCommand {
     }
 }
 
+/// The remedy for a helper that is missing or broken in a release build.
+const REINSTALL: &str = "Install the latest Craft Anything again: it keeps this helper next to the app. If you built the app yourself, run `cargo build -p craft-anything-cli` too.";
+
+/// The error for a build whose app has no `craft-anything-cli` beside it. The GUI-only nightly
+/// packages don't ship the helper, so reinstalling would only bring back the same nightly.
+fn missing_helper_error(nightly: bool) -> ToolError {
+    if nightly {
+        return ToolError::new(
+            ErrorCode::EngineMissing,
+            "Building isn't available in nightly builds yet: this nightly doesn't include Craft Anything's helper program (craft-anything-cli), so the builder can't start.",
+        )
+        .with_remediation("Use a release build of Craft Anything to build. On Linux, the nightly AppImage or .deb also includes the helper.");
+    }
+    ToolError::new(ErrorCode::EngineMissing, "Craft Anything's helper program (craft-anything-cli) is missing, so the builder can't start.")
+        .with_remediation(REINSTALL)
+}
+
 /// Whether the `craft-anything-cli` a builder's tool server runs from (None: there isn't one) can
 /// start. Without it Claude Code stops at its first approval with a stack trace (#91). A check
 /// that ran out of time says nothing about the program, so the build goes ahead. Stopping the
 /// build ends the check, as `ErrorCode::Cancelled`.
 pub fn cli_can_start(cli: Option<&Path>, stop: &CancelToken) -> Result<(), ToolError> {
-    const REINSTALL: &str = "Install the latest Craft Anything again: it keeps this helper next to the app. If you built the app yourself, run `cargo build -p craft-anything-cli` too.";
     let Some(cli) = cli else {
-        return Err(ToolError::new(ErrorCode::EngineMissing, "Craft Anything's helper program (craft-anything-cli) is missing, so the builder can't start.")
-            .with_remediation(REINSTALL));
+        return Err(missing_helper_error(craft_nightly::current().is_some_and(craft_nightly::Profile::is_nightly)));
     };
     let failed = |why: String| {
         ToolError::new(ErrorCode::EngineMissing, format!("Craft Anything's helper program at {} wouldn't start: {why}", cli.display()))
@@ -4246,6 +4261,14 @@ echo '{"type":"turn.completed","usage":{"input_tokens":1,"output_tokens":1}}'
         let none = cli_can_start(None, &stop).unwrap_err();
         assert!(none.message.contains("craft-anything-cli") && none.message.contains("missing"), "{none:?}");
         assert!(none.remediation.as_deref().is_some_and(|r| r.contains("Install the latest")), "{none:?}");
+
+        let nightly = missing_helper_error(true);
+        assert_eq!(nightly.code, ErrorCode::EngineMissing);
+        assert!(nightly.message.contains("Building isn't available in nightly builds yet"), "{nightly:?}");
+        let advice = nightly.remediation.as_deref().unwrap_or_default();
+        assert!(advice.contains("release build") && advice.contains("AppImage") && advice.contains(".deb"), "{nightly:?}");
+        assert!(!advice.to_lowercase().contains("install") && !advice.to_lowercase().contains("reinstall"), "{nightly:?}");
+        assert!(!none.message.contains("nightly"), "{none:?}");
 
         let dir = tempfile::tempdir().unwrap();
         let gone = cli_can_start(Some(&dir.path().join("craft-anything-cli")), &stop).unwrap_err();

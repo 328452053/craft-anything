@@ -182,6 +182,19 @@ pub fn menu_item(ui: &mut Ui, selected: bool, text: impl Into<String>) -> Respon
     menu_item_layout(ui, selected, text.into(), false)
 }
 
+/// A row that picks one of a list's choices: a [`menu_item`] that assistive technology reads as an
+/// option of a list box, with its selected state, rather than as a button with a toggle state.
+/// Only the node changes; the row still clicks and paints as a `menu_item` does.
+pub fn list_option(ui: &mut Ui, selected: bool, text: impl Into<String>) -> Response {
+    let resp = menu_item(ui, selected, text);
+    resp.ctx.accesskit_node_builder(resp.id, |b| {
+        b.set_role(egui::accesskit::Role::ListBoxOption);
+        b.clear_toggled();
+        b.set_selected(selected);
+    });
+    resp
+}
+
 /// A dropdown row bounded to the list's width. Keep the full accessible name when its
 /// painted label needs an ellipsis (for example, a server's long model identifier).
 pub fn menu_item_truncated(ui: &mut Ui, selected: bool, text: impl Into<String>) -> Response {
