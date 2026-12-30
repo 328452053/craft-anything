@@ -1,7 +1,7 @@
 //! Taking a sound out of an Unreal game: a cooked SoundWave saved as the WAV or Ogg file the game
 //! stores, without re-encoding.
 
-use super::game_archive_tools::{UnrealExport, new_output, unpack_permission, unreal_export, with_sound_extension};
+use super::game_archive_tools::{UnrealExport, new_output, publish_new, unpack_permission, unreal_export, with_sound_extension};
 use super::native_common::{params_json, spec};
 use super::static_input::{builder, format_err};
 use crate::tool::{Ctx, Effects, Requires, ToolOutput, ToolSpec, Toolset, parse_params, schema_of};
@@ -58,7 +58,7 @@ fn game_unreal_sound_export(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOutp
     if out.exists() {
         return Err(ToolError::invalid(format!("{} already exists", out.display())).with_remediation("Pick a new file name; nothing is overwritten."));
     }
-    crate::project::write_atomic(&out, file)?;
+    publish_new(&out, file)?;
     let result = json!({
         "name": export.name,
         "class": "SoundWave",
