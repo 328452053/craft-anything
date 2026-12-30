@@ -9,12 +9,14 @@ use craft_anything_evidence::{
     Authority, Confidence, Coverage, Environment, ErrorCode, Evidence, EvidenceBuilder, Limitation, Location, Subject, ToolError, sha256_hex,
 };
 use craft_anything_formats::{asar, zip};
+use craft_anything_platform::confined::{ConfinedRefusal, is_link, read_confined};
+use craft_anything_platform::fs::{create_new_within_staged, real_folder};
 use schemars::JsonSchema;
 use serde::Deserialize;
 use serde_json::{Value, json};
 use std::collections::HashMap;
-use std::io::{Read as _, Write as _};
-use std::path::{Component, Path, PathBuf};
+use std::io::Write as _;
+use std::path::{Path, PathBuf};
 
 pub fn specs() -> Vec<ToolSpec> {
     vec![
@@ -718,30 +720,32 @@ impl PlannedPaths {
     }
 }
 
-/// Write a file under `root`, never overwriting and never leaving `root`.
+/// The folder an ASAR keeps the files it doesn't pack in: `<archive>.unpacked`, beside it. Every read of
+/// one goes through [`read_confined`], which refuses it when it or a part of the path is a link.
+pub(crate) fn companion_root(archive: &Path) -> PathBuf {
+    PathBuf::from(format!("{}.unpacked", archive.display()))
+}
+
+/// What a companion file's bytes disagree with in the archive's record of it, if anything: its size,
+/// or its SHA-256 when the record has one (other algorithms aren't checked, as for packed files).
+pub(crate) fn companion_mismatch(record: &asar::AsarEntry, bytes: &[u8]) -> Option<String> {
+    if bytes.len() as u64 != record.size {
+        return Some(format!("ASAR integrity check failed: the unpacked file is {} bytes, but the archive records {}", bytes.len(), record.size));
+    }
+    match &record.integrity {
+        Some(i) if i.algorithm.eq_ignore_ascii_case("sha256") && sha256_hex(bytes) != i.hash => Some("ASAR integrity hash does not match".into()),
+        _ => None,
+    }
+}
+
+/// Write a file under `root`, never overwriting and never leaving `root`. The bytes are staged and
+/// published whole ([`create_new_within_staged`]), so a write that fails part way leaves no partial file
+/// under the name, and a file already there is left as it was. Returns the path under `root` as given.
 pub(crate) fn write_new_file(root: &Path, rel: &[String], bytes: &[u8]) -> Result<PathBuf, String> {
-    let mut path = root.to_path_buf();
-    for c in rel {
-        if matches!(Path::new(c).components().next(), Some(Component::Normal(_))) && Path::new(c).components().count() == 1 {
-            path.push(c);
-        } else {
-            return Err(format!("unsafe path component {c:?}"));
-        }
-    }
-    if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
-        // A component that already exists as a symlink would let a write escape.
-        let mut cur = root.to_path_buf();
-        for c in rel.iter().take(rel.len().saturating_sub(1)) {
-            cur.push(c);
-            if std::fs::symlink_metadata(&cur).is_ok_and(|m| m.file_type().is_symlink()) {
-                return Err("a parent folder is a symbolic link".into());
-            }
-        }
-    }
-    let mut f = std::fs::OpenOptions::new().write(true).create_new(true).open(&path).map_err(|e| e.to_string())?;
-    f.write_all(bytes).map_err(|e| e.to_string())?;
-    Ok(path)
+    let real = real_folder(root).map_err(|e| e.message)?;
+    let parts: Vec<&str> = rel.iter().map(String::as_str).collect();
+    create_new_within_staged(&real, &parts, |f| f.write_all(bytes)).map_err(|e| e.to_string())?;
+    Ok(rel.iter().fold(root.to_path_buf(), |at, part| at.join(part)))
 }
 
 /// The evidence environment for built-in engines.
@@ -854,12 +858,18 @@ fn inventory_path_unlisted(path: &Path, limits: InvLimits, cancel: &CancelToken)
                         inv.inv.truncated = true;
                         continue;
                     }
-                    match std::fs::read(&f.abs) {
+                    // Bounded by what the budget still has, so a file that grew since the walk is not read whole.
+                    let room = limits.max_total_bytes.saturating_sub(inv.inv.hashed_bytes);
+                    match craft_anything_platform::fs::read_file_capped(&f.abs, room) {
                         Ok(b) => {
                             total += b.len() as u64;
                             inv.add_file(rel, &b, 0).map_err(|_| ToolError::cancelled())?;
                         }
-                        Err(e) => inv.add_marker(rel, "unread", 0, Some(e.to_string())),
+                        Err(e) if e.code == ErrorCode::OverLimit => {
+                            inv.add_marker(rel, "unread", 0, Some("total size budget reached".into()));
+                            inv.inv.truncated = true;
+                        }
+                        Err(e) => inv.add_marker(rel, "unread", 0, Some(e.message)),
                     }
                 }
             }
@@ -877,31 +887,96 @@ fn inventory_path_unlisted(path: &Path, limits: InvLimits, cancel: &CancelToken)
     match kind {
         "zip" | "apk" | "ipa" | "jar" | "hap" | "msix" | "asar" => {
             inv.add_archive("", &bytes, kind, 0).map_err(|_| ToolError::cancelled())?;
-            // Electron keeps some files next to the archive.
+            // Electron keeps some files next to the archive. The folder is walked only when it is a real
+            // folder, and each file is read through the confined reader within the budget still left.
             if kind == "asar" {
-                let unpacked = PathBuf::from(format!("{}.unpacked", path.display()));
-                if unpacked.is_dir() {
-                    let skip = |_: &str| false;
-                    let walked = walk_dir(
-                        &unpacked,
-                        &WalkOptions { max_files: limits.max_entries, max_depth: 64, skip_dir: &skip, gitignore: false, include_hidden: true },
-                        cancel,
-                    )?;
-                    inv.inv.truncated |= walked.truncated;
-                    unlisted.extend(walked.unlisted.into_iter().map(|(rel, e)| (format!("{name}.unpacked/{rel}"), e)));
-                    for f in walked.files.iter().take(limits.max_entries) {
-                        let shown = format!("{name}.unpacked/{}", f.rel);
-                        match std::fs::read(&f.abs) {
-                            Ok(b) => inv.add_file(&shown, &b, 0).map_err(|_| ToolError::cancelled())?,
-                            Err(e) => inv.add_marker(&shown, "unread", 0, Some(e.to_string())),
+                let unpacked = companion_root(path);
+                match std::fs::symlink_metadata(&unpacked) {
+                    Ok(m) if is_link(&m) => inv.add_marker(
+                        &format!("{name}.unpacked"),
+                        "unread",
+                        0,
+                        Some("companion folder is a link or junction, so its files were not read".into()),
+                    ),
+                    Ok(m) if m.is_dir() => {
+                        let skip = |_: &str| false;
+                        let walked = walk_dir(
+                            &unpacked,
+                            &WalkOptions { max_files: limits.max_entries, max_depth: 64, skip_dir: &skip, gitignore: false, include_hidden: true },
+                            cancel,
+                        )?;
+                        inv.inv.truncated |= walked.truncated;
+                        unlisted.extend(walked.unlisted.into_iter().map(|(rel, e)| (format!("{name}.unpacked/{rel}"), e)));
+                        // A link in the folder is not followed, so it is listed as unread rather than left out.
+                        for link in &walked.links {
+                            inv.add_marker(&format!("{name}.unpacked/{link}"), "unread", 0, Some("a link or junction, so it was not read".into()));
+                            inv.inv.truncated = true;
+                        }
+                        // What the archive records for each companion file, by its path inside it.
+                        let records: HashMap<String, asar::AsarEntry> = asar::parse(&bytes, limits.max_entries)
+                            .map(|a| a.entries.into_iter().filter(|e| e.unpacked).map(|e| (e.path.clone(), e)).collect())
+                            .unwrap_or_default();
+                        for f in walked.files.iter().take(limits.max_entries) {
+                            if inv.inv.entries.len() >= limits.max_entries {
+                                // No entry could be listed for a companion, so none is read or hashed either:
+                                // reading past the entry limit would spend the byte budget on files the
+                                // inventory cannot show.
+                                inv.inv.truncated = true;
+                                break;
+                            }
+                            let shown = format!("{name}.unpacked/{}", f.rel);
+                            let parts: Vec<&str> = f.rel.split('/').collect();
+                            let room = limits.max_total_bytes.saturating_sub(inv.inv.hashed_bytes);
+                            match read_confined(&unpacked, &parts, room) {
+                                Ok(b) => {
+                                    let at = inv.inv.entries.len();
+                                    inv.add_file(&shown, &b, 0).map_err(|_| ToolError::cancelled())?;
+                                    // Compared only when this companion was admitted and hashed; one the
+                                    // budget refused is listed unread and is not hashed again here.
+                                    let admitted = inv.inv.entries.get(at).is_some_and(|x| x.path == shown && x.sha256.is_some());
+                                    if admitted && let Some(record) = records.get(&f.rel) {
+                                        // Only a SHA-256 record is compared, as for packed files; another algorithm is not called verified.
+                                        let recorded_sha256 = record.integrity.as_ref().is_some_and(|i| i.algorithm.eq_ignore_ascii_case("sha256"));
+                                        inv.note_checked(at, &shown, companion_mismatch(record, &b), recorded_sha256);
+                                    }
+                                }
+                                Err(ConfinedRefusal::TooLarge { .. }) => {
+                                    inv.add_marker(&shown, "unread", 0, Some("total size budget reached".into()));
+                                    inv.inv.truncated = true;
+                                }
+                                Err(refusal) => inv.add_marker(&shown, "unread", 0, Some(refusal.to_string())),
+                            }
                         }
                     }
+                    _ => {}
                 }
             }
         }
         _ => inv.add_file(&name, &bytes, 0).map_err(|_| ToolError::cancelled())?,
     }
-    Ok((inv.finish(), Subject { kind: kind.into(), sha256: Some(sha256_hex(&bytes)), name: Some(name) }, unlisted))
+    let identity = if kind == "asar" { asar_identity(path, &name, &sha256_hex(&bytes), &inv.inv) } else { sha256_hex(&bytes) };
+    Ok((inv.finish(), Subject { kind: kind.into(), sha256: Some(identity), name: Some(name) }, unlisted))
+}
+
+/// The identity an ASAR's inventory is saved and re-checked under. An archive with no companion folder
+/// keeps its plain archive hash, as saved evidence has always had it. One with a companion folder is
+/// identified by the archive hash together with every companion entry's path, kind, size and hash
+/// (an unread one has none), so changing one companion file changes the identity. Evidence saved
+/// before this, for an archive that has companions now, no longer matches and says why.
+fn asar_identity(path: &Path, name: &str, archive_sha: &str, inv: &Inventory) -> String {
+    if std::fs::symlink_metadata(companion_root(path)).is_err() {
+        return archive_sha.to_string();
+    }
+    let folder = format!("{name}.unpacked");
+    let prefix = format!("{folder}/");
+    let mut companions: Vec<(&str, &str, u64, Option<&str>)> = inv
+        .entries
+        .iter()
+        .filter(|e| e.path == folder || e.path.starts_with(&prefix))
+        .map(|e| (e.path.as_str(), e.kind.as_str(), e.size, e.sha256.as_deref()))
+        .collect();
+    companions.sort_unstable();
+    sha256_hex(craft_anything_evidence::canonical_json(&json!({"archive": archive_sha, "companions": companions})).as_bytes())
 }
 
 /// Why the archive an inventory is of couldn't be read, if it couldn't.
@@ -962,12 +1037,23 @@ pub(crate) fn recorded_inventory(ev: &Evidence, limits: InvLimits, cancel: &Canc
         num("max_entries").map_or(default_max_entries(), |v| usize::try_from(v).unwrap_or(usize::MAX)),
         num("max_total_bytes").unwrap_or_else(default_max_total),
     );
-    // A file's id is the hash of its bytes, whatever the scope; a folder's depends on the scope.
-    let check = if ev.subject.kind == "directory" { recorded } else { limits };
+    // A file's id is the hash of its bytes, whatever the scope; a folder's, and an ASAR's companion
+    // identity, depend on the scope they were listed at, so they are checked at the recorded one.
+    let check = if ev.subject.kind == "directory" || ev.subject.kind == "asar" { recorded } else { limits };
     let (inv, subject) = inventory_path(Path::new(path), check, cancel)?;
     if subject.sha256 != ev.subject.sha256 {
-        return Err(ToolError::new(ErrorCode::FileChanged, format!("{path} changed since evidence {} was recorded", ev.id))
-            .with_remediation("Run core_archive_show again, or pass the path directly."));
+        // An ASAR with a companion folder is identified with its companion files too, so evidence saved
+        // before that can't be matched against them: it is reported, not matched.
+        let companions = ev.subject.kind == "asar" && std::fs::symlink_metadata(companion_root(Path::new(path))).is_ok();
+        let message = if companions {
+            format!(
+                "{path}, or its companion files, changed since evidence {} was recorded; evidence saved before companion files were checked can't be verified against them",
+                ev.id
+            )
+        } else {
+            format!("{path} changed since evidence {} was recorded", ev.id)
+        };
+        return Err(ToolError::new(ErrorCode::FileChanged, message).with_remediation("Run core_archive_show again, or pass the path directly."));
     }
     if same_limits(&check, &limits) {
         return Ok((inv, subject));
@@ -1188,30 +1274,22 @@ fn collect_members<'a>(
                     let member = match writable_components(&planned, &e.path) {
                         Err(refusal) => Member::Skip(refusal),
                         Ok(comps) => {
-                            let side = PathBuf::from(format!("{}.unpacked", archive.display()));
-                            let src = comps.iter().fold(side, |acc, x| acc.join(x));
+                            let parts: Vec<&str> = comps.iter().map(String::as_str).collect();
                             let room = p.max_bytes.saturating_sub(collected);
-                            match std::fs::symlink_metadata(&src) {
-                                Ok(m) if m.is_file() && m.len() > room => Member::Skip(LIMIT_REASON.into()),
-                                Ok(m) if m.is_file() => {
-                                    // Read at most the remaining budget plus one byte, so a file that grows
-                                    // after its metadata was checked cannot be read whole past the limit.
-                                    let read = std::fs::File::open(&src).and_then(|f| {
-                                        let mut b = Vec::new();
-                                        f.take(room.saturating_add(1)).read_to_end(&mut b)?;
-                                        Ok(b)
-                                    });
-                                    match read {
-                                        Ok(b) if b.len() as u64 > room => Member::Skip(LIMIT_REASON.into()),
-                                        Ok(b) => {
-                                            collected = collected.saturating_add(b.len() as u64);
-                                            planned.plan(&comps);
-                                            Member::Owned(b)
-                                        }
-                                        Err(err) => Member::Skip(err.to_string()),
+                            match read_confined(&companion_root(archive), &parts, room) {
+                                Ok(b) => {
+                                    // Checked as a packed file is: a mismatch is a contradiction, which
+                                    // `if_tampered` turns into an error before anything is written.
+                                    if let Some(problem) = companion_mismatch(e, &b) {
+                                        contradictions.push(json!({"path": e.path, "reason": problem}));
                                     }
+                                    collected = collected.saturating_add(b.len() as u64);
+                                    planned.plan(&comps);
+                                    Member::Owned(b)
                                 }
-                                _ => Member::Skip("unpacked file not found beside the archive".into()),
+                                Err(ConfinedRefusal::TooLarge { .. }) => Member::Skip(LIMIT_REASON.into()),
+                                Err(ConfinedRefusal::Missing(_)) => Member::Skip("unpacked file not found beside the archive".into()),
+                                Err(refusal) => Member::Skip(refusal.to_string()),
                             }
                         }
                     };
@@ -2710,5 +2788,166 @@ mod tests {
         assert!(message.contains("entry name is not valid UTF-8"), "{message}");
         let nested = entries.iter().find(|entry| entry["path"] == "nested").unwrap();
         assert!(nested["note"].as_str().unwrap().contains("couldn't be listed in full"));
+    }
+}
+
+#[cfg(test)]
+mod companion_tests {
+    use super::*;
+    use crate::{CallOptions, Caller, Engine};
+    use craft_anything_evidence::{Evidence, sha256_hex};
+    use craft_anything_testkit::electron as fx;
+
+    fn call(e: &Engine, id: &str, p: Value) -> Result<Value, ToolError> {
+        e.call(id, p, CallOptions::new(Caller::Cli)).map(|o| o.to_json())
+    }
+
+    /// An `app.asar` packing `main.js` and keeping `native/lib.node` beside it. The companion's record
+    /// is `recorded`; the bytes written beside the archive are `written`.
+    fn app(dir: &Path, recorded: &[u8], written: &[u8]) -> PathBuf {
+        let asar = dir.join("app.asar");
+        std::fs::write(&asar, fx::asar_with_unpacked(&[("main.js", b"1")], &[("native/lib.node", recorded)])).unwrap();
+        let folder = dir.join("app.asar.unpacked").join("native");
+        std::fs::create_dir_all(&folder).unwrap();
+        std::fs::write(folder.join("lib.node"), written).unwrap();
+        asar
+    }
+
+    fn entry<'a>(v: &'a Value, path: &str) -> Option<&'a Value> {
+        v["result"]["entries"].as_array()?.iter().find(|e| e["path"] == path)
+    }
+
+    #[test]
+    fn a_companion_that_matches_its_record_extracts_and_is_verified() {
+        let dir = tempfile::tempdir().unwrap();
+        let asar = app(dir.path(), b"native", b"native");
+        let e = Engine::new(crate::testing::session());
+        let x = call(&e, "core_archive_extract", json!({"path": asar})).unwrap();
+        let out = PathBuf::from(x["result"]["output_directory"].as_str().unwrap());
+        assert_eq!(std::fs::read(out.join("native").join("lib.node")).unwrap(), b"native");
+        assert_eq!(x["result"]["contradictions"], json!([]));
+        std::fs::remove_dir_all(out).unwrap();
+        let shown = call(&e, "core_archive_show", json!({"path": asar})).unwrap();
+        assert_eq!(entry(&shown, "app.asar.unpacked/native/lib.node").map(|x| x["integrity"].clone()), Some(json!("verified")), "{shown}");
+    }
+
+    #[test]
+    fn a_companion_whose_hash_differs_from_its_record_fails_under_fail_and_is_kept_under_continue() {
+        let dir = tempfile::tempdir().unwrap();
+        let asar = app(dir.path(), b"native", b"NATIVE");
+        let e = Engine::new(crate::testing::session());
+        let refused = call(&e, "core_archive_extract", json!({"path": asar})).unwrap_err();
+        assert_eq!(refused.code, ErrorCode::FileHashMismatch, "{refused:?}");
+        let x = call(&e, "core_archive_extract", json!({"path": asar, "if_tampered": "continue"})).unwrap();
+        assert!(x["result"]["contradictions"].as_array().is_some_and(|c| !c.is_empty()), "{x}");
+        let out = PathBuf::from(x["result"]["output_directory"].as_str().unwrap());
+        std::fs::remove_dir_all(out).unwrap();
+    }
+
+    #[test]
+    fn a_companion_whose_size_differs_from_its_record_is_a_contradiction() {
+        let dir = tempfile::tempdir().unwrap();
+        let asar = app(dir.path(), b"native", b"native and more");
+        let e = Engine::new(crate::testing::session());
+        let refused = call(&e, "core_archive_extract", json!({"path": asar})).unwrap_err();
+        assert_eq!(refused.code, ErrorCode::FileHashMismatch, "{refused:?}");
+        let shown = call(&e, "core_archive_show", json!({"path": asar, "if_tampered": "continue"})).unwrap();
+        assert!(shown["result"]["contradictions"].to_string().contains("integrity"), "{shown}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_companion_reached_through_a_linked_folder_is_refused_and_nothing_outside_is_read() {
+        let dir = tempfile::tempdir().unwrap();
+        let outside = tempfile::tempdir().unwrap();
+        std::fs::write(outside.path().join("lib.node"), b"outside bytes").unwrap();
+        let asar = dir.path().join("app.asar");
+        std::fs::write(&asar, fx::asar_with_unpacked(&[("main.js", b"1")], &[("native/lib.node", b"outside bytes")])).unwrap();
+        let companions = dir.path().join("app.asar.unpacked");
+        std::fs::create_dir(&companions).unwrap();
+        std::os::unix::fs::symlink(outside.path(), companions.join("native")).unwrap();
+        let e = Engine::new(crate::testing::session());
+        let shown = call(&e, "core_archive_show", json!({"path": asar})).unwrap();
+        assert!(!shown.to_string().contains(&sha256_hex(b"outside bytes")), "{shown}");
+        let unread = entry(&shown, "app.asar.unpacked/native").expect("the link is listed as unread");
+        assert_eq!(unread["kind"], "unread", "{shown}");
+        assert!(unread.to_string().contains("link or junction"), "{shown}");
+        let x = call(&e, "core_archive_extract", json!({"path": asar})).unwrap();
+        let out = PathBuf::from(x["result"]["output_directory"].as_str().unwrap());
+        assert!(!out.join("native").join("lib.node").exists());
+        assert!(x["result"]["skipped"].to_string().contains("link or junction"), "{x}");
+        std::fs::remove_dir_all(out).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_companion_folder_that_is_itself_a_link_is_not_walked() {
+        let dir = tempfile::tempdir().unwrap();
+        let outside = tempfile::tempdir().unwrap();
+        std::fs::create_dir(outside.path().join("native")).unwrap();
+        std::fs::write(outside.path().join("native").join("lib.node"), b"outside bytes").unwrap();
+        let asar = dir.path().join("app.asar");
+        std::fs::write(&asar, fx::asar_with_unpacked(&[("main.js", b"1")], &[("native/lib.node", b"outside bytes")])).unwrap();
+        std::os::unix::fs::symlink(outside.path(), dir.path().join("app.asar.unpacked")).unwrap();
+        let e = Engine::new(crate::testing::session());
+        let shown = call(&e, "core_archive_show", json!({"path": asar})).unwrap();
+        assert!(!shown.to_string().contains(&sha256_hex(b"outside bytes")), "{shown}");
+        assert!(entry(&shown, "app.asar.unpacked").is_some_and(|x| x["kind"] == "unread"), "{shown}");
+    }
+
+    #[test]
+    fn a_companion_file_past_the_inventory_budget_is_not_read() {
+        let dir = tempfile::tempdir().unwrap();
+        let big = vec![b'x'; 4096];
+        let asar = app(dir.path(), &big, &big);
+        let archive_len = std::fs::metadata(&asar).unwrap().len();
+        let max_total = archive_len + 100;
+        let e = Engine::new(crate::testing::session());
+        let shown = call(&e, "core_archive_show", json!({"path": asar, "max_total_bytes": max_total})).unwrap();
+        assert!(shown["result"]["hashed_bytes"].as_u64().is_some_and(|n| n <= max_total), "{shown}");
+        let companion = entry(&shown, "app.asar.unpacked/native/lib.node").expect("listed");
+        assert_eq!(companion["kind"], "unread", "{shown}");
+        assert!(shown["result"]["truncated"] == true, "{shown}");
+    }
+
+    #[test]
+    fn companions_past_the_entry_limit_are_not_read_or_checked() {
+        let dir = tempfile::tempdir().unwrap();
+        // The companion's bytes disagree with its record; with room for one entry (the packed file),
+        // it must not be read, hashed or reported as a contradiction.
+        let asar = app(dir.path(), b"native", b"NATIVE");
+        let e = Engine::new(crate::testing::session());
+        let shown = call(&e, "core_archive_show", json!({"path": asar, "if_tampered": "continue", "max_entries": 1})).unwrap();
+        assert_eq!(shown["result"]["contradictions"], json!([]), "{shown}");
+        assert_eq!(shown["result"]["truncated"], true, "{shown}");
+        assert!(entry(&shown, "app.asar.unpacked/native/lib.node").is_none(), "{shown}");
+    }
+
+    #[test]
+    fn changing_only_a_companion_file_changes_what_a_saved_inventory_matches() {
+        let dir = tempfile::tempdir().unwrap();
+        let asar = app(dir.path(), b"native", b"native");
+        let companion = dir.path().join("app.asar.unpacked").join("native").join("lib.node");
+        let e = Engine::new(crate::testing::session());
+        let first = call(&e, "core_archive_show", json!({"path": asar})).unwrap();
+        let same = call(&e, "core_archives_compare", json!({"left": first, "right": asar})).unwrap();
+        assert_eq!(same["result"]["identical"], true, "{same}");
+        std::fs::write(&companion, b"NATIVE").unwrap();
+        let changed = call(&e, "core_archives_compare", json!({"left": first, "right": asar}));
+        assert!(matches!(&changed, Err(err) if err.code == ErrorCode::FileChanged), "{changed:?}");
+    }
+
+    #[test]
+    fn evidence_saved_before_companions_were_checked_is_not_matched_against_them() {
+        let dir = tempfile::tempdir().unwrap();
+        let asar = app(dir.path(), b"native", b"native");
+        let e = Engine::new(crate::testing::session());
+        let first = call(&e, "core_archive_show", json!({"path": asar})).unwrap();
+        // The old identity was the archive's own hash, with no companion files in it.
+        let mut old: Evidence = serde_json::from_value(first).unwrap();
+        old.subject.sha256 = Some(sha256_hex(&std::fs::read(&asar).unwrap()));
+        let err = recorded_inventory(&old, InvLimits::default(), &CancelToken::default()).unwrap_err();
+        assert_eq!(err.code, ErrorCode::FileChanged);
+        assert!(err.message.contains("can't be verified"), "{}", err.message);
     }
 }

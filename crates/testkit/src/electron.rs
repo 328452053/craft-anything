@@ -150,28 +150,63 @@ pub fn write_notes_app(dir: &Path) -> std::io::Result<PathBuf> {
     write_files(&dir.join("notes"), &notes_app_files())
 }
 
-/// Build an ASAR archive from (path, bytes).
-pub fn asar(files: &[(&str, &[u8])]) -> Vec<u8> {
-    use serde_json::{Map, Value, json};
-    fn insert(map: &mut Map<String, Value>, parts: &[&str], leaf: Value) {
-        match parts {
-            [] => {}
-            [last] => {
-                map.insert((*last).to_string(), leaf);
-            }
-            [dir, rest @ ..] => {
-                let e = map.entry((*dir).to_string()).or_insert_with(|| json!({"files": {}}));
-                insert(e["files"].as_object_mut().unwrap(), rest, leaf);
-            }
+/// Put `leaf` at `parts` in an ASAR header's `files` tree, making the folders on the way.
+fn insert_node(map: &mut serde_json::Map<String, serde_json::Value>, parts: &[&str], leaf: serde_json::Value) {
+    use serde_json::json;
+    match parts {
+        [] => {}
+        [last] => {
+            map.insert((*last).to_string(), leaf);
+        }
+        [dir, rest @ ..] => {
+            let e = map.entry((*dir).to_string()).or_insert_with(|| json!({"files": {}}));
+            insert_node(e["files"].as_object_mut().unwrap(), rest, leaf);
         }
     }
+}
+
+/// Build an ASAR archive from (path, bytes).
+pub fn asar(files: &[(&str, &[u8])]) -> Vec<u8> {
+    use serde_json::{Map, json};
     let mut root = Map::new();
     let mut data = Vec::new();
     for (p, b) in files {
         let parts: Vec<&str> = p.split('/').collect();
-        insert(&mut root, &parts, json!({"size": b.len(), "offset": data.len().to_string()}));
+        insert_node(&mut root, &parts, json!({"size": b.len(), "offset": data.len().to_string()}));
         data.extend_from_slice(b);
     }
+    archive(root, &data)
+}
+
+/// Build an ASAR archive whose `packed` files are stored in it and whose `unpacked` files are not:
+/// each unpacked record says `unpacked: true` and carries the size and SHA-256 of the bytes given, as
+/// Electron records a file it keeps beside the archive. The caller writes those bytes to
+/// `<name>.asar.unpacked/<path>`, and may write different bytes to make a mismatch.
+pub fn asar_with_unpacked(packed: &[(&str, &[u8])], unpacked: &[(&str, &[u8])]) -> Vec<u8> {
+    use serde_json::{Map, json};
+    use sha2::Digest as _;
+    let mut root = Map::new();
+    let mut data = Vec::new();
+    for (p, b) in packed {
+        let parts: Vec<&str> = p.split('/').collect();
+        insert_node(&mut root, &parts, json!({"size": b.len(), "offset": data.len().to_string()}));
+        data.extend_from_slice(b);
+    }
+    for (p, b) in unpacked {
+        let parts: Vec<&str> = p.split('/').collect();
+        let hash: String = sha2::Sha256::digest(b).iter().map(|byte| format!("{byte:02x}")).collect();
+        let record = json!({
+            "size": b.len(), "unpacked": true,
+            "integrity": {"algorithm": "SHA256", "hash": hash, "blockSize": 4_194_304, "blocks": [hash]},
+        });
+        insert_node(&mut root, &parts, record);
+    }
+    archive(root, &data)
+}
+
+/// The ASAR bytes for a header tree and the packed data after it.
+fn archive(root: serde_json::Map<String, serde_json::Value>, data: &[u8]) -> Vec<u8> {
+    use serde_json::json;
     let json = serde_json::to_vec(&json!({"files": root})).unwrap();
     let pad = (4 - json.len() % 4) % 4;
     let payload = json.len() + 4 + pad;
@@ -182,7 +217,7 @@ pub fn asar(files: &[(&str, &[u8])]) -> Vec<u8> {
     out.extend_from_slice(&(json.len() as u32).to_le_bytes());
     out.extend_from_slice(&json);
     out.extend(std::iter::repeat_n(0u8, pad));
-    out.extend_from_slice(&data);
+    out.extend_from_slice(data);
     out
 }
 
