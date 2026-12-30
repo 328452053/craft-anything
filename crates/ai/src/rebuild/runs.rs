@@ -233,7 +233,7 @@ impl RunSet {
 /// an MCP client may not call again for a while). `settings_path` is the session's config file,
 /// read when the session is busy. One thread per set at a time; it ends when the queue is empty
 /// or the engine is gone, and never waits on a busy session.
-pub fn keep_queue_moving(set: &Arc<Mutex<RunSet>>, engine: &Arc<Engine>, settings_path: PathBuf, every: Duration) {
+pub fn keep_queue_moving(set: &Arc<Mutex<RunSet>>, engine: &Arc<Engine>, settings_path: PathBuf, keys: crate::KeyStore, every: Duration) {
     {
         let mut s = set.lock().unwrap_or_else(PoisonError::into_inner);
         if s.watched || s.queue.is_empty() {
@@ -255,7 +255,7 @@ pub fn keep_queue_moving(set: &Arc<Mutex<RunSet>>, engine: &Arc<Engine>, setting
                 s.set_limit(session.settings.build.parallel);
             }
             // Each run keeps its own project's feed, so the events aren't needed here.
-            let hub = AiHub::with_stores(engine, settings_path.clone(), crate::KeyStore::system());
+            let hub = AiHub::with_stores(engine, settings_path.clone(), keys.clone());
             let _ = s.poll(&hub);
             if s.queue.is_empty() {
                 s.watched = false;
@@ -657,11 +657,11 @@ mod tests {
         let set = Arc::new(Mutex::new(RunSet::new(1).with_starter(fake.starter())));
         set.lock().unwrap().start(&hub, a.clone(), RunOptions::default()).unwrap();
         // Nothing waits yet, so no thread is started.
-        keep_queue_moving(&set, &hub.engine, settings_path.clone(), Duration::from_millis(5));
+        keep_queue_moving(&set, &hub.engine, settings_path.clone(), hub.keys.clone(), Duration::from_millis(5));
         assert!(!set.lock().unwrap().watched);
         set.lock().unwrap().start(&hub, b.clone(), RunOptions::default()).unwrap();
-        keep_queue_moving(&set, &hub.engine, settings_path.clone(), Duration::from_millis(5));
-        keep_queue_moving(&set, &hub.engine, settings_path, Duration::from_millis(5));
+        keep_queue_moving(&set, &hub.engine, settings_path.clone(), hub.keys.clone(), Duration::from_millis(5));
+        keep_queue_moving(&set, &hub.engine, settings_path, hub.keys.clone(), Duration::from_millis(5));
         assert!(set.lock().unwrap().watched);
         fake.finish(&a.root);
         let deadline = std::time::Instant::now() + Duration::from_secs(10);

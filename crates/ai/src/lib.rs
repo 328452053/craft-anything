@@ -730,6 +730,18 @@ impl AiHub {
         AiHub { engine, settings_path: None, keys: KeyStore::system(), backend_edits: Mutex::new(()) }
     }
 
+    /// A hub for `session`, over `engine`: its settings file and keys follow the session, so a
+    /// session kept apart from this computer's setup uses its own config folder and key file
+    /// instead of the person's (see [`KeyStore::for_session`]).
+    pub fn for_session(engine: Arc<Engine>, session: &craft_anything_engine::Session) -> Self {
+        AiHub {
+            engine,
+            settings_path: session.own_config_dir().map(|dir| dir.join("config.toml")),
+            keys: KeyStore::for_session(session),
+            backend_edits: Mutex::new(()),
+        }
+    }
+
     /// A hub with explicit settings file and key store (tests, portable installs).
     pub fn with_stores(engine: Arc<Engine>, settings_path: PathBuf, keys: KeyStore) -> Self {
         AiHub { engine, settings_path: Some(settings_path), keys, backend_edits: Mutex::new(()) }

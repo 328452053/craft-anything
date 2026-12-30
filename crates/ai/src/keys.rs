@@ -382,6 +382,17 @@ impl KeyStore {
         KeyStore { file: craft_anything_engine::settings::config_dir().join("ai-keys.toml"), use_keychain: !no_chain, use_env: true }
     }
 
+    /// The store for `session`: the system store for the person's own session, and a file in
+    /// its own config folder for a session kept apart from this computer's setup, so such a
+    /// session neither reads nor deletes the person's saved keys (and, on a headless machine,
+    /// is not refused for a keychain it was never meant to use).
+    pub fn for_session(session: &craft_anything_engine::Session) -> Self {
+        match session.own_config_dir() {
+            Some(dir) => KeyStore::file_only(dir.join("ai-keys.toml")),
+            None => KeyStore::system(),
+        }
+    }
+
     /// A file-only store (tests).
     pub fn file_only(file: PathBuf) -> Self {
         KeyStore { file, use_keychain: false, use_env: true }
