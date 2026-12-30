@@ -5280,7 +5280,7 @@ fn decompiling_once_is_remembered_by_the_project() {
 fn a_mid_turn_spending_raise_keeps_the_decompile_and_cleared_check_flag() {
     let d = tempfile::tempdir().unwrap();
     let mut ws = Workspace::create(d.path(), "Sim", "Recreate this game", TargetRef::None).unwrap();
-    ws.manifest.build_budget_usd = Some(10.0);
+    ws.set_person(|m| m.build_budget_usd = Some(10.0)).unwrap();
     ws.manifest.awaiting_check = true;
     ws.save().unwrap();
     // This turn cleared the flag before the builder started and decompiled during it;
