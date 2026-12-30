@@ -1084,12 +1084,15 @@ impl Worker {
             (!session.clean_room(), session.config_dir(), session.shared_targets(), session.settings.build.command_limit_for(&ws.manifest))
         };
         refuse_deep_session_reuse_in_clean_room(ws, &entry.config.model, &entry.options.args, deep)?;
+        let (key, key_notice, key_destination) = crate::cli_agents::acp::key_lookup(&self.keys, entry);
         Ok(CliSpec {
             builder: Some(Builder { investigation: Some(ws.investigation_dir()), inbox: ws.inbox_dir() }),
             deep,
             targets,
             logs: Some(crate::failure_log::dir_in(&config_dir)),
-            key: crate::cli_agents::acp::key_for(&self.keys, &entry.config.model, &entry.config.name, entry.config.kind),
+            key,
+            key_notice,
+            key_destination,
             cost_totals: Some(crate::cli_agents::claude_cost::path_in(&config_dir)),
             resume: ws.manifest.agent_session_for_mode(&entry.config.model, deep).map(str::to_string),
             preamble: Some(
@@ -1139,6 +1142,9 @@ impl Worker {
         let remote = remote_host.is_some();
         // What the agent's own sign-in check says it is billed to, when it says (R5.3).
         let mut agent_billing = None;
+        // An agent that authenticates with a key saved here is billed to that key whatever its own
+        // sign-in check says: the key is what it signs in with.
+        let saved_key_auth = api.is_none() && crate::cli_agents::acp::key_for(&self.keys, &entry).is_some();
         if api.is_none() {
             let adapter = opts.adapters.for_backend(&entry.config.model, &entry.options);
             if let Some(host) = remote_host {
@@ -1176,6 +1182,9 @@ impl Worker {
                 }
                 agent_billing = status.and_then(|s| s.billing);
             }
+        }
+        if saved_key_auth {
+            agent_billing = Some(crate::Billing::ApiKey);
         }
         self.attach(ws)?;
         let run_deep = !self.engine.session().clean_room();
@@ -1218,7 +1227,12 @@ impl Worker {
         }
         // A spending limit can't hold a remote agent whose billing stayed unknown. Say which kind
         // of unknown it is: an adapter that never asks, or a check that couldn't read the answer.
-        let billing_known = matches!(agent_billing, Some(crate::Billing::ApiKey | crate::Billing::Subscription));
+        // A key the agent signs in with is what it is billed to, but ACP keeps no usage totals for it, so
+        // what it cost isn't known to the limit: the person decides before its first turn.
+        let billing_known = matches!(agent_billing, Some(crate::Billing::ApiKey | crate::Billing::Subscription)) && !saved_key_auth;
+        // Under a project limit, a coding agent whose billing isn't known waits for the person's
+        // choice to go on without the limit, before its first turn (see `hold_spending_limit`).
+        self.spend.billing_unknown = api.is_none() && !billing_known;
         if api.is_none() && remote && ws.manifest.build_budget().is_some() && !billing_known {
             let checked = opts.adapters.for_backend(&entry.config.model, &entry.options).remote_billing_check();
             self.emit(RunEvent::Agent(AgentEvent::Status { text: if checked { REMOTE_UNCHECKED } else { REMOTE_UNHELD }.into() }));
@@ -1819,6 +1833,10 @@ impl Worker {
                 Some((_, None)) => return Ok(()),
                 Some((limit, Some(to))) => Self::raise_limit(ws, limit, to)?,
                 None => {
+                    if matches!(spend, spending::Spend::BillingUnknown { .. }) {
+                        // Allowed: the build goes on without the limit for the rest of this run.
+                        self.spend.unenforced_allowed = true;
+                    }
                     if matches!(spend, spending::Spend::UnknownTurn { .. }) {
                         self.spend.unaccounted = false;
                         // The same AI's requests can't be priced this turn either: allowed with it.

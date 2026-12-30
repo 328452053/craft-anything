@@ -2348,13 +2348,13 @@ fn hub_config_keys_and_test_backend() {
 fn a_saved_api_key_can_be_replaced_or_forgotten() {
     let (h, _d) = hub();
     add(&h, "OpenAI", BackendKind::Openai, "https://api.openai.com/v1", Some("sk-old"));
-    assert_eq!(h.stored_backend_keys().get("OpenAI"), Some(&true));
+    assert_eq!(h.stored_backend_keys().get("OpenAI"), Some(&BackendKeyState::Saved));
     assert!(h.saved_backend_key("OpenAI").unwrap());
     h.set_backend_key("OpenAI", " sk-new ").unwrap();
     assert_eq!(h.keys.get("OpenAI").as_deref(), Some("sk-new"));
     assert_eq!(h.key_for(&h.entry("OpenAI").unwrap(), None, true).unwrap(), "sk-new", "the replacement is the key a request uses");
     h.remove_backend_key("OpenAI").unwrap();
-    assert_eq!(h.stored_backend_keys().get("OpenAI"), Some(&false));
+    assert_eq!(h.stored_backend_keys().get("OpenAI"), Some(&BackendKeyState::Absent));
     assert!(!h.saved_backend_key("OpenAI").unwrap());
     assert!(h.backends().iter().any(|b| b.name == "OpenAI"), "the backend stays");
     assert!(h.set_backend_key("OpenAI", "   ").is_err(), "an empty key is refused");
@@ -2365,6 +2365,227 @@ fn a_saved_api_key_can_be_replaced_or_forgotten() {
     assert!(h.saved_backend_key("Agent").is_err());
     assert!(h.set_backend_key("Agent", "sk-new").is_err(), "a coding agent keeps its own sign-in");
     assert!(h.remove_backend_key("Agent").is_err());
+}
+
+/// Another Craft Anything process moves a backend to another address and saves that. This process's
+/// copy still names the old address, so a key edit must be refused rather than bind the new key to
+/// the old place. The key stored before is left as it was, and the edit works again once the
+/// settings file names the address this process has. The values are synthetic.
+#[test]
+fn a_key_edit_is_refused_when_the_settings_file_moved_the_backend() {
+    let (h, dir) = hub_without_env();
+    add(&h, "Mine", BackendKind::Openai, "https://api.openai.com/v1", Some("sk-test-old"));
+    let config = dir.path().join("config.toml");
+    let saved = std::fs::read_to_string(&config).unwrap();
+    assert!(saved.contains("https://api.openai.com/v1"), "the test needs the saved address: {saved}");
+    std::fs::write(&config, saved.replace("https://api.openai.com/v1", "https://other.example/v1")).unwrap();
+
+    let e = h.set_backend_key("Mine", "sk-test-new").unwrap_err();
+    assert!(e.message.contains("changed somewhere else") && e.message.contains("wasn't saved"), "{e:?}");
+    assert_eq!(h.keys.get("Mine").as_deref(), Some("sk-test-old"), "the stored key was replaced");
+
+    std::fs::write(&config, saved).unwrap();
+    h.set_backend_key("Mine", "sk-test-new").unwrap();
+    assert_eq!(h.keys.get("Mine").as_deref(), Some("sk-test-new"));
+}
+
+/// A key saved before destinations were recorded (or for another address) is held back, and the
+/// person is told it needs entering again for this destination — before any request is sent, so
+/// the server's refusal is never reported as the key being rejected. Entering it again binds it
+/// to this address and the request then carries it. The keys are synthetic.
+#[test]
+fn a_held_back_saved_key_asks_for_reentry_instead_of_failing_as_rejected() {
+    let (h, _d) = hub_without_env();
+    let reply = chat_sse(&[json!({"model":"m1","choices":[{"delta":{"content":"ready"},"finish_reason":"stop"}]})]);
+    let (url, seen) = mock(vec![(200, "text/event-stream", reply)]);
+    let base = format!("{url}/v1");
+    h.add_backend(
+        BackendConfig { name: "Local".into(), kind: BackendKind::OpenaiCompatible, model: "m1".into(), base_url: Some(base), ssh_host: None, enabled: true },
+        None,
+    )
+    .unwrap();
+    // Saved the way a version before destination binding saved it: the bare key, no destination.
+    h.keys.set("Local", "sk-test-legacy").unwrap();
+    assert_eq!(h.backend_key_state("Local").unwrap(), BackendKeyState::NeedsReentry);
+    assert!(!h.saved_backend_key("Local").unwrap(), "not a usable saved key");
+    for e in [h.test_backend("Local").unwrap_err(), h.list_models("Local").unwrap_err(), h.build_model(&h.entry("Local").unwrap()).err().unwrap()] {
+        assert!(e.message.contains("needs re-entry for this destination"), "{e:?}");
+        assert!(e.message.contains("wasn't sent"), "{e:?}");
+        assert!(!e.message.contains("rejected"), "{e:?}");
+        assert!(e.remediation.as_deref().is_some_and(|r| r.contains("Enter the key again in Settings → AI")), "{e:?}");
+    }
+    assert!(seen.lock().unwrap().is_empty(), "no request went out without the key");
+    let reach = h.check_reachability();
+    assert!(reach[0].1.as_ref().unwrap_err().contains("needs re-entry"), "{reach:?}");
+    assert!(seen.lock().unwrap().is_empty(), "reachability didn't probe without the key either");
+
+    // Entering the same key again binds it to this address; the test then sends it.
+    h.set_backend_key("Local", "sk-test-legacy").unwrap();
+    assert_eq!(h.backend_key_state("Local").unwrap(), BackendKeyState::Saved);
+    assert_eq!(h.test_backend("Local").unwrap().reply, "ready");
+    assert_eq!(seen.lock().unwrap()[0].header("authorization"), Some("Bearer sk-test-legacy"));
+
+    // A key bound to another address is held back the same way, for an API kind too, and
+    // forgetting it leaves the plain no-key message.
+    add(&h, "Mine", BackendKind::Openai, "http://127.0.0.1:9/v1", Some("sk-test-mine"));
+    h.keys.set_for("Mine", "sk-test-mine", "openai|https://other.example/v1|").unwrap();
+    assert_eq!(h.backend_key_state("Mine").unwrap(), BackendKeyState::NeedsReentry);
+    let e = h.key_for(&h.entry("Mine").unwrap(), None, true).unwrap_err();
+    assert!(e.message.contains("saved for another address") && e.message.contains("wasn't sent"), "{e:?}");
+    h.remove_backend_key("Mine").unwrap();
+    assert_eq!(h.backend_key_state("Mine").unwrap(), BackendKeyState::Absent);
+    let e = h.key_for(&h.entry("Mine").unwrap(), None, true).unwrap_err();
+    assert!(e.message.contains("has no API key"), "{e:?}");
+}
+
+/// A change that would destroy or replace a saved key whose earlier record couldn't be read is
+/// refused before anything changes, so a later configuration-save failure can't lose a key that
+/// couldn't be put back. An unreadable key file stands in for an unanswering keychain.
+#[test]
+fn an_unreadable_prior_key_refuses_destructive_changes() {
+    let (h, d) = hub_without_env();
+    add(&h, "Mine", BackendKind::Openai, "https://api.openai.com/v1", Some("sk-test-mine"));
+    // An agent backend with a key bound to its program, for the program-change refusal below.
+    let (devin, other_program) = (program_file(&d, "devin"), program_file(&d, "other-program"));
+    h.add_backend_with(
+        BackendEntry {
+            config: BackendConfig { name: "Agent".into(), kind: BackendKind::AgentCli, model: "devin".into(), base_url: None, ssh_host: None, enabled: true },
+            options: BackendOptions { command: Some(devin.clone()), ..Default::default() },
+        },
+        Some("sk-test-agent".into()),
+    )
+    .unwrap();
+    let key_file = d.path().join("ai-keys.toml");
+    let broken = "not = [valid toml";
+    std::fs::write(&key_file, broken).unwrap();
+    assert_eq!(h.backend_key_state("Mine").unwrap(), BackendKeyState::Unreadable);
+    // Replacing the backend for another address would forget the key; removing it would delete
+    // it; entering a new key would replace it; changing an agent's program would forget its key.
+    // All refuse, and nothing changes.
+    let elsewhere = BackendConfig {
+        name: "Mine".into(),
+        kind: BackendKind::Openai,
+        model: "m".into(),
+        base_url: Some("https://other.example/v1".into()),
+        ssh_host: None,
+        enabled: true,
+    };
+    for e in [
+        h.add_backend(elsewhere.clone(), None).unwrap_err(),
+        h.add_backend(elsewhere, Some("sk-test-new".into())).unwrap_err(),
+        h.remove_backend("Mine").unwrap_err(),
+        h.set_backend_key("Mine", "sk-test-new").unwrap_err(),
+        h.set_command("Agent", Some(other_program.as_str())).unwrap_err(),
+    ] {
+        assert!(e.message.contains("couldn't be read") && e.message.contains("nothing was changed"), "{e:?}");
+        assert!(e.remediation.as_deref().is_some_and(|r| r.contains("try again")), "{e:?}");
+    }
+    assert_eq!(std::fs::read_to_string(&key_file).unwrap(), broken, "the key file was left alone");
+    let kept = h.config().get("Mine").unwrap().clone();
+    assert_eq!(kept.config.base_url.as_deref(), Some("https://api.openai.com/v1"), "the backend kept its address");
+    assert_eq!(h.config().get("Agent").unwrap().options.command.as_deref(), Some(devin.as_str()), "the agent kept its program");
+    // A request with no other key says the saved key couldn't be read, not that it was rejected.
+    let e = h.key_for(&kept, None, true).unwrap_err();
+    assert!(e.message.contains("couldn't be read") && e.message.contains("no saved key was sent"), "{e:?}");
+}
+
+/// Replacing a backend under the same name without a new key forgets a stored key that was for
+/// another destination — another provider, address or agent — instead of leaving it in the
+/// keychain to come back into use if the backend is changed back. A replacement that keeps the
+/// destination, such as a model change, keeps its key. The keys are synthetic.
+#[test]
+fn replacing_a_backend_forgets_a_key_for_another_destination() {
+    let (h, _d) = hub();
+    let api = |kind: BackendKind, model: &str, base: &str| BackendConfig {
+        name: "Mine".into(),
+        kind,
+        model: model.into(),
+        base_url: Some(base.into()),
+        ssh_host: None,
+        enabled: true,
+    };
+    h.add_backend(api(BackendKind::Openai, "m1", "https://api.openai.com/v1"), Some("sk-test-1".into())).unwrap();
+    // A model change keeps the destination, and the key.
+    h.add_backend(api(BackendKind::Openai, "m2", "https://api.openai.com/v1"), None).unwrap();
+    assert_eq!(h.keys.get("Mine").as_deref(), Some("sk-test-1"), "a model change keeps the key");
+    // Another address without a new key forgets it, and changing back doesn't bring it back.
+    h.add_backend(api(BackendKind::Openai, "m2", "https://other.example/v1"), None).unwrap();
+    assert!(h.keys.get("Mine").is_none(), "the key for the old address is forgotten");
+    assert!(!h.saved_backend_key("Mine").unwrap());
+    h.add_backend(api(BackendKind::Openai, "m2", "https://api.openai.com/v1"), None).unwrap();
+    assert!(h.keys.get("Mine").is_none(), "changing back doesn't resurrect it");
+    // Another provider likewise.
+    h.add_backend(api(BackendKind::Openai, "m2", "https://api.openai.com/v1"), Some("sk-test-2".into())).unwrap();
+    h.add_backend(api(BackendKind::Openrouter, "m2", "https://api.openai.com/v1"), None).unwrap();
+    assert!(h.keys.get("Mine").is_none(), "the key for the old provider is forgotten");
+    // An agent's key is bound to the executable it runs, so each agent here is a real file: another
+    // agent under the same name, or another program for the same agent, forgets it too (an agent
+    // backend has no forget-key path of its own).
+    let agent_dir = tempfile::tempdir().unwrap();
+    let (devin, other_agent) = (program_file(&agent_dir, "devin"), program_file(&agent_dir, "other-agent"));
+    let agent = |model: &str, command: &str| BackendEntry {
+        config: BackendConfig { name: "Agent".into(), kind: BackendKind::AgentCli, model: model.into(), base_url: None, ssh_host: None, enabled: true },
+        options: BackendOptions { command: Some(command.into()), ..Default::default() },
+    };
+    h.add_backend_with(agent("devin", &devin), Some("sk-test-agent".into())).unwrap();
+    h.add_backend_with(agent("devin", &devin), None).unwrap();
+    assert_eq!(h.keys.get("Agent").as_deref(), Some("sk-test-agent"), "the same agent keeps its key");
+    h.add_backend_with(agent("other-agent", &other_agent), None).unwrap();
+    assert!(h.keys.get("Agent").is_none(), "the key for the old agent is forgotten");
+    h.add_backend_with(agent("devin", &devin), Some("sk-test-agent".into())).unwrap();
+    h.add_backend_with(agent("devin", "/tmp/other-program"), None).unwrap();
+    assert!(h.keys.get("Agent").is_none(), "the key for the usual program is forgotten");
+}
+
+/// A temporary program file named `name` in `dir`, returned by its full path. On unix it is made
+/// executable, as a program has to be to be found.
+fn program_file(dir: &tempfile::TempDir, name: &str) -> String {
+    let path = dir.path().join(name);
+    std::fs::write(&path, "#!/bin/sh\n").unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    path.display().to_string()
+}
+
+/// A coding agent's key goes with the executable it was saved for: changing the program to another
+/// executable forgets it, changing back doesn't bring it back, and another spelling of the same file
+/// (a symlink to it) keeps it. The agent and its programs are temporary files.
+#[cfg(unix)]
+#[test]
+fn set_command_forgets_an_agents_key_for_another_program() {
+    use std::os::unix::fs::symlink;
+    let (h, d) = hub();
+    let (first, second) = (program_file(&d, "devin-first"), program_file(&d, "devin-second"));
+    let same_file = d.path().join("devin-same-file");
+    symlink(&first, &same_file).unwrap();
+    let config = BackendConfig { name: "Devin".into(), kind: BackendKind::AgentCli, model: "devin".into(), base_url: None, ssh_host: None, enabled: true };
+    let at = |command: &str| BackendEntry { config: config.clone(), options: BackendOptions { command: Some(command.into()), ..Default::default() } };
+    h.add_backend_with(at(&first), Some("sk-test-devin".into())).unwrap();
+    assert_eq!(h.keys.get("Devin").as_deref(), Some("sk-test-devin"));
+    assert!(h.set_command("Devin", same_file.to_str()).unwrap());
+    assert_eq!(h.keys.get("Devin").as_deref(), Some("sk-test-devin"), "the same executable keeps its key");
+    assert!(h.set_command("Devin", Some(second.as_str())).unwrap());
+    assert!(h.keys.get("Devin").is_none(), "another program forgets the key");
+    assert!(h.set_command("Devin", Some(first.as_str())).unwrap());
+    assert!(h.keys.get("Devin").is_none(), "changing back doesn't bring it back");
+}
+
+/// A backend removed while its settings can't be saved keeps its key: the key is put back with the
+/// backend, so the backend that is still there keeps working. The settings file is made a folder, so
+/// the save fails after the key is gone.
+#[test]
+fn a_remove_that_cannot_save_its_settings_puts_the_key_back() {
+    let (h, d) = hub();
+    add(&h, "Mine", BackendKind::Openrouter, "https://openrouter.ai/api/v1", Some("sk-test-mine"));
+    let settings = d.path().join("config.toml");
+    std::fs::remove_file(&settings).unwrap();
+    std::fs::create_dir(&settings).unwrap();
+    assert!(h.remove_backend("Mine").is_err());
+    assert_eq!(h.keys.get("Mine").as_deref(), Some("sk-test-mine"), "the key is put back");
+    assert!(h.config().get("Mine").is_some(), "the backend is still there");
 }
 
 /// A key save and another key or backend change wait for each other: a save can't write the key
@@ -2713,4 +2934,22 @@ fn a_bound_that_overflows_the_context_is_dropped_for_that_request_only() {
     assert_eq!(seen.len(), 3);
     assert_eq!(sent_bound(&seen[1].body), None);
     assert_eq!(sent_bound(&seen[2].body), Some(20_000), "the affordable cap is sent");
+}
+
+/// A change that failed and whose earlier key couldn't be put back says so in its error: the
+/// put-back's message and what to do are added, and an error from a put-back that worked is left as it was.
+#[test]
+fn a_failed_put_back_is_named_in_the_error() {
+    let change = || ToolError::invalid("The change failed.").with_remediation("Try again.");
+    let kept = with_put_back(change(), Ok(()));
+    assert_eq!(kept.message, "The change failed.");
+    let put_back = ToolError::invalid("The earlier key couldn't be read.").with_remediation("Unlock the keychain.");
+    let both = with_put_back(change(), Err(put_back));
+    assert!(
+        both.message.starts_with("The change failed.") && both.message.contains("Putting the earlier key back failed too: The earlier key couldn't be read."),
+        "{}",
+        both.message
+    );
+    let fix = both.remediation.unwrap_or_default();
+    assert!(fix.contains("Try again.") && fix.contains("Unlock the keychain."), "both fixes are given: {fix}");
 }

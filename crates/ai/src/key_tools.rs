@@ -100,7 +100,11 @@ fn hub(ctx: &Ctx<'_>) -> Result<AiHub, ToolError> {
         .get::<EngineRef>()
         .and_then(|r| r.0.upgrade())
         .ok_or_else(|| ToolError::new(ErrorCode::FeatureMissing, "Keys aren't available in this engine."))?;
-    Ok(AiHub::new(engine))
+    let mut hub = AiHub::for_session(engine, ctx.session);
+    if let Some(keys) = ctx.session.ext.get::<crate::KeyStore>() {
+        hub.keys = keys.as_ref().clone();
+    }
+    Ok(hub)
 }
 
 fn assets_key_status(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOutput, ToolError> {

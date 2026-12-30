@@ -43,6 +43,13 @@ pub(super) struct SpendWatch {
     /// The agent's last try reported no cost it was billed (R5.3): one more isn't started without
     /// the check on a cost that isn't known.
     pub last_try_cost_unknown: bool,
+    /// A coding agent whose billing can't be found out under a project limit (its sign-in check doesn't
+    /// say, or can't; or it signs in with a saved key whose cost the agent doesn't report): the limit
+    /// can't be held to it, so no turn starts until the person allows it to go on without the limit
+    /// ([`unenforced_allowed`](Self::unenforced_allowed)).
+    pub billing_unknown: bool,
+    /// The person allowed a build with unknown billing to go on without the limit, for this run.
+    pub unenforced_allowed: bool,
 }
 
 impl SpendWatch {
@@ -72,6 +79,11 @@ impl SpendWatch {
     /// `gate`, that is held in the ledger for the turn ([`super::ledger::SpendGate::hold_rest`]); a
     /// cap held before and never used by a turn is let go first.
     pub(super) fn set_cap(&mut self, root: &Path, gate: Option<&Arc<super::ledger::SpendGate>>) {
+        // Allowed to go on without the limit: the agent gets no cap. Its turns are still counted
+        // (`mod.rs` records them whether or not a cap was given).
+        if self.unenforced_allowed {
+            return self.lift_cap();
+        }
         let Some(cell) = self.cap.clone() else { return };
         self.release_cap();
         let usd = match gate {
@@ -113,7 +125,8 @@ impl SpendWatch {
     /// `root`, to ask about or stop at; `None` when there is room, no limit, or it isn't such an
     /// agent. A project that can't be read is left to the check before the turn.
     pub(super) fn used_up(&self, root: &Path) -> Option<Spend> {
-        if !self.agent_on_key {
+        // A build allowed to go on without the limit isn't stopped by it, whatever is left.
+        if !self.agent_on_key || self.unenforced_allowed {
             return None;
         }
         let limit = craft_anything_engine::workspace::Workspace::open(root).ok()?.manifest.build_budget()?;
@@ -245,6 +258,11 @@ pub(super) enum Spend {
     UnknownPrice {
         limit: f64,
     },
+    /// A coding agent's billing isn't known, so the limit can't be held to its requests: the build
+    /// waits for the person to allow it to go on without the limit (or stops, under Auto mode).
+    BillingUnknown {
+        limit: f64,
+    },
     /// The project's spending ledger can't be read or changed, so what requests under way have
     /// reserved isn't known.
     HoldsUnreadable {
@@ -261,6 +279,18 @@ pub(super) enum Spend {
 /// The decision before a builder turn, from the project's limit, its usage record and what the
 /// run saw. A builder not billed to a key is never stopped, whatever can or can't be read.
 pub(super) fn before_turn(limit: LimitRead, usage: UsageRead, watch: &SpendWatch) -> Spend {
+    if watch.billing_unknown {
+        // The person allowed the build to go on without the limit: it isn't checked for this run.
+        if watch.unenforced_allowed {
+            return Spend::Go;
+        }
+        return match limit {
+            LimitRead::Unreadable => Spend::ProjectUnreadable,
+            LimitRead::Known(None) => Spend::Go,
+            // Zero included: no request is sent before the person decides.
+            LimitRead::Known(Some(limit)) => Spend::BillingUnknown { limit },
+        };
+    }
     if !watch.key_billed {
         return Spend::Go;
     }
@@ -405,6 +435,13 @@ impl Spend {
                     usd(limit)
                 ),
             ),
+            Spend::BillingUnknown { limit } => (
+                "Keep building without this project's spending limit being held to the agent".to_string(),
+                format!(
+                    "This project has a {} spending limit, but Craft Anything can't tell whether this coding agent is billed to an API key or to a subscription, so the limit may not hold its builds. Allow to carry on without the limit; don't allow to stop the build here.",
+                    usd(limit)
+                ),
+            ),
         }
     }
 
@@ -491,6 +528,16 @@ impl Spend {
                 format!("The build stopped: {LEDGER_FILE} can't be read or changed, so what requests under way have reserved against this project's {} spending limit isn't known.", usd(limit)),
             )
             .with_remediation(format!("If no build of this project is running, remove {LEDGER_FILE} from the project folder, then press Try again.")),
+            Spend::BillingUnknown { limit } => ToolError::new(
+                ErrorCode::OverLimit,
+                format!(
+                    "The build didn't start: this project's {} spending limit can't be held to this coding agent, because Craft Anything can't tell whether it is billed to an API key.",
+                    usd(limit)
+                ),
+            )
+            .with_remediation(
+                "To let this build go on without the limit, allow it on the card when it asks (not in Auto mode). Or use an AI whose billing Craft Anything can check: an API key saved in Settings → AI, or a plan the agent reports. Then press Try again.",
+            ),
         }
     }
 }
@@ -536,6 +583,24 @@ mod tests {
         // A project record that can't be read stops a build on a key, never one that isn't.
         assert_eq!(before_turn(LimitRead::Unreadable, billed(0.0), &key), Spend::ProjectUnreadable);
         assert_eq!(before_turn(LimitRead::Unreadable, UsageRead::Unreadable, &plan), Spend::Go);
+    }
+
+    /// A coding agent whose billing can't be told (a key it signs in with, or an unknown sign-in)
+    /// under a limit, zero included, sends nothing before the person allows it to go on without the
+    /// limit. A plan's build, or one with no limit, is never held.
+    #[test]
+    fn an_agent_of_unknown_billing_waits_for_the_choice_under_a_limit() {
+        let unknown = SpendWatch { billing_unknown: true, ..SpendWatch::default() };
+        for zero_or_more in [0.0, 10.0] {
+            let limit = LimitRead::Known(Some(zero_or_more));
+            assert!(matches!(before_turn(limit, billed(0.0), &unknown), Spend::BillingUnknown { .. }), "{zero_or_more}");
+        }
+        assert!(matches!(before_turn(LimitRead::Unreadable, billed(0.0), &unknown), Spend::ProjectUnreadable));
+        assert_eq!(before_turn(LimitRead::Known(None), billed(0.0), &unknown), Spend::Go, "no limit");
+        let allowed = SpendWatch { unenforced_allowed: true, ..unknown };
+        assert_eq!(before_turn(LimitRead::Known(Some(0.0)), billed(0.0), &allowed), Spend::Go, "the choice was made");
+        let plan = SpendWatch::default();
+        assert_eq!(before_turn(LimitRead::Known(Some(0.0)), billed(0.0), &plan), Spend::Go, "a subscription's build keeps working under a limit");
     }
 
     /// With a limit set, a cost that isn't known never counts as money left.
@@ -648,6 +713,28 @@ mod tests {
             assert!(spend.stopped(&ws.root).message.contains("less than a cent"));
         }
         assert!(SpendWatch { unsaved_billed_usd: 9.0, ..SpendWatch::default() }.used_up(&ws.root).is_none(), "only an agent on a key");
+    }
+
+    /// A zero limit stops a coding agent on a key, unless the person has allowed the build to go on
+    /// without the limit: then the agent is given no cap and isn't stopped by what is left.
+    #[test]
+    fn an_approved_build_goes_on_past_a_zero_limit() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut ws =
+            craft_anything_engine::workspace::Workspace::create(dir.path(), "Zero", "Build", craft_anything_engine::workspace::TargetRef::None).unwrap();
+        ws.set_person(|m| m.build_budget_usd = Some(0.0)).unwrap();
+        let mut agent = SpendWatch { agent_on_key: true, cap: Some(Arc::new(AtomicU64::new(NO_SPENDING_CAP))), ..SpendWatch::default() };
+        let gate = super::super::ledger::SpendGate::new(&ws.root);
+        agent.set_cap(&ws.root, Some(&gate));
+        assert!(agent.used_up(&ws.root).is_some(), "a zero limit, nothing allowed: stopped");
+        agent.unenforced_allowed = true;
+        agent.set_cap(&ws.root, Some(&gate));
+        assert!(agent.used_up(&ws.root).is_none(), "allowed to go on without the limit: not stopped");
+        assert_eq!(agent.cap_usd(), None, "and given no cap");
+        // Without a cap-taking agent, the approval alone is what lets it go on.
+        let uncapped = SpendWatch { agent_on_key: true, unenforced_allowed: true, ..SpendWatch::default() };
+        assert!(uncapped.used_up(&ws.root).is_none());
+        assert!(SpendWatch { agent_on_key: true, ..SpendWatch::default() }.used_up(&ws.root).is_some(), "the same without the approval");
     }
 
     /// A held request's card and stop tell a request whose worst case passes the limit from one the

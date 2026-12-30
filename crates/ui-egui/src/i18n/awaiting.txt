@@ -230,9 +230,9 @@ What API keys were billed isn't known: the usage record can't be read.
 {n} min
 {time}, from Settings
 Billed to API keys so far: {amount}
-If {builder} uses an API key, the spending it reports counts against this limit. It is checked between the builder's turns, so one turn may go over the limit; Claude Code also stops itself at what is left. Builds on a plan don't count.
-{builder} runs on another computer over SSH. When a build starts, Craft Anything asks it what it is billed to: if it uses an API key, its reported spending counts against this limit (checked between the builder's turns, so one turn may go over; an agent that takes a budget cap also stops itself at what is left). Builds on a plan don't count.
-{builder} runs on another computer over SSH, where Craft Anything can't ask whether it uses an API key, so this limit doesn't hold its builds.
+If {builder} uses an API key, the spending it reports counts against this limit. It is checked between the builder's turns, so one turn may go over the limit; an agent that takes a budget cap also stops itself at what is left. Builds on a plan don't count. With no limit set, builds go on without asking. With a limit set, a build whose billing can't be told asks first whether to go on without this limit, or stops under Auto mode. The same goes for a saved-key agent whose spending it doesn't report, which this limit can't hold.
+{builder} runs on another computer over SSH. When a build starts, Craft Anything asks it what it is billed to: if it uses an API key, its reported spending counts against this limit (checked between the builder's turns, so one turn may go over; an agent that takes a budget cap also stops itself at what is left). Builds on a plan don't count. With no limit set, builds go on without asking. With a limit set, a build whose billing can't be read asks first whether to go on without this limit, or stops under Auto mode. The same goes for a saved-key agent whose spending it doesn't report, which this limit can't hold.
+{builder} runs on another computer over SSH, where Craft Anything can't ask whether it uses an API key, so this limit doesn't hold its builds. With no limit set, builds go on without asking. With a limit set, a build asks first whether to go on without this limit, or stops under Auto mode.
 A build stops and asks once API keys were billed this much for it. Only builds billed to an API key count. A coding agent on an API key is checked between its turns, so one turn may go over. When a build starts, Craft Anything asks an agent over SSH what it is billed to: if it uses an API key, its reported spending counts against this limit (an agent that takes a budget cap also stops itself at what is left); where Craft Anything can't ask whether it uses an API key or can't read the answer, this limit doesn't hold its builds. Each project keeps its own once created.
 Saving the last change…
 The answer is ready.
@@ -245,7 +245,7 @@ The answer ended with an error.
 A build {builder} is already running keeps the limit it started with; a change here applies from the next build.
 Show the card
 Craft Anything counts only builds it bills to an API key itself, so {builder}'s builds aren't counted against a spending limit.
-{builder}'s builds count only when it uses an API key. Its spending is then checked between its turns, so one turn may go over the limit.
+{builder}'s builds count only when it uses an API key. Its spending is then checked between its turns, so one turn may go over the limit. With no limit set, builds go on without asking. With a limit set, a build whose billing can't be told asks first whether to go on without this limit, or stops under Auto mode.
 An update is installing, so this build waits until it's done.
 This answer's cost isn't in the project's usage:
 Craft Anything {new} is available (you have {now}).
@@ -259,6 +259,10 @@ Model servers on this computer, such as llama.cpp, LM Studio or Ollama, are foun
 … {n} newer
 Show {n} more
 Show fewer
+Saved key needs re-entry
+Saved key couldn't be read
+A key is saved for this AI, but not for this address, so it isn't sent. Enter it again above to use it here, or forget it if this server needs no key.
+Whether a key is saved for this AI couldn't be read, so no saved key is sent. Unlock the system keychain, then reopen Settings.
 It ran and finished.
 Built by: {choice}
 Questions about this need an AI set up.

@@ -54,9 +54,53 @@ pub fn key_auth_method(agent: &str) -> Option<&'static str> {
 }
 
 /// The backend's stored key for an agent the host authenticates (`ACP_KEY_AGENTS`); `None` for
-/// every other agent, so the keychain is never asked for a key nobody would use.
-pub fn key_for(store: &crate::KeyStore, agent: &str, backend: &str, kind: crate::BackendKind) -> Option<String> {
-    key_auth_method(agent).and_then(|_| store.resolve(backend, kind))
+/// every other agent, so the keychain is never asked for a key nobody would use. The key is handed
+/// out only for the executable it was saved for (see [`crate::keys::key_destination`]), so `None`
+/// too when that executable isn't on this computer.
+pub fn key_for(store: &crate::KeyStore, entry: &crate::BackendEntry) -> Option<String> {
+    key_lookup(store, entry).0
+}
+
+/// The re-entry message for a held-back key, to show if the agent then refuses for want of a
+/// key, so that refusal is never reported as the saved key being rejected.
+fn held_notice(name: &str, held: crate::keys::HeldKey) -> String {
+    let err = crate::keys::held_key_error(name, held, true);
+    match err.remediation {
+        Some(fix) => format!("{} {fix}", err.message),
+        None => err.message,
+    }
+}
+
+/// [`key_for`], with why a saved key is being held back when one is (see [`held_notice`]; the
+/// agent still runs, since its own sign-in may serve), and the destination a usable key was
+/// checked against, so a later process start can check it again before sending the key.
+pub fn key_lookup(store: &crate::KeyStore, entry: &crate::BackendEntry) -> (Option<String>, Option<String>, Option<String>) {
+    if key_auth_method(&entry.config.model).is_none() {
+        return (None, None, None);
+    }
+    let destination = crate::keys::key_destination(entry);
+    match store.lookup_for(&entry.config.name, destination.as_deref()) {
+        crate::keys::KeyLookup::Usable(key) => (Some(key), None, destination),
+        crate::keys::KeyLookup::Held(held) => (None, Some(held_notice(&entry.config.name, held)), None),
+        crate::keys::KeyLookup::Absent => (None, None, None),
+    }
+}
+
+/// The auth a process start may use: the cached key only while the program that will run is
+/// still the destination it was checked against. A symlink or shim retargeted since the lookup
+/// is another program, so the key is withheld and the re-entry notice takes its place.
+fn auth_for_spawn(
+    auth: Option<(String, String)>,
+    notice: Option<String>,
+    backend: &str,
+    checked: Option<&str>,
+    current: Option<&str>,
+) -> (Option<(String, String)>, Option<String>) {
+    if auth.is_some() && checked.is_some() && checked != current {
+        (None, Some(held_notice(backend, crate::keys::HeldKey::OtherDestination)))
+    } else {
+        (auth, notice)
+    }
 }
 /// The arguments after `agent`'s ACP ones that pick `model`; none when its ACP mode isn't known
 /// to take one.
@@ -209,6 +253,9 @@ pub struct AcpCore {
     /// opens (Devin needs it; its own CLI sign-in doesn't count). `None` for every other agent,
     /// so a stored key is never sent under a method that doesn't take one.
     auth: Option<(String, String)>,
+    /// Why a saved key was held back (see [`key_lookup`]), shown instead of "add a key" when the
+    /// agent refuses for want of one.
+    key_notice: Option<String>,
     /// `agentCapabilities.loadSession` from `initialize`, kept for after `authenticate`.
     can_load: bool,
     /// The saved session a builder's turn was to continue couldn't be had, so the run starts a
@@ -254,6 +301,7 @@ impl AcpCore {
             opened_with_history: false,
             typed_mcp: false,
             auth: None,
+            key_notice: None,
             can_load: false,
             lost: false,
             thought: String::new(),
@@ -265,6 +313,12 @@ impl AcpCore {
     /// this agent takes one.
     pub fn with_auth(mut self, auth: Option<(String, String)>) -> Self {
         self.auth = auth;
+        self
+    }
+
+    /// Why a saved key was held back (see [`key_lookup`]).
+    pub fn with_key_notice(mut self, notice: Option<String>) -> Self {
+        self.key_notice = notice;
         self
     }
 
@@ -436,6 +490,11 @@ impl AcpCore {
         if rest.is_empty() { Vec::new() } else { vec![Out::Event(AgentEvent::Status { text: rest.to_string() })] }
     }
 
+    /// The stored key this conversation sent, which an agent's output or error must not show.
+    fn known_secrets(&self) -> Vec<String> {
+        self.auth.iter().map(|(_, key)| key.clone()).collect()
+    }
+
     fn fail(&mut self, message: String, remediation: Option<String>) -> Vec<Out> {
         self.queued.clear();
         self.cancel_deadline = None;
@@ -467,7 +526,8 @@ impl AcpCore {
     fn response(&mut self, id: u64, msg: &Value) -> Vec<Out> {
         let Some(kind) = self.pending.remove(&id) else { return Vec::new() };
         if let Some(err) = msg.get("error") {
-            let text = err.get("message").and_then(Value::as_str).unwrap_or("an error");
+            // The agent's own words are shown to the person, so the key it was sent is hidden first.
+            let text = craft_anything_engine::failure_log::scrubbed(err.get("message").and_then(Value::as_str).unwrap_or("an error"), &self.known_secrets());
             // A session that can't be continued starts afresh rather than failing the message —
             // unless a builder's resume was refused: then the turn fails marked lost and the run
             // sends the brief to a new session, not a follow-up to an empty one.
@@ -497,7 +557,10 @@ impl AcpCore {
                         || text_lower.contains("authenticat")
                         || text_lower.contains("api_key");
                     if key_auth_method(&self.agent).is_some() && auth_refusal {
-                        Some(format!("{} needs an API key for ACP sessions: add one in Settings → AI for this backend.", self.agent_name))
+                        // A held-back saved key says so: it wasn't sent, so it wasn't refused.
+                        self.key_notice
+                            .clone()
+                            .or_else(|| Some(format!("{} needs an API key for ACP sessions: add one in Settings → AI for this backend.", self.agent_name)))
                     } else {
                         Some(
                             self.sign_in_fix
@@ -894,6 +957,12 @@ pub struct AcpConversation {
     /// The backend's stored key and its `authMethods` id, for an agent that asks the host to
     /// `authenticate` (`ACP_KEY_AGENTS`: Devin).
     auth: Option<(String, String)>,
+    /// Why a saved key was held back (see [`key_lookup`]).
+    key_notice: Option<String>,
+    /// The backend and the destination its key was checked against, rechecked at every process
+    /// start (see [`auth_for_spawn`]): a conversation outlives its process, and the program a
+    /// name or shim resolves to can change between starts.
+    key_destination: Option<(crate::BackendEntry, String)>,
     /// The run is in Deep mode; otherwise our CLI the agent runs stays in Clean room.
     deep: bool,
     /// The generation the next spawned process gets ([`Shared::generation`]).
@@ -1003,6 +1072,18 @@ impl AcpConversation {
         self
     }
 
+    /// Why a saved key was held back (see [`key_lookup`]).
+    pub fn with_key_notice(mut self, notice: Option<String>) -> Self {
+        self.key_notice = notice;
+        self
+    }
+
+    /// The backend and destination the auth key was checked against (see [`key_lookup`]).
+    pub fn with_key_destination(mut self, destination: Option<(crate::BackendEntry, String)>) -> Self {
+        self.key_destination = destination;
+        self
+    }
+
     /// Text put before each message, as the CLI runs do (who it works for, how to use our tools).
     pub fn with_preamble(mut self, preamble: String) -> Self {
         self.preamble = preamble;
@@ -1048,6 +1129,8 @@ impl AcpConversation {
             access_error: None,
             session_config: Vec::new(),
             auth: None,
+            key_notice: None,
+            key_destination: None,
             deep: false,
             next_generation: 0,
         }
@@ -1070,7 +1153,14 @@ impl AcpConversation {
         }
         let name = display_for(&self.agent);
         let resume = self.lock().as_ref().and_then(|s| s.core.session_id()).or_else(|| self.resume.clone());
-        let mut core = AcpCore::new(&self.backend, &self.agent, &name, self.cwd.clone(), self.mcp.clone(), resume).with_auth(self.auth.clone());
+        let (auth, notice) = match &self.key_destination {
+            Some((entry, checked)) => {
+                let current = crate::keys::key_destination(entry);
+                auth_for_spawn(self.auth.clone(), self.key_notice.clone(), &self.backend, Some(checked), current.as_deref())
+            }
+            None => (self.auth.clone(), self.key_notice.clone()),
+        };
+        let mut core = AcpCore::new(&self.backend, &self.agent, &name, self.cwd.clone(), self.mcp.clone(), resume).with_auth(auth).with_key_notice(notice);
         core.question = self.question;
         core.sign_in_fix = self.adapter.sign_in_fix();
         core.typed_mcp = self.adapter.acp_mcp_stdio_type();
@@ -1286,12 +1376,18 @@ impl Conversation for AcpConversation {
             }
             let ready = self.lock().as_ref().is_some_and(|s| s.core.ready);
             self.failure = Some(TurnFailure::new(if ready { FailureKind::Transient } else { FailureKind::Unknown }));
-            let tail = self.lock().as_ref().map(|s| s.stderr.iter().cloned().collect::<Vec<_>>().join("\n")).unwrap_or_default();
+            let known = self.auth.iter().map(|(_, key)| key.clone()).collect::<Vec<_>>();
+            let tail_raw = self.lock().as_ref().map(|s| s.stderr.iter().cloned().collect::<Vec<_>>().join("\n")).unwrap_or_default();
             events.extend(self.rx.try_iter());
             // What it was thinking when it stopped, before the error.
             let thought = self.lock().as_mut().map(|s| s.core.end_thought()).unwrap_or_default();
             events.extend(thought.into_iter().filter_map(|o| if let Out::Event(e) = o { Some(e) } else { None }));
-            let command = craft_anything_platform::process::printable_command(std::ffi::OsStr::new(&self.program), &self.args);
+            // What the agent printed is hidden of the key it was sent before it is shown or logged.
+            let tail = craft_anything_engine::failure_log::scrubbed(&tail_raw, &known);
+            let command = craft_anything_engine::failure_log::scrubbed(
+                &craft_anything_platform::process::printable_command(std::ffi::OsStr::new(&self.program), &self.args),
+                &known,
+            );
             let check = format!("{} --version", crate::ssh::shell_quote(&self.program));
             let log = self.logs.as_ref().and_then(|dir| {
                 let report = crate::failure_log::Report {
@@ -1300,7 +1396,8 @@ impl Conversation for AcpConversation {
                     check: check.clone(),
                     error: Some("It stopped in the middle of a message.".into()),
                     cwd: Some(self.cwd.clone()),
-                    stderr: tail.clone().into_bytes(),
+                    stderr: tail_raw.clone().into_bytes(),
+                    known_secrets: known.clone(),
                     ..Default::default()
                 };
                 crate::failure_log::write(dir, &report).map_err(|e| log::warn!("couldn't write a failure log: {e}")).ok()
@@ -1485,10 +1582,81 @@ mod tests {
     #[test]
     fn key_for_resolves_only_for_key_auth_agents() {
         let store = crate::KeyStore::file_only(std::env::temp_dir().join(format!("ca-key-for-{}.toml", std::process::id())));
-        store.set("Devin", "sk-dev").unwrap();
-        assert_eq!(key_for(&store, "devin", "Devin", crate::BackendKind::AgentCli).as_deref(), Some("sk-dev"));
-        assert!(key_for(&store, "gemini-cli", "Devin", crate::BackendKind::AgentCli).is_none(), "not a key agent: store is never asked");
-        assert!(key_for(&store, "devin", "Other", crate::BackendKind::AgentCli).is_none(), "no key stored for the backend");
+        // The program is this test binary, a real file, so the key has an executable to bind to.
+        let devin = crate::BackendEntry {
+            config: crate::BackendConfig {
+                name: "Devin".into(),
+                kind: crate::BackendKind::AgentCli,
+                model: "devin".into(),
+                base_url: None,
+                ssh_host: None,
+                enabled: true,
+            },
+            options: crate::BackendOptions { command: Some(std::env::current_exe().unwrap().display().to_string()), ..Default::default() },
+        };
+        store.set_for("Devin", "sk-dev", &crate::keys::key_destination(&devin).unwrap()).unwrap();
+        assert_eq!(key_for(&store, &devin).as_deref(), Some("sk-dev"));
+        let mut not_a_key_agent = devin.clone();
+        not_a_key_agent.config.model = "gemini-cli".into();
+        assert!(key_for(&store, &not_a_key_agent).is_none(), "not a key agent: store is never asked");
+        let mut other = devin.clone();
+        other.config.name = "Other".into();
+        assert!(key_for(&store, &other).is_none(), "no key stored for the backend");
+        let mut moved = devin.clone();
+        moved.config.ssh_host = Some("studio".into());
+        assert!(key_for(&store, &moved).is_none(), "a key saved for this computer isn't sent to another");
+        let mut other_program = devin;
+        other_program.options.command = Some("/tmp/other-program".into());
+        assert!(key_for(&store, &other_program).is_none(), "a key saved for the usual program isn't handed to another");
+    }
+
+    /// A key saved before destinations were recorded is held back from the agent, with the
+    /// re-entry message ready for the agent's refusal, so the refusal never reads as the saved
+    /// key being rejected. The key is synthetic.
+    #[test]
+    fn a_held_back_agent_key_carries_the_reentry_notice() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = crate::KeyStore::file_only(dir.path().join("keys.toml"));
+        let devin = crate::BackendEntry {
+            config: crate::BackendConfig {
+                name: "Devin".into(),
+                kind: crate::BackendKind::AgentCli,
+                model: "devin".into(),
+                base_url: None,
+                ssh_host: None,
+                enabled: true,
+            },
+            options: crate::BackendOptions { command: Some(std::env::current_exe().unwrap().display().to_string()), ..Default::default() },
+        };
+        store.set("Devin", "sk-test-legacy").unwrap();
+        let (key, notice, _) = key_lookup(&store, &devin);
+        assert_eq!(key, None, "the legacy key isn't handed out");
+        let notice = notice.expect("the re-entry notice");
+        assert!(notice.contains("needs re-entry for this destination") && notice.contains("wasn't sent"), "{notice}");
+
+        // The agent's auth refusal then shows that notice instead of "add a key".
+        let mcp = McpCommand { command: "/opt/ca/craft-anything-cli".into(), args: vec!["mcp".into()], notes: None };
+        let mut c = AcpCore::new("Devin", "devin", "Devin", PathBuf::from("/w/project"), mcp, None).with_key_notice(Some(notice));
+        c.start();
+        c.line(r#"{"jsonrpc":"2.0","id":1,"result":{"authMethods":[{"id":"devin-browser"}]}}"#);
+        let ev = events(c.line(r#"{"jsonrpc":"2.0","id":2,"error":{"code":-32000,"message":"Login required"}}"#));
+        assert!(
+            matches!(ev.first(), Some(AgentEvent::Error { remediation: Some(r), .. }) if r.contains("needs re-entry") && !r.contains("refused the key")),
+            "{ev:?}"
+        );
+    }
+
+    #[test]
+    fn a_restart_withholds_the_key_when_the_program_moved() {
+        let auth = Some(("devin-browser".to_string(), "sk-test".to_string()));
+        let (kept, notice) = auth_for_spawn(auth.clone(), None, "Devin", Some("dest-a"), Some("dest-a"));
+        assert_eq!(kept, auth, "the same destination keeps the key");
+        assert_eq!(notice, None);
+        for current in [Some("dest-b"), None] {
+            let (kept, notice) = auth_for_spawn(auth.clone(), None, "Devin", Some("dest-a"), current);
+            assert_eq!(kept, None, "a retargeted or vanished program gets no key: {current:?}");
+            assert!(notice.is_some_and(|n| n.contains("needs re-entry")), "the refusal reads as re-entry, not rejection");
+        }
     }
 
     #[test]
@@ -1499,6 +1667,21 @@ mod tests {
             r#"{"jsonrpc":"2.0","id":1,"result":{"agentCapabilities":{"loadSession":true},"authMethods":[{"id":"oauth-personal","name":"Log in with Google"},{"id":"api-key","name":"API key"}]}}"#,
         ));
         assert_eq!(new[0]["method"], "session/new", "no authenticate: this agent takes no stored key");
+    }
+
+    /// What an agent prints back is shown to the person, so the key it was sent never appears in
+    /// the error it returns, while the agent's own words do.
+    #[test]
+    fn an_agents_error_text_never_shows_the_key_it_was_sent() {
+        let key = "sk-synth-acp-key-0001";
+        let mut c = core(None).with_auth(Some(("devin-browser".into(), key.into())));
+        c.start();
+        c.line(r#"{"jsonrpc":"2.0","id":1,"result":{"agentCapabilities":{"loadSession":true},"authMethods":[{"id":"devin-browser","name":"Log in with browser"}]}}"#);
+        c.line(r#"{"jsonrpc":"2.0","id":2,"result":null}"#);
+        let outs = c.line(&format!(r#"{{"jsonrpc":"2.0","id":3,"error":{{"code":-32603,"message":"rejected {key} for the session"}}}}"#));
+        let shown = format!("{:?}", events(outs));
+        assert!(!shown.contains(key), "{shown}");
+        assert!(shown.contains("for the session"), "the agent's own words survive: {shown}");
     }
 
     /// Devin advertises `devin-browser`; the backend's stored key authenticates with it before a

@@ -250,6 +250,12 @@ impl Session {
         Ok(())
     }
 
+    /// The config folder this session was given, when it keeps its own setup apart from this
+    /// computer's (see [`Session::isolated`]); `None` for the person's own session.
+    pub fn own_config_dir(&self) -> Option<&std::path::Path> {
+        self.config_dir.as_deref()
+    }
+
     /// Where this session's config.toml and plugin caches live.
     pub fn config_dir(&self) -> std::path::PathBuf {
         self.config_dir.clone().unwrap_or_else(crate::settings::config_dir)

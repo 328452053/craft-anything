@@ -16,8 +16,19 @@ const FRAME: f32 = 18.0;
 
 /// Draws the Settings modal and the content for its selected tab.
 pub fn show(app: &mut CraftApp, ctx: &egui::Context) {
+    // Reopening Settings re-reads the saved-key state: a keychain unlocked since the last
+    // look must not keep showing the unreadable warning it left behind.
+    let was_open = ctx.data_mut(|d| {
+        let id = egui::Id::unique("settings-was-open");
+        let was = d.get_temp::<bool>(id).unwrap_or(false);
+        d.insert_temp(id, app.state.settings_open);
+        was
+    });
     if !app.state.settings_open {
         return;
+    }
+    if !was_open {
+        app.check_backend_keys();
     }
     let t = Tokens::get(ctx);
     let mut open = true;
@@ -995,7 +1006,7 @@ fn ai(app: &mut CraftApp, ui: &mut Ui) {
                 // backends keep their controls.
                 ui.add_space(theme::space::SM);
                 ui.add_enabled_ui(!app.backend_key_pending.contains(&b.name), |ui| {
-                    let saved = app.backend_keys.as_ref().and_then(|keys| keys.get(&b.name).copied()) == Some(true);
+                    let key_state = app.backend_keys.as_ref().and_then(|keys| keys.get(&b.name).copied());
                     let key = key_drafts.entry(b.name.clone()).or_default();
                     controls(ui, |ui| {
                         let width = ui.available_width().clamp(0.0, 260.0);
@@ -1006,13 +1017,49 @@ fn ai(app: &mut CraftApp, ui: &mut Ui) {
                             // Keep the draft until the save succeeds; a failure must not lose it.
                             save_key = Some((b.name.clone(), k));
                         }
-                        if saved {
-                            widgets::pill(ui, "Key saved", t.success, t.raised);
-                            if widgets::ghost(ui, None, "Forget the key").clicked() {
-                                forget_key = Some(b.name.clone());
+                        match key_state {
+                            Some(craft_anything_ai::BackendKeyState::Saved) => {
+                                widgets::pill(ui, "Key saved", t.success, t.raised);
                             }
+                            Some(craft_anything_ai::BackendKeyState::NeedsReentry) => {
+                                widgets::pill(ui, "Saved key needs re-entry", t.warning, t.raised);
+                            }
+                            Some(craft_anything_ai::BackendKeyState::Unreadable) => {
+                                widgets::pill(ui, "Saved key couldn't be read", t.warning, t.raised);
+                            }
+                            Some(craft_anything_ai::BackendKeyState::Absent) | None => {}
+                        }
+                        if matches!(
+                            key_state,
+                            Some(
+                                craft_anything_ai::BackendKeyState::Saved
+                                    | craft_anything_ai::BackendKeyState::NeedsReentry
+                                    | craft_anything_ai::BackendKeyState::Unreadable
+                            )
+                        ) && widgets::ghost(ui, None, "Forget the key").clicked()
+                        {
+                            forget_key = Some(b.name.clone());
                         }
                     });
+                    // A held-back key is never sent, so say what entering it again does here,
+                    // where it is entered, instead of leaving a 401 to be read as a rejected key.
+                    match key_state {
+                        Some(craft_anything_ai::BackendKeyState::NeedsReentry) => {
+                            ui.label(
+                                RichText::new(tr(
+                                    "A key is saved for this AI, but not for this address, so it isn't sent. Enter it again above to use it here, or forget it if this server needs no key.",
+                                ))
+                                .color(t.warning),
+                            );
+                        }
+                        Some(craft_anything_ai::BackendKeyState::Unreadable) => {
+                            ui.label(
+                                RichText::new(tr("Whether a key is saved for this AI couldn't be read, so no saved key is sent. Unlock the system keychain, then reopen Settings."))
+                                    .color(t.warning),
+                            );
+                        }
+                        _ => {}
+                    }
                 });
             }
             ui.add_space(theme::space::MD);
@@ -2429,13 +2476,22 @@ mod tests {
                 .join("\n")
         };
 
-        app.backend_keys = Some(BTreeMap::from([("OpenAI test".to_string(), true)]));
+        app.backend_keys = Some(BTreeMap::from([("OpenAI test".to_string(), craft_anything_ai::BackendKeyState::Saved)]));
         let text = render(&mut app);
         assert!(text.contains("Key saved"), "a saved key says so: {text}");
         assert!(text.contains("Forget the key"), "and can be forgotten without removing the AI: {text}");
         assert!(text.contains("API key (stored in your system keychain)"), "and replaced without forgetting it first: {text}");
 
-        app.backend_keys = Some(BTreeMap::from([("OpenAI test".to_string(), false)]));
+        // A key saved before destinations were recorded, or for another address, is held back:
+        // Settings says it needs entering again, and it can still be forgotten.
+        app.backend_keys = Some(BTreeMap::from([("OpenAI test".to_string(), craft_anything_ai::BackendKeyState::NeedsReentry)]));
+        let text = render(&mut app);
+        assert!(text.contains("Saved key needs re-entry"), "a held-back key says so: {text}");
+        assert!(text.contains("isn't sent"), "and that it isn't sent: {text}");
+        assert!(text.contains("Forget the key"), "and can be forgotten: {text}");
+        assert!(!text.contains("Key saved"), "but not as a usable saved key: {text}");
+
+        app.backend_keys = Some(BTreeMap::from([("OpenAI test".to_string(), craft_anything_ai::BackendKeyState::Absent)]));
         let text = render(&mut app);
         assert!(text.contains("API key (stored in your system keychain)"), "a backend without one asks for it: {text}");
         assert!(text.contains("Save"));
@@ -2450,7 +2506,7 @@ mod tests {
             ssh_host: None,
             enabled: true,
         }];
-        app.backend_keys = Some(BTreeMap::from([("Local test".to_string(), false)]));
+        app.backend_keys = Some(BTreeMap::from([("Local test".to_string(), craft_anything_ai::BackendKeyState::Absent)]));
         let text = render(&mut app);
         assert!(text.contains("API key (stored in your system keychain)"), "a local server can take a key too: {text}");
 
@@ -2462,7 +2518,7 @@ mod tests {
             ssh_host: None,
             enabled: true,
         }];
-        app.backend_keys = Some(BTreeMap::from([("Agent test".to_string(), false)]));
+        app.backend_keys = Some(BTreeMap::from([("Agent test".to_string(), craft_anything_ai::BackendKeyState::Absent)]));
         let text = render(&mut app);
         assert!(!text.contains("Key saved"));
         assert!(!text.contains("Forget the key"));
@@ -2476,11 +2532,21 @@ mod tests {
 
         let mut app = demo::app(demo::engine(craft_anything_engine::Mode::Experienced, true));
         app.backend_keys_request = 2;
-        app.backend_keys = Some(BTreeMap::from([("OpenAI".to_string(), true)]));
-        app.handle_done(Finished { job: 1, result: Ok(Done::BackendKeys { request: 1, keys: BTreeMap::from([("OpenAI".to_string(), false)]) }) });
-        assert_eq!(app.backend_keys.as_ref().and_then(|keys| keys.get("OpenAI")), Some(&true), "the newer state stays");
-        app.handle_done(Finished { job: 2, result: Ok(Done::BackendKeys { request: 2, keys: BTreeMap::from([("OpenAI".to_string(), false)]) }) });
-        assert_eq!(app.backend_keys.as_ref().and_then(|keys| keys.get("OpenAI")), Some(&false), "the current check applies");
+        app.backend_keys = Some(BTreeMap::from([("OpenAI".to_string(), craft_anything_ai::BackendKeyState::Saved)]));
+        app.handle_done(Finished {
+            job: 1,
+            result: Ok(Done::BackendKeys { request: 1, keys: BTreeMap::from([("OpenAI".to_string(), craft_anything_ai::BackendKeyState::Absent)]) }),
+        });
+        assert_eq!(app.backend_keys.as_ref().and_then(|keys| keys.get("OpenAI")), Some(&craft_anything_ai::BackendKeyState::Saved), "the newer state stays");
+        app.handle_done(Finished {
+            job: 2,
+            result: Ok(Done::BackendKeys { request: 2, keys: BTreeMap::from([("OpenAI".to_string(), craft_anything_ai::BackendKeyState::Absent)]) }),
+        });
+        assert_eq!(
+            app.backend_keys.as_ref().and_then(|keys| keys.get("OpenAI")),
+            Some(&craft_anything_ai::BackendKeyState::Absent),
+            "the current check applies"
+        );
     }
 
     /// #3102: an AI whose key was just saved can be asked at once, so which keys are missing is read
@@ -2519,14 +2585,18 @@ mod tests {
             result: Ok(Done::BackendKeyResult {
                 request: 1,
                 name: "OpenAI".into(),
-                keys: BTreeMap::from([("OpenAI".to_string(), false)]),
+                keys: BTreeMap::from([("OpenAI".to_string(), craft_anything_ai::BackendKeyState::Absent)]),
                 error: Some("keychain is locked".into()),
                 saved_key: None,
                 forgot: false,
             }),
         });
         assert_eq!(app.backend_key_inputs.get("OpenAI").map(String::as_str), Some("sk-draft"), "a failure keeps the draft");
-        assert_eq!(app.backend_keys.as_ref().and_then(|keys| keys.get("OpenAI")), Some(&false), "a failure still refreshes the shown status");
+        assert_eq!(
+            app.backend_keys.as_ref().and_then(|keys| keys.get("OpenAI")),
+            Some(&craft_anything_ai::BackendKeyState::Absent),
+            "a failure still refreshes the shown status"
+        );
 
         app.backend_key_inputs.insert("OpenAI".into(), "sk-edited".into());
         app.handle_done(Finished {
@@ -2534,7 +2604,7 @@ mod tests {
             result: Ok(Done::BackendKeyResult {
                 request: 1,
                 name: "OpenAI".into(),
-                keys: BTreeMap::from([("OpenAI".to_string(), true)]),
+                keys: BTreeMap::from([("OpenAI".to_string(), craft_anything_ai::BackendKeyState::Saved)]),
                 error: None,
                 saved_key: Some("sk-saved".into()),
                 forgot: false,
@@ -2548,7 +2618,7 @@ mod tests {
             result: Ok(Done::BackendKeyResult {
                 request: 1,
                 name: "OpenAI".into(),
-                keys: BTreeMap::from([("OpenAI".to_string(), true)]),
+                keys: BTreeMap::from([("OpenAI".to_string(), craft_anything_ai::BackendKeyState::Saved)]),
                 error: None,
                 saved_key: Some("sk-saved".into()),
                 forgot: false,
@@ -2562,7 +2632,7 @@ mod tests {
             result: Ok(Done::BackendKeyResult {
                 request: 1,
                 name: "OpenAI".into(),
-                keys: BTreeMap::from([("OpenAI".to_string(), true)]),
+                keys: BTreeMap::from([("OpenAI".to_string(), craft_anything_ai::BackendKeyState::Saved)]),
                 error: Some("keychain is locked".into()),
                 saved_key: None,
                 forgot: true,
@@ -2575,7 +2645,7 @@ mod tests {
             result: Ok(Done::BackendKeyResult {
                 request: 1,
                 name: "OpenAI".into(),
-                keys: BTreeMap::from([("OpenAI".to_string(), false)]),
+                keys: BTreeMap::from([("OpenAI".to_string(), craft_anything_ai::BackendKeyState::Absent)]),
                 error: None,
                 saved_key: None,
                 forgot: true,
@@ -3292,13 +3362,19 @@ mod model_options_tests {
         assert!(h.state().hub.backends().iter().any(|b| b.name == "OpenAI"), "OpenAI backend was added");
         assert!(h.state().hub.saved_backend_key("OpenAI").unwrap(), "pasted key was saved to the key store");
         let store = KeyStore::file_only(keys_path.clone());
+        // The same provider default the test added above (no base address: OpenAI's own).
+        let openai_config =
+            BackendConfig { name: "OpenAI".into(), kind: BackendKind::Openai, model: "gpt-4o".into(), base_url: None, ssh_host: None, enabled: true };
+        let openai_entry = craft_anything_ai::BackendEntry { config: openai_config.clone(), options: Default::default() };
         assert_eq!(
-            store.resolve_with("OpenAI", BackendKind::Openai, |v| (v == "OPENAI_API_KEY").then(|| "sk-stale-env".into())).as_deref(),
+            store.resolve_for_with("OpenAI", &openai_entry, |v| (v == "OPENAI_API_KEY").then(|| "sk-stale-env".into())).as_deref(),
             Some("sk-custom-override"),
             "pasted key must win over a stale OPENAI_API_KEY environment variable"
         );
+        let unpasted_entry =
+            craft_anything_ai::BackendEntry { config: BackendConfig { name: "Unpasted".into(), ..openai_config }, options: Default::default() };
         assert_eq!(
-            store.resolve_with("Unpasted", BackendKind::Openai, |v| (v == "OPENAI_API_KEY").then(|| "sk-from-env".into())).as_deref(),
+            store.resolve_for_with("Unpasted", &unpasted_entry, |v| (v == "OPENAI_API_KEY").then(|| "sk-from-env".into())).as_deref(),
             Some("sk-from-env"),
             "a backend added without pasting still falls back to the environment variable"
         );

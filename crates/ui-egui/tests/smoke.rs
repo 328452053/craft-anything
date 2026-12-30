@@ -985,7 +985,7 @@ fn a_project_page_says_which_remote_builders_the_limit_can_hold() {
         });
         h.run_steps(2);
         let note = format!(
-            "{name} runs on another computer over SSH. When a build starts, Craft Anything asks it what it is billed to: if it uses an API key, its reported spending counts against this limit (checked between the builder's turns, so one turn may go over; an agent that takes a budget cap also stops itself at what is left). Builds on a plan don't count."
+            "{name} runs on another computer over SSH. When a build starts, Craft Anything asks it what it is billed to: if it uses an API key, its reported spending counts against this limit (checked between the builder's turns, so one turn may go over; an agent that takes a budget cap also stops itself at what is left). Builds on a plan don't count. With no limit set, builds go on without asking. With a limit set, a build whose billing can't be read asks first whether to go on without this limit, or stops under Auto mode. The same goes for a saved-key agent whose spending it doesn't report, which this limit can't hold."
         );
         assert!(h.query_by_label(&note).is_some(), "a remote {name} build is checked at the start");
     }
@@ -1015,7 +1015,7 @@ fn a_project_page_keeps_the_warning_for_a_remote_builder_that_cannot_be_asked() 
     h.run_steps(2);
     assert!(
         h.query_by_label(
-            "Gemini CLI runs on another computer over SSH, where Craft Anything can't ask whether it uses an API key, so this limit doesn't hold its builds."
+            "Gemini CLI runs on another computer over SSH, where Craft Anything can't ask whether it uses an API key, so this limit doesn't hold its builds. With no limit set, builds go on without asking. With a limit set, a build asks first whether to go on without this limit, or stops under Auto mode."
         )
         .is_some(),
         "an adapter with no remote billing check keeps the warning"

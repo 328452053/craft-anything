@@ -115,12 +115,15 @@ pub fn ask(
     let deep = settings.deep_mode;
     super::refuse_deep_session_reuse_in_clean_room(ws, &entry.config.model, &entry.options.args, deep)?;
     let cli = |resume: Option<String>| -> Box<dyn Conversation> {
+        let (key, key_notice, key_destination) = crate::cli_agents::acp::key_lookup(&hub.keys, &entry);
         let spec = CliSpec {
             question: true,
             deep,
             logs: logs.clone(),
             resume,
-            key: crate::cli_agents::acp::key_for(&hub.keys, &entry.config.model, &entry.config.name, entry.config.kind),
+            key,
+            key_notice,
+            key_destination,
             preamble: Some(PREAMBLE.into()),
             ..CliSpec::new(entry.config.clone(), entry.options.clone(), false, Some(ws.root.clone()))
         };
@@ -137,11 +140,15 @@ pub fn ask(
             let native_session = crate::cli_agents::adapter_for(&entry.config.model).resumes();
             let from = answered_from(session.as_deref(), native_session);
             let builder_session = session.clone();
+            let (key, key_notice, key_destination) = crate::cli_agents::acp::key_lookup(&hub.keys, &entry);
             let spec = CliSpec {
                 question: true,
                 deep,
                 logs: logs.clone(),
                 resume: session,
+                key,
+                key_notice,
+                key_destination,
                 preamble: Some(PREAMBLE.into()),
                 ..CliSpec::new(entry.config.clone(), entry.options.clone(), false, Some(ws.root.clone()))
             };

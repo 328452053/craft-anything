@@ -83,6 +83,37 @@ pub fn replaced_program(options: &BackendOptions, program: &str) -> Option<Strin
     (path.parent().is_some_and(|p| !p.as_os_str().is_empty()) && !path.exists()).then(|| saved.to_string())
 }
 
+/// The executable a local coding agent's key is bound to: the files that start for this backend
+/// (see [`program_of`] and `which::launch_files`), each as a canonical absolute path, so the usual
+/// program, its bare name, its full path and a symlink to the same file all name one key, and
+/// another file names another. A Windows npm shim is not itself what runs, so its target (and the
+/// interpreter that runs it) is named instead: a shim edited to run another target is another
+/// destination, though the shim's own path is unchanged. `None` when those files aren't on this
+/// computer, and for a relative program path (`bin/devin`, `./devin`, `~/devin`): the agent starts
+/// in the project folder, so such a path names another file in each project. `search` is the
+/// search path the name is looked up on.
+pub(crate) fn key_program(config: &BackendConfig, options: &BackendOptions, search: Option<std::ffi::OsString>) -> Option<String> {
+    let configured = options.command.as_deref().map(str::trim).unwrap_or_default();
+    let configured_path = Path::new(configured);
+    let relative = configured_path.parent().is_some_and(|p| !p.as_os_str().is_empty()) && !configured_path.is_absolute();
+    if relative {
+        return None;
+    }
+    let program = program_in_with_desktop(config, options, search.clone(), desktop_candidate).ok()?;
+    let found = craft_anything_platform::which::which_in(&program, search.clone()).into_iter().next()?;
+    let files = craft_anything_platform::which::launch_files(&found, search);
+    let mut named = Vec::with_capacity(files.len());
+    for file in files {
+        named.push(std::fs::canonicalize(file).ok()?.into_os_string().into_string().ok()?);
+    }
+    // One file is named as it always was, so a key saved for a plain executable keeps working.
+    // Several are length-prefixed, so no pair of paths can spell another set of files.
+    Some(match named.as_slice() {
+        [only] => only.clone(),
+        _ => named.iter().map(|path| format!("{}:{path}", path.len())).collect::<Vec<_>>().join("|"),
+    })
+}
+
 /// Resolve saved commands locally through the shared lookup, but leave SSH commands untouched.
 fn program_in(config: &BackendConfig, options: &BackendOptions, search: Option<std::ffi::OsString>) -> Result<String, ToolError> {
     program_in_with_desktop(config, options, search, desktop_candidate)
@@ -1008,6 +1039,12 @@ pub struct CliSpec {
     /// The backend's stored API key, for an ACP agent that asks the host to authenticate before a
     /// session opens (Devin). None for agents that sign in some other way.
     pub key: Option<String>,
+    /// Why a saved agent key is held back (see `acp::key_lookup`), shown if the agent refuses
+    /// for want of a key.
+    pub key_notice: Option<String>,
+    /// The destination `key` was checked against (see `acp::key_lookup`), rechecked at every
+    /// ACP process start.
+    pub key_destination: Option<String>,
     /// Where Claude Code's session costs are kept, so a resumed turn's cost is what it added
     /// ([`claude_cost`]). None: a resumed turn has no cost.
     pub cost_totals: Option<PathBuf>,
@@ -1070,6 +1107,8 @@ impl CliSpec {
             adapters: AgentAdapters::built_in(),
             question: false,
             key: None,
+            key_notice: None,
+            key_destination: None,
             command_limit: craft_anything_engine::settings::BuildSettings::default().command_limit(),
             spending_cap: None,
         }
@@ -1137,6 +1176,12 @@ fn acp_for(spec: &CliSpec) -> Option<AcpConversation> {
             .with_preamble(preamble)
             .with_logs(spec.logs.clone())
             .with_auth(auth)
+            .with_key_notice(spec.key_notice.clone())
+            .with_key_destination(
+                spec.key_destination
+                    .clone()
+                    .map(|destination| (crate::BackendEntry { config: spec.config.clone(), options: spec.options.clone() }, destination)),
+            )
             .with_deep(spec.deep),
     )
 }
@@ -1772,14 +1817,6 @@ fn run_cli(spec: &CliSpec, text: &str, retry: bool, tx: &Sender<AgentEvent>, sto
     }
 }
 
-/// What was kept of an output stream for the log: its start and, when it was longer than its cap,
-/// its end, where a program says why it stopped. Once the end is full, what came between them is
-/// gone; until then it goes on where the start stops, which may be in the middle of a line.
-fn kept_output(start: &[u8], end: &[u8]) -> Vec<u8> {
-    let gap: &[u8] = if end.len() < craft_anything_platform::process::TAIL_KEEP { b"" } else { b"\n[... output left out here ...]\n" };
-    [start, gap, end].concat()
-}
-
 /// What's needed to explain a failed CLI run: the command with the person's message left out, and
 /// where to write the log.
 struct FailureContext {
@@ -1790,6 +1827,8 @@ struct FailureContext {
     backend: String,
     cwd: Option<PathBuf>,
     logs: Option<PathBuf>,
+    /// The credential the run was given, which the log must not show.
+    known_secrets: Vec<String>,
 }
 
 impl FailureContext {
@@ -1816,6 +1855,7 @@ impl FailureContext {
             backend: spec.config.name.clone(),
             cwd: spec.project.clone().filter(|_| host.is_none()),
             logs: spec.logs.clone(),
+            known_secrets: spec.key.iter().cloned().collect(),
         }
     }
 
@@ -1847,8 +1887,9 @@ impl FailureContext {
             cwd: self.cwd.clone(),
             exit_code: out.and_then(|o| o.code),
             duration: out.map(|o| o.duration),
-            stdout: out.map(|o| kept_output(&o.stdout, &o.stdout_tail)).unwrap_or_default(),
-            stderr: out.map(|o| kept_output(&o.stderr, &o.stderr_tail)).unwrap_or_default(),
+            stdout: out.map(|o| crate::failure_log::kept_output(&o.stdout, &o.stdout_tail, &self.known_secrets)).unwrap_or_default(),
+            stderr: out.map(|o| crate::failure_log::kept_output(&o.stderr, &o.stderr_tail, &self.known_secrets)).unwrap_or_default(),
+            known_secrets: self.known_secrets.clone(),
         };
         match crate::failure_log::write(dir, &report) {
             Ok(path) => {
@@ -1862,11 +1903,15 @@ impl FailureContext {
         }
     }
 
-    fn exit_event(&self, agent: &str, out: &craft_anything_platform::Output) -> AgentEvent {
+    fn exit_event(&self, agent: &str, captured: &craft_anything_platform::Output) -> AgentEvent {
+        // Hidden before anything is clipped: a clip that cuts through the credential would leave a
+        // fragment of it at the start of a line, where the value itself no longer matches.
+        let out = &self.scrubbed_output(captured);
         let name = display_for(agent);
-        let plain = craft_anything_platform::process::nonzero_error_with(&name, out, Some(&self.command));
+        let command = self.scrubbed(&self.command);
+        let plain = craft_anything_platform::process::nonzero_error_with(&name, out, Some(&command));
         let excerpt = craft_anything_platform::process::output_excerpt(&out.end_text());
-        let (message, mut remediation) = match self.ssh_failure(out) {
+        let (message, remediation) = match self.ssh_failure(out) {
             Some(f) => {
                 let host = self.host.as_deref().unwrap_or_default();
                 let said = if excerpt.is_empty() { String::new() } else { format!("\n\nssh printed:\n{excerpt}") };
@@ -1874,7 +1919,11 @@ impl FailureContext {
             }
             None => (plain.message, plain.remediation.unwrap_or_default()),
         };
-        let (log, unsaved) = self.save(agent, Some(out), Some(&message));
+        // The agent's stderr, and the command shown, can carry the credential: hide it before the
+        // event is built, since the event sink doesn't scrub.
+        let message = self.scrubbed(&message);
+        let mut remediation = self.scrubbed(&remediation);
+        let (log, unsaved) = self.save(agent, Some(captured), Some(&message));
         if let Some(u) = unsaved {
             remediation.push_str(&format!("\n\n{u}"));
         }
@@ -1887,12 +1936,26 @@ impl FailureContext {
             Some(d) => format!("{}\n{d}", e.message),
             None => e.message.clone(),
         };
+        let message = self.scrubbed(&e.message);
         let (log, unsaved) = self.save_with(agent, None, None, Some(&text));
-        let remediation = match (e.remediation, unsaved) {
+        let remediation = match (e.remediation.map(|r| self.scrubbed(&r)), unsaved) {
             (Some(r), Some(u)) => Some(format!("{r}\n\n{u}")),
             (r, u) => r.or(u),
         };
-        AgentEvent::Error { message: e.message, remediation, log }
+        AgentEvent::Error { message, remediation, log }
+    }
+
+    /// `text` with the run's credential hidden, for anything that goes into an error event.
+    fn scrubbed(&self, text: &str) -> String {
+        crate::failure_log::scrubbed(text, &self.known_secrets)
+    }
+
+    /// `out` with the run's credential hidden in each stream and its kept end, so what is read from
+    /// it (the excerpt, the diagnosis, the message) is already clean before any line is clipped.
+    fn scrubbed_output(&self, out: &craft_anything_platform::Output) -> craft_anything_platform::Output {
+        let (stdout, stdout_tail) = crate::failure_log::scrubbed_parts(&out.stdout, &out.stdout_tail, &self.known_secrets);
+        let (stderr, stderr_tail) = crate::failure_log::scrubbed_parts(&out.stderr, &out.stderr_tail, &self.known_secrets);
+        craft_anything_platform::Output { stdout, stdout_tail, stderr, stderr_tail, ..out.clone() }
     }
 }
 
@@ -3269,6 +3332,61 @@ mod tests {
         assert!(message.contains("exit code 3: real reason"), "{message}");
         assert!(help.contains("first\nreal reason") && help.contains("claude -p '[your message, 24 characters]' --verbose"), "{help}");
         assert!(log.is_some());
+    }
+
+    /// What the agent printed can carry the credential it was given. The message and the fix shown
+    /// must not, and the rest of what it said must survive.
+    #[test]
+    fn an_exit_event_hides_the_credential_the_agent_printed() {
+        const SECRET: &str = "sk-SYNTH-KEY-0123456789";
+        let mut c = context(None, None);
+        c.known_secrets = vec![SECRET.into()];
+        c.command = format!("claude -p {SECRET} --verbose");
+        let ev = c.exit_event("claude-code", &failed(3, &format!("first\nreal reason {SECRET} here\n")));
+        let AgentEvent::Error { message, remediation, .. } = ev else { panic!("not an error") };
+        let help = remediation.unwrap();
+        assert!(!message.contains(SECRET) && !help.contains(SECRET), "{message} / {help}");
+        assert!(message.contains("exit code 3") && message.contains("real reason"), "{message}");
+        assert!(help.contains("first") && help.contains("here"), "{help}");
+    }
+
+    /// An error from a tool can name the credential too; the message and fix shown are scrubbed,
+    /// and ordinary text in them is kept.
+    #[test]
+    fn an_error_event_hides_the_credential_it_names() {
+        const SECRET: &str = "sk-SYNTH-KEY-0123456789";
+        let mut c = context(None, None);
+        c.known_secrets = vec![SECRET.into()];
+        let mut e = ToolError::invalid(format!("The provider rejected {SECRET} as expired"));
+        e.remediation = Some(format!("Check {SECRET} in settings, then try again"));
+        let AgentEvent::Error { message, remediation, .. } = c.error_event("claude-code", e) else { panic!("not an error") };
+        let help = remediation.unwrap();
+        assert!(!message.contains(SECRET) && !help.contains(SECRET), "{message} / {help}");
+        assert!(message.contains("as expired"), "{message}");
+        assert!(help.contains("in settings, then try again"), "{help}");
+    }
+
+    /// A line too long to show whole is clipped to its last characters. Here the clip falls inside
+    /// the credential, so the piece after the cut is left; no piece of the credential may reach the
+    /// message or the fix shown, and the text after the credential is kept. The value is synthetic.
+    #[test]
+    fn a_credential_split_by_the_line_clip_is_not_shown_in_the_error() {
+        const SECRET: &str = "sk-SYNTH-KEY-0123456789";
+        let mut c = context(None, None);
+        c.known_secrets = vec![SECRET.into()];
+        c.command = "claude --verbose".into();
+        let line = format!("{SECRET}{}real reason", " ".repeat(280));
+        let ev = c.exit_event("claude-code", &failed(3, &format!("first\n{line}\n")));
+        let AgentEvent::Error { message, remediation, .. } = ev else { panic!("not an error") };
+        let help = remediation.unwrap();
+        for start in 1..SECRET.len() {
+            let fragment = &SECRET[start..];
+            if fragment.len() < 6 {
+                continue;
+            }
+            assert!(!message.contains(fragment) && !help.contains(fragment), "{fragment} was shown: {message} / {help}");
+        }
+        assert!(message.contains("real reason") && help.contains("real reason"), "the text after the credential was lost: {message} / {help}");
     }
 
     #[test]
