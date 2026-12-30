@@ -425,19 +425,53 @@ pub fn built_by(app: &mut CraftApp, ui: &mut Ui) {
     let automatic = trf("Automatic ({name})", &[("name", &default)]);
     let shown = app.state.make.ai.clone().unwrap_or_else(|| automatic.clone());
     ui.label(RichText::new(tr("Built by")).size(theme::BODY).color(t.text_dim));
+    // Read before the drop-down is shown, so a request from assistive technology opens or closes
+    // it in this frame. Expand and Collapse set the open state rather than toggle it: egui's own
+    // toggle runs on Click only, so the two cannot cancel out, and a request seen again in a second
+    // pass of the frame leaves the same state.
+    // The drop-down's id is the one `ComboBox::from_id_salt` gives: it hashes the salt as an `IdSalt`,
+    // which differs from hashing the bare string, so the id must be made the same way.
+    let combo_id = ui.make_persistent_id(egui::IdSalt::new("built-by"));
+    let popup_id = combo_id.with("popup");
+    if ui.input(|i| i.has_accesskit_action_request(combo_id, egui::accesskit::Action::Expand)) {
+        egui::Popup::open_id(ui.ctx(), popup_id);
+    }
+    if ui.input(|i| i.has_accesskit_action_request(combo_id, egui::accesskit::Action::Collapse)) {
+        egui::Popup::close_id(ui.ctx(), popup_id);
+    }
+    let was_open = egui::ComboBox::is_open(ui.ctx(), combo_id);
     let mut pick = None;
-    let r = widgets::dropdown("built-by").selected_text(shown).width(220.0).show_ui(ui, |ui| {
-        if widgets::menu_item(ui, app.state.make.ai.is_none(), automatic).on_hover_text(tr("Whatever Settings → AI builds with.")).clicked() {
+    let r = widgets::dropdown("built-by").selected_text(shown.clone()).width(220.0).show_ui(ui, |ui| {
+        if widgets::list_option(ui, app.state.make.ai.is_none(), automatic).on_hover_text(tr("Whatever Settings → AI builds with.")).clicked() {
             pick = Some(None);
         }
         for c in &choices {
             let note = if c.found { format!("{} · {}", c.detail, tr("found on this computer; set up when you start")) } else { c.detail.clone() };
-            if widgets::menu_item(ui, app.state.make.ai.as_ref() == Some(&c.name), &c.name).on_hover_text(note).clicked() {
+            if widgets::list_option(ui, app.state.make.ai.as_ref() == Some(&c.name), &c.name).on_hover_text(note).clicked() {
                 pick = Some(Some(c.name.clone()));
             }
         }
     });
-    widgets::named(r.response, "Built by");
+    // A pick closes the list. egui closes a list only on a pointer click, but an assistive-technology
+    // or keyboard pick arrives as a click without a pointer press, so the list would stay open.
+    if pick.is_some() {
+        egui::Popup::close_id(ui.ctx(), r.response.id.with("popup"));
+    }
+    // A pick or Escape closes the list, and the focused row goes with it: hand focus back to the
+    // drop-down, so a keyboard user is not left with none. Nothing holding focus means the row went
+    // with the list; a click elsewhere holds focus on its own widget and is left alone.
+    let focus_lost = ui.memory(|m| m.focused().is_none());
+    if was_open && (pick.is_some() || focus_lost) && !egui::ComboBox::is_open(ui.ctx(), combo_id) {
+        r.response.request_focus();
+    }
+    // The name carries the choice, so a screen reader says who builds; the value is the same text.
+    let open = egui::ComboBox::is_open(ui.ctx(), r.response.id);
+    let name = trf("Built by: {choice}", &[("choice", &shown)]);
+    ui.ctx().accesskit_node_builder(r.response.id, |b| {
+        b.set_label(name);
+        b.set_expanded(open);
+        b.add_action(if open { egui::accesskit::Action::Collapse } else { egui::accesskit::Action::Expand });
+    });
     if let Some(p) = pick {
         app.state.make.ai = p;
     }

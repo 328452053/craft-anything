@@ -497,7 +497,7 @@ fn missing_helper_error(nightly: bool) -> ToolError {
             ErrorCode::EngineMissing,
             "Building isn't available in nightly builds yet: this nightly doesn't include Craft Anything's helper program (craft-anything-cli), so the builder can't start.",
         )
-        .with_remediation("Use a release build of Craft Anything to build. On Linux, the nightly AppImage also includes the helper.");
+        .with_remediation("Use a release build of Craft Anything to build. On Linux, the nightly AppImage or .deb also includes the helper.");
     }
     ToolError::new(ErrorCode::EngineMissing, "Craft Anything's helper program (craft-anything-cli) is missing, so the builder can't start.")
         .with_remediation(REINSTALL)
@@ -4266,7 +4266,7 @@ echo '{"type":"turn.completed","usage":{"input_tokens":1,"output_tokens":1}}'
         assert_eq!(nightly.code, ErrorCode::EngineMissing);
         assert!(nightly.message.contains("Building isn't available in nightly builds yet"), "{nightly:?}");
         let advice = nightly.remediation.as_deref().unwrap_or_default();
-        assert!(advice.contains("release build") && advice.contains("AppImage"), "{nightly:?}");
+        assert!(advice.contains("release build") && advice.contains("AppImage") && advice.contains(".deb"), "{nightly:?}");
         assert!(!advice.to_lowercase().contains("install") && !advice.to_lowercase().contains("reinstall"), "{nightly:?}");
         assert!(!none.message.contains("nightly"), "{none:?}");
 
