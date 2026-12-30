@@ -811,6 +811,14 @@ fn configured_continues(args: &[String]) -> bool {
     args.iter().any(|a| a == "--continue" || a == "-c")
 }
 
+/// The original a project rebuilds, when it's on this computer, so the agent's tool server may read it.
+fn local_original(ws: &Workspace) -> Option<PathBuf> {
+    match &ws.manifest.target {
+        TargetRef::Local { path } => Some(path.clone()),
+        _ => None,
+    }
+}
+
 /// Refuse saved Claude Code arguments that would continue the project's Deep session in Clean
 /// room: a `--resume` of its id or a `--continue`/`-c` of the latest conversation bypasses the
 /// mode filter and carries what that session read.
@@ -1089,6 +1097,7 @@ impl Worker {
             builder: Some(Builder { investigation: Some(ws.investigation_dir()), inbox: ws.inbox_dir() }),
             deep,
             targets,
+            original: local_original(ws),
             logs: Some(crate::failure_log::dir_in(&config_dir)),
             key,
             key_notice,

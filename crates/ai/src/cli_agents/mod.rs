@@ -539,7 +539,7 @@ fn automation_root_args(read_roots: &[PathBuf], write_root: &Path) -> Vec<String
 /// writes into: for a builder, the folder that holds its investigation and its inbox (the builder's
 /// project, since the inbox is beside the investigation, not inside it), else the working folder.
 /// The read roots are the write root, the project, the inbox, the working folder and the folder each
-/// shared target really is in (a link is followed first). Only folders that exist are used, since
+/// shared target and a rebuild's original really is in (a link is followed first). Only folders that exist are used, since
 /// the server refuses a root that doesn't (and this never creates one). Without an existing candidate
 /// for the write root, the current folder, else the temp folder.
 fn automation_folders(spec: &CliSpec, project: Option<&Path>, inbox: Option<&Path>) -> (Vec<PathBuf>, PathBuf) {
@@ -558,7 +558,10 @@ fn automation_folders(spec: &CliSpec, project: Option<&Path>, inbox: Option<&Pat
         .iter()
         .rev()
         .take(128)
-        .filter_map(|t| std::fs::canonicalize(&t.path).ok())
+        .map(|t| t.path.as_path())
+        // Deep mode only: in Clean room the original stays out of reach, so its folder is no root.
+        .chain(spec.deep.then_some(spec.original.as_deref()).flatten())
+        .filter_map(|path| std::fs::canonicalize(path).ok())
         // A directory target's folder is itself (a filesystem root has no parent to take).
         .filter_map(|resolved| if resolved.is_dir() { Some(resolved) } else { resolved.parent().map(Path::to_path_buf) })
         .collect();
@@ -1076,6 +1079,10 @@ pub struct CliSpec {
     pub project: Option<PathBuf>,
     /// The desktop's open targets, active last; the MCP child restores them before serving.
     pub targets: Vec<craft_anything_engine::target::TargetContext>,
+    /// The program or folder a rebuild reproduces, when it's on this computer. It is never opened
+    /// in the session, so it isn't in `targets`; its folder is still a read root, so the builder's
+    /// tool server can open it.
+    pub original: Option<PathBuf>,
     /// Build mode: the agent may edit files in the working folder.
     pub builder: Option<Builder>,
     /// A saved agent session to continue.
@@ -1158,6 +1165,7 @@ impl CliSpec {
             beginner,
             project,
             targets: Vec::new(),
+            original: None,
             builder: None,
             resume: None,
             deep: false,
@@ -3649,6 +3657,37 @@ mod tests {
         assert!(!reads.contains(&inbox), "the inbox doesn't exist yet, so it isn't a root: {reads:?}");
         assert!(reads.iter().all(|r| r.is_dir()), "every root exists: {reads:?}");
         assert!(m.args.windows(2).any(|w| w[0] == "--project" && w[1] == investigation.display().to_string()));
+    }
+
+    /// A rebuild's original isn't open in the session, so it isn't a shared target; its folder is
+    /// still a read root, or the builder's tool server refuses to open the program it rebuilds.
+    #[test]
+    fn a_rebuilds_original_is_inside_the_read_roots() {
+        let dir = tempfile::tempdir().unwrap();
+        let ws = dir.path().join("ws");
+        let investigation = ws.join("investigation.cany");
+        let elsewhere = dir.path().join("elsewhere");
+        for folder in [&investigation, &elsewhere] {
+            std::fs::create_dir_all(folder).unwrap();
+        }
+        let original = elsewhere.join("program.exe");
+        std::fs::write(&original, b"MZ").unwrap();
+        let config =
+            BackendConfig { name: "Local".into(), kind: BackendKind::AgentCli, model: "claude-code".into(), base_url: None, ssh_host: None, enabled: true };
+        let mut spec = CliSpec::new(config, BackendOptions::default(), false, Some(ws.clone()));
+        spec.builder = Some(Builder { investigation: Some(investigation), inbox: ws.join("inbox") });
+        spec.original = Some(original.clone());
+        spec.deep = true;
+        let reads_of = |spec: &CliSpec| -> Vec<PathBuf> {
+            mcp_for(spec, false).args.windows(2).filter(|w| w[0] == "--automation-read-root").map(|w| PathBuf::from(&w[1])).collect()
+        };
+        let real = std::fs::canonicalize(&original).unwrap();
+        let reads = reads_of(&spec);
+        assert!(reads.iter().any(|r| real.starts_with(r) && !ws.starts_with(r)), "the original's own folder is a root: {reads:?}");
+        // Clean room keeps the original out of reach: its folder is not a root there.
+        spec.deep = false;
+        let reads = reads_of(&spec);
+        assert!(!reads.iter().any(|r| real.starts_with(r) && !ws.starts_with(r)), "no root reaches the original in Clean room: {reads:?}");
     }
 
     /// A shared target opened through a link is read where the file really is: the server's startup

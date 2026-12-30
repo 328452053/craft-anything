@@ -119,6 +119,7 @@ pub fn ask(
         let spec = CliSpec {
             question: true,
             deep,
+            original: super::local_original(ws),
             logs: logs.clone(),
             resume,
             key,
@@ -144,6 +145,7 @@ pub fn ask(
             let spec = CliSpec {
                 question: true,
                 deep,
+                original: super::local_original(ws),
                 logs: logs.clone(),
                 resume: session,
                 key,
