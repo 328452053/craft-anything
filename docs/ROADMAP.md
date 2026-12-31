@@ -3270,6 +3270,13 @@ surfaces stay in the app, as do edits that depend on per-event focus.
 - [ ] Tabs, popovers, dialogs, the command palette and Settings
 - [ ] The sidebar and the side panel on Craft UI's panels, or a written reason they stay the
       app's own
+- [ ] The conversation is a virtualised list, as a recycler view is: a frame lays out and paints
+      only the messages in and near view, whatever the conversation's length, also with the
+      keyboard in it, text selected, a width change or an accessibility client attached (on
+      Windows any program's first question about the window turns that on for good). It sits on
+      Craft UI's collection contract, whose list is virtualised, extended there for rows of
+      different heights, a held place while heights are measured, and jumps to a row; a test
+      counts the rows laid out with 40 and with 4,000 messages
 - [ ] What the redesign built that Craft UI lacks (the scroll bar with its rail, the selection
       column, the "needs you" region, the one motion helper) is offered to storytold/craft-libs,
       each as its own PR there, instead of staying an app copy
