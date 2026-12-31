@@ -769,17 +769,13 @@ impl Activity {
         Activity { file: inbox.join(ACTIVITY).join(format!("{}-{}.txt", std::process::id(), next_counter())) }
     }
 
-    /// Keep one notice per approval kind until the next build clears the activity folder.
-    pub(crate) fn approval_refused(inbox: &Path, kind: crate::workspace::ActionKind) {
+    /// Keep one notice per approval kind until the next build clears the activity folder: why it
+    /// was refused (the project's own choice when `chosen`, else Auto mode's default) and how to
+    /// change that.
+    pub(crate) fn approval_refused(inbox: &Path, kind: crate::workspace::ActionKind, chosen: bool) {
         let path = inbox.join(ACTIVITY).join(format!("approval-{}.txt", kind.name()));
-        Self::write(
-            &path,
-            &format!(
-                "The builder was refused permission for {}. To ask before trying again, use Approvals or type /approvals {} ask.",
-                kind.what(),
-                kind.name()
-            ),
-        );
+        let why = if chosen { "This project's approvals refuse it. To be asked instead" } else { "Auto mode refuses this unless you choose otherwise" };
+        Self::write(&path, &format!("The builder was refused permission for {}. {why}: use Approvals, or type /approvals {} ask.", kind.what(), kind.name()));
     }
 
     /// Say `line`, in place of what this wait said before.

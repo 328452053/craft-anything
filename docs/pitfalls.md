@@ -1374,6 +1374,14 @@ spaces, a link swapped before a `cd`, ordinary separator deletes, a shell name a
 unexpanded `$VAR`/`%VAR%` target, a `CDPATH` assignment, an attached `&`, a grouped command, a
 relative delete after each mover, and each spelling of `cd` and of the delete command.
 
+**Teaching the delete guard an exception.** The guard sometimes refuses a harmless shell command.
+Proving such a command harmless by reading it whole, with only known programs and options, was tried
+and withdrawn (#3466): each review found another way a "known" command ran something nobody had
+checked. The reader counted on something the shell might not have done, a file the command wrote was
+then run by a program it allowed, or a path led somewhere else for the shell than for the reader.
+Answer a false refusal in this guard by telling the person why it was refused and letting them choose
+Ask, not by teaching the guard an exception.
+
 **A lexical check on an untrusted path.** The asset tools checked a builder's `save_as` (and a
 picture to read) only with `resolve` and `inside`, which compare text: a link inside app/ led out
 of it, `Reference/x.png` reached the project's `reference/` on macOS and Windows, and Windows reads

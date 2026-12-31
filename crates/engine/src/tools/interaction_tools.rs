@@ -501,9 +501,9 @@ fn approve_with_from(approval: ApprovalRequest<'_>, cancelled: &dyn Fn() -> bool
     match outcome_from(ws.as_ref(), auto_mode, tool, input, from) {
         Outcome::Allow => Ok(Ok(())),
         Outcome::Refuse(why) => Ok(Err(why)),
-        Outcome::RefuseKind { why, kind } => {
+        Outcome::RefuseKind { why, kind, chosen } => {
             if let Some(inbox) = inbox {
-                crate::inbox::Activity::approval_refused(inbox.dir(), kind);
+                crate::inbox::Activity::approval_refused(inbox.dir(), kind, chosen);
             }
             Ok(Err(why))
         }
@@ -533,6 +533,8 @@ enum Outcome {
     RefuseKind {
         why: String,
         kind: ActionKind,
+        /// The project chose this; otherwise it is Auto mode's default.
+        chosen: bool,
     },
     /// A card for the person, and what "always for this project" on it keeps.
     Ask {
@@ -569,7 +571,7 @@ fn outcome_from(ws: Option<&Workspace>, auto_mode: bool, tool: &str, input: &Val
     }
     match approval {
         Approval::Allow => Outcome::Allow,
-        Approval::Refuse => Outcome::RefuseKind { why: refusal(kind, chosen.is_some()), kind },
+        Approval::Refuse => Outcome::RefuseKind { why: refusal(kind, chosen.is_some()), kind, chosen: chosen.is_some() },
         Approval::Ask => Outcome::Ask { title, remember: if remembers_actions(kind) { Remember::Action(action) } else { Remember::Kind(kind) } },
     }
 }
@@ -4330,9 +4332,27 @@ mod tests {
         let lines = crate::inbox::activity(&inbox);
         assert_eq!(lines.len(), 1);
         assert!(lines[0].1.contains("/approvals publish ask"));
+        assert!(lines[0].1.contains("Auto mode refuses"), "says why: {}", lines[0].1);
         assert!(Inbox::new(&inbox).pending().is_empty());
         crate::inbox::clear_activity(&inbox);
         assert!(crate::inbox::activity(&inbox).is_empty());
+    }
+
+    #[test]
+    fn a_refusal_the_person_chose_is_not_blamed_on_auto_mode() {
+        let (_directory, mut workspace) = ws();
+        let inbox = workspace.inbox_dir();
+        workspace
+            .set_person(|m| {
+                m.approvals.insert(ActionKind::Publish, Approval::Refuse);
+            })
+            .unwrap();
+        let input = json!({"command": "git push origin main"});
+        for auto_mode in [true, false] {
+            assert!(approve_with(Some(Inbox::new(&inbox)), auto_mode, false, "Bash", &input, &|| false, &mut || {}).unwrap().is_err());
+            let (_, line) = crate::inbox::activity(&inbox).remove(0);
+            assert!(!line.contains("Auto mode") && line.contains("/approvals publish ask"), "{line}");
+        }
     }
 
     #[test]
