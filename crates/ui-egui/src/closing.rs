@@ -54,6 +54,44 @@ mod tests {
         assert_eq!(hidden, 1);
     }
 
+    /// One frame of the main window while it is hidden: eframe runs `logic` but skips `ui`.
+    fn hidden_frame(ctx: &egui::Context, close: bool, run: impl FnOnce(&egui::Context)) -> bool {
+        let mut input = egui::RawInput::default();
+        if close {
+            input.viewports.entry(egui::ViewportId::ROOT).or_default().events.push(egui::ViewportEvent::Close);
+        }
+        let output = ctx.run_logic(&input, run);
+        output.viewport_commands.get(&egui::ViewportId::ROOT).is_some_and(|c| c.contains(&egui::ViewportCommand::CancelClose))
+    }
+
+    #[test]
+    fn the_close_button_hides_a_hidden_app_and_keeps_it_running() {
+        let ctx = egui::Context::default();
+        let mut hidden = 0;
+        let cancelled = hidden_frame(&ctx, true, |ctx| {
+            keep_running(ctx, || {
+                hidden += 1;
+                true
+            })
+        });
+        assert!(cancelled, "the app keeps running");
+        assert_eq!(hidden, 1);
+    }
+
+    #[test]
+    fn quit_ends_a_hidden_app() {
+        let ctx = egui::Context::default();
+        hidden_frame(&ctx, false, quit);
+        let mut hidden = false;
+        let cancelled = hidden_frame(&ctx, true, |ctx| {
+            keep_running(ctx, || {
+                hidden = true;
+                true
+            })
+        });
+        assert!(!cancelled && !hidden, "Quit isn't turned into a hide");
+    }
+
     #[test]
     fn quit_ends_the_app() {
         let ctx = egui::Context::default();

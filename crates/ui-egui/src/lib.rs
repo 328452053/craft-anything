@@ -3116,6 +3116,11 @@ pub fn guard_ui(ui: &mut egui::Ui, what: &str, f: impl FnOnce(&mut egui::Ui)) {
 
 impl eframe::App for CraftApp {
     fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        // macOS: the close button hides the app, which keeps running in the Dock. This runs in
+        // `logic` rather than `ui`, because eframe skips `ui` while the window is hidden, and a
+        // close (for example Accessibility's AXClose) then has to be kept here too.
+        #[cfg(target_os = "macos")]
+        closing::keep_running(ctx, craft_anything_platform::window::hide_this_app);
         self.background(ctx);
         self.background_done = true;
     }
@@ -3133,9 +3138,6 @@ impl eframe::App for CraftApp {
                 ui.ctx().request_repaint();
             }
         }
-        // macOS: the close button hides the app, which keeps running in the Dock.
-        #[cfg(target_os = "macos")]
-        closing::keep_running(ui.ctx(), craft_anything_platform::window::hide_this_app);
         self.show(ui);
     }
 
