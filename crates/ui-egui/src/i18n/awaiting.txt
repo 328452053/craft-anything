@@ -266,3 +266,5 @@ Whether a key is saved for this AI couldn't be read, so no saved key is sent. Un
 It ran and finished.
 Built by: {choice}
 Questions about this need an AI set up.
+Choose a builder
+Choosing a builder stopped before a builder was chosen.
