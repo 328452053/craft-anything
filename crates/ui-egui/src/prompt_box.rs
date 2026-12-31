@@ -460,7 +460,7 @@ mod tests {
 
     #[test]
     fn reported_text_height_matches_the_space_the_prompt_uses() {
-        let mut h = egui_kittest::Harness::new_ui_state(
+        let mut h = crate::test_harness::builder().build_ui_state(
             |ui, (text, text_height, box_height): &mut (String, f32, f32)| {
                 let response = ui.scope(|ui| {
                     show(
@@ -535,7 +535,7 @@ mod tests {
     fn picture_tiles_sit_side_by_side_in_one_row() {
         use egui_kittest::kittest::Queryable as _;
         let files: Vec<PathBuf> = ["a.png", "b.png", "c.png"].map(PathBuf::from).to_vec();
-        let mut h = egui_kittest::Harness::new_ui_state(
+        let mut h = crate::test_harness::builder().build_ui_state(
             move |ui, text: &mut String| {
                 let tex = ui.ctx().load_texture("tile", egui::ColorImage::filled([4, 2], egui::Color32::RED), egui::TextureOptions::LINEAR);
                 let previews = vec![Some(tex); 3];
@@ -570,7 +570,7 @@ mod tests {
     fn an_attached_video_shows_by_name_and_says_the_builder_gets_the_file() {
         use egui_kittest::kittest::Queryable as _;
         for (files, video) in [(vec![PathBuf::from("bug.mp4"), PathBuf::from("a.png")], true), (vec![PathBuf::from("a.png")], false)] {
-            let mut h = egui_kittest::Harness::new_ui_state(
+            let mut h = crate::test_harness::builder().build_ui_state(
                 move |ui, text: &mut String| {
                     // No previews: a video never has one, and a picture shows by name until decoded.
                     let b = PromptBox {
@@ -647,7 +647,6 @@ mod tests {
     /// the button says Pausing… and a second click does nothing.
     #[test]
     fn the_pause_button_is_named_and_says_when_it_was_pressed() {
-        use egui_kittest::Harness;
         use egui_kittest::kittest::Queryable as _;
         #[derive(Default)]
         struct Screen {
@@ -678,7 +677,7 @@ mod tests {
                 });
             }
         }
-        let mut h = Harness::builder().with_size(egui::vec2(800.0, 400.0)).build_eframe(|cc| {
+        let mut h = crate::test_harness::builder().with_size(egui::vec2(800.0, 400.0)).build_eframe(|cc| {
             crate::CraftApp::setup_context(&cc.egui_ctx);
             Screen::default()
         });

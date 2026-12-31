@@ -299,7 +299,7 @@ mod tests {
 
     /// A text box shown each frame; `.1` counts the frames that asked for a pasted picture.
     fn text_box(text: &str) -> egui_kittest::Harness<'static, (String, usize)> {
-        let mut h = egui_kittest::Harness::new_ui_state(
+        let mut h = crate::test_harness::builder().build_ui_state(
             |ui, (text, pictures): &mut (String, usize)| {
                 ui.add(egui::TextEdit::multiline(text).hint_text("Message"));
                 *pictures += usize::from(crate::paste::picture_wanted(ui.ctx()));

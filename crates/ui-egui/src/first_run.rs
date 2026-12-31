@@ -532,7 +532,7 @@ mod tests {
         app.state.backend = Some(selected.suggestion.name.clone());
         app.detected = Some(vec![detected("Fixture harness A"), selected]);
         let mut initialized = false;
-        Harness::builder().with_size(size).with_pixels_per_point(zoom).build_ui_state(
+        crate::test_harness::builder().with_size(size).with_pixels_per_point(zoom).build_ui_state(
             move |ui, app| {
                 if initialized {
                     show(app, ui);

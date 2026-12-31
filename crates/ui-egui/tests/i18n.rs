@@ -1,5 +1,7 @@
 //! Keep locale-changing UI checks in one integration-test executable: i18n is process-wide.
 
+mod support;
+
 use craft_anything_engine::{Mode, Session, Settings};
 use craft_anything_ui_egui::{CraftApp, demo, i18n};
 use egui_kittest::Harness;
@@ -11,7 +13,7 @@ fn harness(mut settings: Settings, dir: &Path) -> Harness<'static, CraftApp> {
     // Keep every engine path under the test directory, including after a saved-settings reload.
     settings.engines.store_dir = Some(dir.join("engines"));
     settings.projects_dir = Some(dir.join("projects"));
-    Harness::builder().with_size(egui::vec2(1280.0, 1120.0)).with_max_steps(32).build_eframe(move |cc| {
+    support::builder().with_size(egui::vec2(1280.0, 1120.0)).with_max_steps(32).build_eframe(move |cc| {
         CraftApp::setup_context(&cc.egui_ctx);
         let engine = demo::engine(Mode::Beginner, true);
         {

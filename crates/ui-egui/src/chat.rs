@@ -857,10 +857,10 @@ mod tests {
     /// #825: the person's message and the answer each have a button that copies all of it.
     #[test]
     fn a_message_is_copied_whole() {
-        use egui_kittest::{Harness, kittest::Queryable};
+        use egui_kittest::kittest::Queryable;
         let text = "Run `cargo build` in the app folder,\nthen open it.";
         for item in [ChatItem::User(text.into()), ChatItem::Assistant { text: text.into(), backend: None, streaming: false }] {
-            let mut h = Harness::builder().build_ui(move |ui| {
+            let mut h = crate::test_harness::builder().build_ui(move |ui| {
                 theme::install_fonts(ui.ctx());
                 // As the app sets up: without them an icon draws a warning sign its fonts lack.
                 egui_extras::install_image_loaders(ui.ctx());

@@ -1,6 +1,8 @@
 //! The request figures in the app without a screen, with an AI call against a stand-in server.
 //! The request table is the whole process's, so this binary holds one test.
 
+mod support;
+
 use craft_anything_ai::{BackendConfig, BackendEntry, BackendKind, BackendOptions, Conversation};
 use craft_anything_engine::Mode;
 use craft_anything_testkit::http::read_request;
@@ -94,7 +96,7 @@ fn finish(h: &mut Harness<'static, CraftApp>, chat: &mut Box<dyn Conversation>) 
 
 #[test]
 fn the_title_bar_shows_the_request_figures_after_the_first_request() {
-    let mut h = Harness::builder().with_size(egui::vec2(1280.0, 820.0)).with_max_steps(32).build_eframe(|cc| {
+    let mut h = support::builder().with_size(egui::vec2(1280.0, 820.0)).with_max_steps(32).build_eframe(|cc| {
         CraftApp::setup_context(&cc.egui_ctx);
         demo::app(demo::engine(Mode::Beginner, true))
     });

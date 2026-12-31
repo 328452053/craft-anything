@@ -1,6 +1,8 @@
 //! Every control a keyboard can reach has a name a screen reader can say, and text that opens a
 //! page is a link (WCAG 4.1.2, #2813). Each main screen is drawn and its AccessKit tree walked.
 
+mod support;
+
 use craft_anything_engine::Mode;
 use craft_anything_ui_egui::state::{Screen, SettingsTab};
 use craft_anything_ui_egui::{CraftApp, demo};
@@ -9,7 +11,7 @@ use egui_kittest::Harness;
 use egui_kittest::kittest::{By, NodeT, Queryable};
 
 fn harness(make: impl FnOnce() -> CraftApp + 'static) -> Harness<'static, CraftApp> {
-    let mut h = Harness::builder().with_size(egui::vec2(1280.0, 820.0)).with_max_steps(32).build_eframe(move |cc| {
+    let mut h = support::builder().with_size(egui::vec2(1280.0, 820.0)).with_max_steps(32).build_eframe(move |cc| {
         CraftApp::setup_context(&cc.egui_ctx);
         make()
     });

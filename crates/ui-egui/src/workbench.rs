@@ -1281,11 +1281,11 @@ mod tests {
     /// A narrow strip shows only icons; the focused tab shows its title without the pointer on it.
     #[test]
     fn an_icon_only_tab_shows_its_title_while_it_has_focus() {
-        use egui_kittest::{Harness, kittest::Queryable};
+        use egui_kittest::kittest::Queryable;
         let tabs = [("search", "Inspector"), ("shield-check", "Evidence"), ("circle-help", "Unknowns")];
         // Fonts installed in a pass bind from the next one: draw from the second pass.
         let mut fonts = false;
-        let mut h = Harness::builder().with_size(egui::vec2(120.0, 80.0)).build_ui(move |ui| {
+        let mut h = crate::test_harness::builder().with_size(egui::vec2(120.0, 80.0)).build_ui(move |ui| {
             if !std::mem::replace(&mut fonts, true) {
                 crate::theme::install_fonts(ui.ctx());
                 return;
@@ -1301,7 +1301,7 @@ mod tests {
     /// Narrower than even the icons, the strip scrolls: a tab past the edge comes into view and can be picked.
     #[test]
     fn a_strip_narrower_than_its_icons_still_reaches_the_last_tab() {
-        use egui_kittest::{Harness, kittest::Queryable};
+        use egui_kittest::kittest::Queryable;
         let tabs = [
             ("search", "Inspector"),
             ("shield-check", "Evidence"),
@@ -1314,7 +1314,7 @@ mod tests {
         let picked = std::rc::Rc::new(std::cell::Cell::new(None));
         let seen = picked.clone();
         let mut fonts = false;
-        let mut h = Harness::builder().with_size(egui::vec2(150.0, 80.0)).build_ui(move |ui| {
+        let mut h = crate::test_harness::builder().with_size(egui::vec2(150.0, 80.0)).build_ui(move |ui| {
             if !std::mem::replace(&mut fonts, true) {
                 crate::theme::install_fonts(ui.ctx());
                 return;

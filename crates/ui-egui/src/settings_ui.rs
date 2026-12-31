@@ -2748,7 +2748,7 @@ mod tests {
     #[test]
     fn identical_model_names_are_shown_once_in_the_shared_picker() {
         use craft_anything_ai::{AgentModel, BackendEntry, ModelContext};
-        use egui_kittest::{Harness, kittest::Queryable};
+        use egui_kittest::kittest::Queryable;
         let context = ModelContext {
             backend: BackendEntry {
                 config: BackendConfig {
@@ -2775,7 +2775,7 @@ mod tests {
         };
         // Fonts installed in a pass bind from the next one: draw from the second pass.
         let mut fonts = false;
-        let mut harness = Harness::builder().build_ui(move |ui| {
+        let mut harness = crate::test_harness::builder().build_ui(move |ui| {
             if !std::mem::replace(&mut fonts, true) {
                 theme::install_fonts(ui.ctx());
                 return;
@@ -2792,7 +2792,7 @@ mod tests {
     #[test]
     fn shared_picker_warnings_name_the_configured_agent() {
         use craft_anything_ai::{BackendEntry, ModelContext};
-        use egui_kittest::{Harness, kittest::Queryable};
+        use egui_kittest::kittest::Queryable;
         for (agent, name) in [("copilot", "GitHub Copilot"), ("opencode", "OpenCode")] {
             let context = ModelContext {
                 backend: BackendEntry {
@@ -2810,7 +2810,7 @@ mod tests {
             };
             let mut picker = AgentModelPicker { request: 1, context, model: Some("missing-model".into()), thinking: None, result: Some(Ok(Vec::new())) };
             let mut fonts = false;
-            let harness = Harness::builder().build_ui(move |ui| {
+            let harness = crate::test_harness::builder().build_ui(move |ui| {
                 if !std::mem::replace(&mut fonts, true) {
                     theme::install_fonts(ui.ctx());
                     return;
@@ -3222,10 +3222,7 @@ mod model_options_tests {
     #[test]
     fn env_detected_providers_allow_pasting_a_custom_key_in_settings() {
         use craft_anything_ai::{AiHub, BackendConfig, BackendKind, Detected, KeyStore};
-        use egui_kittest::{
-            Harness,
-            kittest::{NodeT, Queryable},
-        };
+        use egui_kittest::kittest::{NodeT, Queryable};
 
         let tmp = tempfile::tempdir().unwrap();
         let keys_path = tmp.path().join("keys.toml");
@@ -3301,7 +3298,7 @@ mod model_options_tests {
         ]);
 
         let mut ready = false;
-        let mut h = Harness::builder().with_size(egui::vec2(720.0, 900.0)).build_ui_state(
+        let mut h = crate::test_harness::builder().with_size(egui::vec2(720.0, 900.0)).build_ui_state(
             move |ui, app: &mut CraftApp| {
                 if !ready {
                     CraftApp::setup_context(ui.ctx());
@@ -3419,10 +3416,7 @@ mod model_options_tests {
     #[test]
     fn first_run_allows_pasting_a_custom_key_for_env_detected_provider() {
         use craft_anything_ai::{AiHub, BackendConfig, BackendKind, Detected, KeyStore};
-        use egui_kittest::{
-            Harness,
-            kittest::{NodeT, Queryable},
-        };
+        use egui_kittest::kittest::{NodeT, Queryable};
 
         let tmp = tempfile::tempdir().unwrap();
         let keys_path = tmp.path().join("keys.toml");
@@ -3460,7 +3454,7 @@ mod model_options_tests {
         ]);
 
         let mut ready = false;
-        let mut h = Harness::builder().with_size(egui::vec2(820.0, 900.0)).build_ui_state(
+        let mut h = crate::test_harness::builder().with_size(egui::vec2(820.0, 900.0)).build_ui_state(
             move |ui, app: &mut CraftApp| {
                 if !ready {
                     CraftApp::setup_context(ui.ctx());
@@ -3529,7 +3523,7 @@ mod model_options_tests {
             reason_parts: None,
         }]);
         let mut ready = false;
-        let mut h = egui_kittest::Harness::builder().with_size(egui::vec2(820.0, 900.0)).with_step_dt(1.0 / 60.0).build_ui_state(
+        let mut h = crate::test_harness::builder().with_size(egui::vec2(820.0, 900.0)).with_step_dt(1.0 / 60.0).build_ui_state(
             move |ui, app: &mut CraftApp| {
                 if !ready {
                     CraftApp::setup_context(ui.ctx());

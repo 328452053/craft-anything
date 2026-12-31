@@ -45,6 +45,8 @@ pub mod settings_ui;
 pub mod sidebar;
 pub mod slash;
 pub mod state;
+#[cfg(test)]
+mod test_harness;
 pub mod theme;
 pub mod titlebar;
 pub mod usage;

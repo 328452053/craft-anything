@@ -3414,7 +3414,7 @@ mod tests {
         let ws = Workspace::create(d.path(), "Notes", "Make notes", TargetRef::None).unwrap();
         let app = crate::demo::app(crate::demo::engine(craft_anything_engine::Mode::Beginner, true));
         let mut initialized = false;
-        let mut h = egui_kittest::Harness::builder().with_size(egui::vec2(SIDE_W, 600.0)).build_ui_state(
+        let mut h = crate::test_harness::builder().with_size(egui::vec2(SIDE_W, 600.0)).build_ui_state(
             move |ui, app: &mut CraftApp| {
                 if initialized {
                     // As wide as the panel is inside its margins. Compared with that number: egui
@@ -3460,7 +3460,7 @@ mod tests {
         let job = app.limit_jobs[COMMAND_LIMIT_TOOL];
         let shown = ws.clone();
         let mut initialized = false;
-        let mut h = egui_kittest::Harness::builder().build_ui_state(
+        let mut h = crate::test_harness::builder().build_ui_state(
             move |ui, app: &mut CraftApp| {
                 if initialized {
                     limits_card(app, ui, &shown);

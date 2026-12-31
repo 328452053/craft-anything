@@ -2,6 +2,8 @@
 //! Optional evidence: CRAFT_SETTINGS_SHOTS=target/settings-after cargo test -p
 //! craft-anything-ui-egui --test responsive_settings -- --nocapture
 
+mod support;
+
 use craft_anything_engine::Mode;
 use craft_anything_ui_egui::detect_tabs::DetectTab;
 use craft_anything_ui_egui::model_pick::{Ask, Poll};
@@ -28,7 +30,7 @@ fn harness(mode: Mode, size: egui::Vec2, zoom: f32, lang: &str) -> Harness<'stat
     app.detected = Some(demo::detected());
     i18n::set_language(lang);
     let mut first = true;
-    let mut h = Harness::builder().with_size(size).with_max_steps(64).build_ui_state(
+    let mut h = support::builder().with_size(size).with_max_steps(64).build_ui_state(
         move |ui, app| {
             if first {
                 CraftApp::setup_context(ui.ctx());
@@ -374,7 +376,7 @@ fn translated_key_rows_fit(mode: Mode, failures: &mut Vec<String>) {
             let app = demo::app(demo::engine(mode, true));
             i18n::set_language(lang);
             let mut first = true;
-            let mut h = Harness::builder().with_size(egui::vec2(width + 16.0, 500.0)).build_ui_state(
+            let mut h = support::builder().with_size(egui::vec2(width + 16.0, 500.0)).build_ui_state(
                 move |ui, app| {
                     if first {
                         CraftApp::setup_context(ui.ctx());
@@ -437,7 +439,7 @@ fn repeated_errors_return_into_view(mode: Mode, failures: &mut Vec<String>) {
 
 fn settings_errors_have_one_visible_copy(mode: Mode, failures: &mut Vec<String>) {
     let error = "Couldn't save your settings. This error belongs inside Settings.".repeat(5);
-    let mut h = Harness::builder().with_size(egui::vec2(760.0, 520.0)).with_max_steps(64).build_eframe(move |cc| {
+    let mut h = support::builder().with_size(egui::vec2(760.0, 520.0)).with_max_steps(64).build_eframe(move |cc| {
         CraftApp::setup_context(&cc.egui_ctx);
         let mut app = demo::app(demo::engine(mode, true));
         app.settings.projects_dir = Some("/samples/projects".into());

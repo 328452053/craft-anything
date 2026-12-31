@@ -2,6 +2,8 @@
 //! the builder has worked on, its click saves the request through the tool, and the page then
 //! says the next turn starts fresh instead of offering it again.
 
+mod support;
+
 use craft_anything_engine::feed::{self, FeedItem};
 use craft_anything_engine::workspace::{FRESH_CONVERSATION_NOTE, Status, TargetRef, Workspace};
 use craft_anything_engine::{Consent, Engine};
@@ -20,7 +22,7 @@ fn with_ai_tools() -> Harness<'static, CraftApp> {
     session.settings.first_run_done = true;
     session.settings.language = "en".into();
     let engine = Engine::shared(session, craft_anything_ai::rebuild::tools::specs());
-    let mut h = Harness::builder().with_size(egui::vec2(1280.0, 820.0)).with_max_steps(32).build_eframe(move |cc| {
+    let mut h = support::builder().with_size(egui::vec2(1280.0, 820.0)).with_max_steps(32).build_eframe(move |cc| {
         CraftApp::setup_context(&cc.egui_ctx);
         demo::app(engine)
     });
@@ -64,7 +66,7 @@ fn a_project_page_starts_a_new_builder_conversation() {
 fn a_project_the_builder_never_worked_on_offers_no_new_conversation() {
     let d = tempfile::Builder::new().prefix("ca").tempdir().unwrap();
     let ws = Workspace::create(d.path(), "Notes", "A notes app", TargetRef::None).unwrap();
-    let mut h = Harness::builder().with_size(egui::vec2(1280.0, 820.0)).with_max_steps(32).build_eframe(move |cc| {
+    let mut h = support::builder().with_size(egui::vec2(1280.0, 820.0)).with_max_steps(32).build_eframe(move |cc| {
         CraftApp::setup_context(&cc.egui_ctx);
         demo::app(demo::engine(craft_anything_engine::Mode::Beginner, true))
     });
@@ -81,7 +83,7 @@ fn a_project_with_only_an_api_transcript_offers_a_new_conversation() {
     let d = tempfile::Builder::new().prefix("ca").tempdir().unwrap();
     let ws = Workspace::create(d.path(), "Notes", "A notes app", TargetRef::None).unwrap();
     std::fs::write(ws.transcript_path(), "{}").unwrap();
-    let mut h = Harness::builder().with_size(egui::vec2(1280.0, 820.0)).with_max_steps(32).build_eframe(move |cc| {
+    let mut h = support::builder().with_size(egui::vec2(1280.0, 820.0)).with_max_steps(32).build_eframe(move |cc| {
         CraftApp::setup_context(&cc.egui_ctx);
         demo::app(demo::engine(craft_anything_engine::Mode::Beginner, true))
     });

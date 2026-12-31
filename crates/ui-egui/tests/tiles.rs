@@ -1,6 +1,8 @@
 //! Choice tiles that sit beside each other, in every UI language: the same size, lined up, and in
 //! full rows. A program of its own: the UI language is process-wide.
 
+mod support;
+
 use craft_anything_engine::Mode;
 use craft_anything_ui_egui::{CraftApp, demo, i18n};
 use egui::Rect;
@@ -8,7 +10,7 @@ use egui_kittest::Harness;
 use egui_kittest::kittest::Queryable;
 
 fn harness(lang: &'static str, width: f32) -> Harness<'static, CraftApp> {
-    Harness::builder().with_size(egui::vec2(width, 900.0)).with_max_steps(32).build_eframe(move |cc| {
+    support::builder().with_size(egui::vec2(width, 900.0)).with_max_steps(32).build_eframe(move |cc| {
         CraftApp::setup_context(&cc.egui_ctx);
         let mut app = demo::app(demo::engine(Mode::Beginner, true));
         app.settings.language = lang.into();

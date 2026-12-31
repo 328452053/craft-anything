@@ -1,11 +1,12 @@
 //! The project page's side panel keeps what it shows inside it, in every UI language (#2943). A
 //! program of its own: the UI language is process-wide.
 
+mod support;
+
 use craft_anything_engine::Mode;
 use craft_anything_engine::workspace::{TargetRef, Workspace};
 use craft_anything_ui_egui::state::Screen;
 use craft_anything_ui_egui::{CraftApp, demo, i18n, theme};
-use egui_kittest::Harness;
 
 /// Anything in the panel wider than it (a limit's drop-down, an action's long translation) made
 /// egui trim the panel from its left edge, and the feed was drawn over it. A project with no
@@ -17,7 +18,7 @@ fn the_side_panel_keeps_what_it_shows_inside_it_in_every_language() {
     let d = tempfile::tempdir().unwrap();
     for lang in i18n::LANGUAGES.iter().map(|l| l.code) {
         let ws = Workspace::create(d.path(), "Site", "Make it", TargetRef::None).unwrap();
-        let mut h = Harness::builder().with_size(egui::vec2(1920.0, 1152.0)).with_max_steps(32).build_eframe(move |cc| {
+        let mut h = support::builder().with_size(egui::vec2(1920.0, 1152.0)).with_max_steps(32).build_eframe(move |cc| {
             CraftApp::setup_context(&cc.egui_ctx);
             let mut app = demo::app(demo::engine(Mode::Beginner, true));
             app.settings.language = lang.into();

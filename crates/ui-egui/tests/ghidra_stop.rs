@@ -1,13 +1,14 @@
 //! Stopping Ghidra's analysis from a project (#948). In a test program of its own: which analyses
 //! are under way is the whole process's.
 
+mod support;
+
 use craft_anything_engine::Mode;
 use craft_anything_engine::evidence::sha256_hex;
 use craft_anything_engine::tools::deep;
 use craft_anything_engine::workspace::{MANIFEST, TargetRef, Workspace};
 use craft_anything_engines::ghidra;
 use craft_anything_ui_egui::{CraftApp, demo};
-use egui_kittest::Harness;
 use egui_kittest::kittest::Queryable;
 use std::path::Path;
 use std::time::{Duration, Instant};
@@ -42,7 +43,7 @@ fn waiting_analysis(d: &Path, project: &Path, bytes: &'static [u8]) -> std::thre
 fn the_project_offers_to_stop_ghidras_analysis_and_stops_it() {
     let d = tempfile::Builder::new().prefix("ca").tempdir().unwrap();
     let ws = Workspace::create(d.path(), "Game", "A copy of a game", TargetRef::None).unwrap();
-    let mut h = Harness::builder().with_size(egui::vec2(1280.0, 820.0)).with_max_steps(32).build_eframe(move |cc| {
+    let mut h = support::builder().with_size(egui::vec2(1280.0, 820.0)).with_max_steps(32).build_eframe(move |cc| {
         CraftApp::setup_context(&cc.egui_ctx);
         demo::app(demo::engine(Mode::Beginner, true))
     });

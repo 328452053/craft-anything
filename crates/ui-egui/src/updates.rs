@@ -629,7 +629,7 @@ mod tests {
     #[test]
     fn home_offers_a_found_release_and_later_hides_it() {
         use egui_kittest::kittest::Queryable as _;
-        let mut harness = egui_kittest::Harness::builder().with_size(egui::vec2(1280.0, 900.0)).with_max_steps(32).build_eframe(|cc| {
+        let mut harness = crate::test_harness::builder().with_size(egui::vec2(1280.0, 900.0)).with_max_steps(32).build_eframe(|cc| {
             crate::CraftApp::setup_context(&cc.egui_ctx);
             let mut app = crate::demo::app(crate::demo::engine(craft_anything_engine::Mode::Beginner, true));
             crate::demo::fill_project(&mut app);
@@ -655,7 +655,7 @@ mod tests {
 
     #[test]
     fn esc_closes_the_update_window_after_settings_over_it_but_not_while_installing() {
-        let mut harness = egui_kittest::Harness::builder().with_size(egui::vec2(1280.0, 900.0)).with_max_steps(32).build_eframe(|cc| {
+        let mut harness = crate::test_harness::builder().with_size(egui::vec2(1280.0, 900.0)).with_max_steps(32).build_eframe(|cc| {
             crate::CraftApp::setup_context(&cc.egui_ctx);
             let mut app = crate::demo::app(crate::demo::engine(craft_anything_engine::Mode::Beginner, true));
             app.state.settings_open = true;
@@ -724,7 +724,7 @@ mod tests {
         use egui_kittest::kittest::Queryable as _;
         let mut updates = Updates { open: true, message: "You're up to date.".into(), ..Updates::default() };
         let mut first = true;
-        let mut harness = egui_kittest::Harness::builder().with_size(egui::vec2(640.0, 360.0)).build_ui(|ui| {
+        let mut harness = crate::test_harness::builder().with_size(egui::vec2(640.0, 360.0)).build_ui(|ui| {
             if std::mem::take(&mut first) {
                 crate::theme::install_fonts(ui.ctx());
                 ui.ctx().request_repaint();

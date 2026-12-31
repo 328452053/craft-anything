@@ -1,5 +1,7 @@
 //! UI smoke tests: every screen draws, the main controls work, and nothing blocks or panics.
 
+mod support;
+
 use craft_anything_ai::{BackendConfig, BackendKind};
 use craft_anything_engine::{Mode, TargetKind};
 use craft_anything_ui_egui::state::{ChatItem, FirstRunStep, RailKind, Screen};
@@ -13,7 +15,7 @@ fn harness(make: impl FnOnce() -> CraftApp + 'static) -> Harness<'static, CraftA
 }
 
 fn harness_sized(size: egui::Vec2, make: impl FnOnce() -> CraftApp + 'static) -> Harness<'static, CraftApp> {
-    Harness::builder().with_size(size).with_max_steps(32).build_eframe(move |cc| {
+    support::builder().with_size(size).with_max_steps(32).build_eframe(move |cc| {
         CraftApp::setup_context(&cc.egui_ctx);
         make()
     })
@@ -3150,7 +3152,7 @@ fn zoom_stays_between_half_and_double() {
 fn saved_ui_scale_and_keyboard_reset_do_not_change_native_display_scale() {
     // Physical 760×520 at a native 150%. The app independently loads a saved 150%.
     let size = egui::vec2(760.0, 520.0) / 1.5;
-    let mut h = Harness::builder().with_size(size).with_pixels_per_point(1.5).with_max_steps(32).build_eframe(|cc| {
+    let mut h = support::builder().with_size(size).with_pixels_per_point(1.5).with_max_steps(32).build_eframe(|cc| {
         CraftApp::setup_context(&cc.egui_ctx);
         let mut app = demo::app(demo::engine(Mode::Beginner, false));
         app.settings.ui_scale = Some(1.5);
@@ -3183,7 +3185,7 @@ fn ui_scale_settings_have_a_keyboard_reachable_reset() {
     use egui_kittest::kittest::NodeT;
 
     let size = egui::vec2(760.0, 520.0) / 1.5;
-    let mut h = Harness::builder().with_size(size).with_pixels_per_point(1.5).with_max_steps(32).build_eframe(|cc| {
+    let mut h = support::builder().with_size(size).with_pixels_per_point(1.5).with_max_steps(32).build_eframe(|cc| {
         CraftApp::setup_context(&cc.egui_ctx);
         let mut app = demo::app(demo::engine(Mode::Beginner, true));
         app.settings.ui_scale = Some(1.5);

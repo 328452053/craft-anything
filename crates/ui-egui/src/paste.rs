@@ -210,7 +210,7 @@ mod tests {
     /// menu; `.1` counts the frames it asked for a pasted picture.
     fn prompt_box(attach: bool) -> egui_kittest::Harness<'static, (String, usize)> {
         let mut field = String::new();
-        egui_kittest::Harness::new_ui_state(
+        crate::test_harness::builder().build_ui_state(
             move |ui, (text, pastes): &mut (String, usize)| {
                 crate::widgets::named(ui.text_edit_singleline(&mut field), "API key");
                 let b = crate::prompt_box::PromptBox {
